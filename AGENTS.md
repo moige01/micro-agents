@@ -1,0 +1,1 @@
+- Rust (`*.rs`, `Cargo.toml`): load `rust-code-writer` before writing code.

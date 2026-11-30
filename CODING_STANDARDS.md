@@ -1,0 +1,1 @@
+- Rust (`*.rs`, `Cargo.toml`): shortlist candidate violations from `.agents/skills/rust-code-review/references/checklist.md`, confirm only those in `.agents/skills/rust-code-review/references/guidelines/<ID>.md`, and cite each guideline ID (e.g., `M-STRONG-TYPES`).
