@@ -1,0 +1,30 @@
+# THROWAWAY PROTOTYPE — do not merge into main.
+# Validates Firecracker boot + initramfs overlayfs + virtio-vsock CBOR control in WSL 2.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/proto-wire",
+    "crates/guest-supervisor",
+    "crates/host-harness",
+]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

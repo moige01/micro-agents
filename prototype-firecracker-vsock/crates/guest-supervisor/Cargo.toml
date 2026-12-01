@@ -1,0 +1,12 @@
+[package]
+name = "guest-supervisor"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+proto-wire = { path = "../proto-wire" }
+
+[lints]
+workspace = true
