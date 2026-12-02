@@ -1897,7 +1897,7 @@ dependencies = [
  "hex",
  "libc",
  "ma-proto",
- "sha2",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
