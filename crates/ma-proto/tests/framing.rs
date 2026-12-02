@@ -159,3 +159,118 @@ async fn round_trips_frames_over_tokio_duplex() {
         .unwrap();
     assert_eq!(got, msg);
 }
+
+#[test]
+fn round_trips_consultation_requests_and_attachments() {
+    use ma_proto::{ConsultRequest, MAX_CONSULT_FRAME_LEN};
+
+    let mut buf = Vec::new();
+    let reqs = vec![
+        ConsultRequest::ListTargets,
+        ConsultRequest::InvokeSync {
+            target: "sheriff".to_owned(),
+            input_json: r#"{"suspect_paths":["src/auth.rs"],"concern":"jwt"}"#.to_owned(),
+            idempotency_key: Some("idem-1".to_owned()),
+            timeout_ms: Some(30_000),
+            attachment_count: 1,
+        },
+        ConsultRequest::AttachStart {
+            path: "diff.patch".to_owned(),
+            size_bytes: 5,
+        },
+        ConsultRequest::AttachChunk {
+            data: b"patch".to_vec(),
+        },
+        ConsultRequest::AttachEnd {
+            sha256: "a".repeat(64),
+        },
+        ConsultRequest::InvokeAsync {
+            target: "sheriff".to_owned(),
+            input_json: "{}".to_owned(),
+            idempotency_key: None,
+            attachment_count: 0,
+        },
+        ConsultRequest::Cancel {
+            invocation_id: "inv_01".to_owned(),
+        },
+        ConsultRequest::FetchArtifact {
+            invocation_id: "inv_01".to_owned(),
+            artifact_id: "report.md".to_owned(),
+        },
+    ];
+    for req in &reqs {
+        write_frame_limited(&mut buf, req, MAX_CONSULT_FRAME_LEN).unwrap();
+    }
+
+    let mut cursor = Cursor::new(buf);
+    for expected in &reqs {
+        let got: ConsultRequest = read_frame_limited(&mut cursor, MAX_CONSULT_FRAME_LEN).unwrap();
+        assert_eq!(&got, expected);
+    }
+}
+
+#[test]
+fn round_trips_consultation_responses_and_artifacts() {
+    use ma_proto::{
+        ConsultArtifactDescriptor, ConsultResponse, ConsultTarget, MAX_CONSULT_FRAME_LEN,
+    };
+
+    let mut buf = Vec::new();
+    let resps = vec![
+        ConsultResponse::Targets {
+            targets: vec![ConsultTarget {
+                name: "sheriff".to_owned(),
+                agent: "sheriff".to_owned(),
+                version: "1.0.0".to_owned(),
+                description: "Security auditor".to_owned(),
+                modes: vec!["sync".to_owned()],
+                input_schema_json: r#"{"type":"object"}"#.to_owned(),
+            }],
+        },
+        ConsultResponse::SyncResult {
+            invocation_id: "inv_01".to_owned(),
+            output_json: r#"{"severity":"low"}"#.to_owned(),
+            artifacts: vec![ConsultArtifactDescriptor {
+                artifact_id: "art_01".to_owned(),
+                name: "report.md".to_owned(),
+                content_type: "text/markdown".to_owned(),
+                size_bytes: 4,
+                sha256: "b".repeat(64),
+            }],
+        },
+        ConsultResponse::AsyncAccepted {
+            invocation_id: "inv_02".to_owned(),
+        },
+        ConsultResponse::Cancelled {
+            invocation_id: "inv_02".to_owned(),
+        },
+        ConsultResponse::ArtifactStart {
+            artifact_id: "art_01".to_owned(),
+            name: "report.md".to_owned(),
+            content_type: "text/markdown".to_owned(),
+            size_bytes: 4,
+            sha256: "b".repeat(64),
+        },
+        ConsultResponse::ArtifactChunk {
+            data: b"# ok".to_vec(),
+        },
+        ConsultResponse::ArtifactEnd {
+            sha256: "b".repeat(64),
+        },
+        ConsultResponse::Error {
+            code: "unauthorized".to_owned(),
+            message: "denied".to_owned(),
+            retryable: false,
+            invocation_id: None,
+        },
+    ];
+    for resp in &resps {
+        write_frame_limited(&mut buf, resp, MAX_CONSULT_FRAME_LEN).unwrap();
+    }
+
+    let mut cursor = Cursor::new(buf);
+    for expected in &resps {
+        let got: ConsultResponse = read_frame_limited(&mut cursor, MAX_CONSULT_FRAME_LEN).unwrap();
+        assert_eq!(&got, expected);
+    }
+}

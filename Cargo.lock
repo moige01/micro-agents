@@ -1732,6 +1732,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-consult"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "dashmap",
+ "hex",
+ "jsonschema",
+ "ma-core",
+ "ma-proto",
+ "ma-store",
+ "ma-vmm",
+ "ma-workspace",
+ "mime_guess",
+ "minijinja",
+ "parking_lot",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "ma-consult-bin"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "hex",
+ "humantime",
+ "libc",
+ "ma-consult",
+ "ma-core",
+ "ma-proto",
+ "ma-store",
+ "ma-vmm",
+ "ma-workspace",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "ma-core"
 version = "0.1.0"
 dependencies = [

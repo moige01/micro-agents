@@ -12,6 +12,8 @@ members = [
     "crates/ma-flow",
     "crates/ma-proxy",
     "crates/ma-obs",
+    "crates/ma-consult",
+    "crates/ma-consult-bin",
     "crates/ma-cli",
 ]
 
@@ -35,6 +37,7 @@ ma-connectors = { path = "crates/ma-connectors" }
 ma-flow = { path = "crates/ma-flow" }
 ma-proxy = { path = "crates/ma-proxy" }
 ma-obs = { path = "crates/ma-obs" }
+ma-consult = { path = "crates/ma-consult" }
 
 # Async / Concurrency
 tokio = { version = "1", features = ["full"] }
@@ -113,6 +116,7 @@ walkdir = "2.5"
 tar = "0.4"
 flate2 = "1.1"
 which = "7"
+libc = "0.2"
 
 # Errors / Tracing
 thiserror = "2"
