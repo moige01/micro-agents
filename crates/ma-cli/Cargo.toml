@@ -15,6 +15,7 @@ path = "src/main.rs"
 ma-core.workspace = true
 ma-flow.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }
+ma-proxy.workspace = true
 ma-secrets.workspace = true
 ma-store.workspace = true
 ma-vmm.workspace = true

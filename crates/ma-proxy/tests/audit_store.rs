@@ -1,0 +1,195 @@
+use std::sync::Arc;
+
+use chrono::{TimeZone, Utc};
+use ma_core::ids::{FlowRunId, InvocationId};
+use ma_core::traits::{AuditEntry, AuditFilter, AuditStore, ObjectStore};
+use ma_proxy::audit::{InvocationAuditLog, SqliteAuditStore, weekly_shard_filename};
+use ma_store::LocalFsObjectStore;
+use tempfile::TempDir;
+
+fn sample_entry(
+    timestamp: chrono::DateTime<Utc>,
+    flow_run_id: &FlowRunId,
+    invocation_id: &InvocationId,
+    host: &str,
+    decision: &str,
+    reason: Option<&str>,
+) -> AuditEntry {
+    AuditEntry {
+        timestamp,
+        flow_run_id: flow_run_id.clone(),
+        invocation_id: invocation_id.clone(),
+        host: host.to_owned(),
+        port: 443,
+        method: Some("POST".to_owned()),
+        decision: decision.to_owned(),
+        reason: reason.map(str::to_owned),
+        bytes_sent: 128,
+        bytes_received: 512,
+    }
+}
+
+#[tokio::test]
+async fn weekly_sqlite_audit_store_shards_fans_out_paginates_redacts_and_expires_in_o1() {
+    let tmp = TempDir::new().expect("tempdir");
+    let telemetry_dir = tmp.path().join("telemetry");
+    let store = Arc::new(SqliteAuditStore::open(&telemetry_dir).expect("open audit store"));
+    store.register_secret_for_redaction("sk-ant-real-super-secret-value");
+
+    let run_id = FlowRunId::new();
+    let inv_id = InvocationId::new();
+
+    let ts_old = Utc.with_ymd_and_hms(2026, 1, 10, 12, 0, 0).unwrap();
+    let ts_week1 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+    let ts_week2 = Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+
+    store
+        .record(sample_entry(
+            ts_old,
+            &run_id,
+            &inv_id,
+            "old.example.com",
+            "allow",
+            None,
+        ))
+        .await
+        .expect("record old");
+    store
+        .record(sample_entry(
+            ts_week1,
+            &run_id,
+            &inv_id,
+            "api.anthropic.com",
+            "allow",
+            Some("leaked ma_sec_1234567890abcdef1234 and sk-ant-real-super-secret-value"),
+        ))
+        .await
+        .expect("record w1");
+    store
+        .record(sample_entry(
+            ts_week2,
+            &run_id,
+            &inv_id,
+            "evil.example.com",
+            "deny",
+            Some("sentinel_exfiltration"),
+        ))
+        .await
+        .expect("record w2");
+    store.flush().await.expect("flush");
+
+    // Verify separate weekly shard files exist
+    assert!(telemetry_dir.join(weekly_shard_filename(ts_old)).exists());
+    assert!(telemetry_dir.join(weekly_shard_filename(ts_week1)).exists());
+    assert!(telemetry_dir.join(weekly_shard_filename(ts_week2)).exists());
+
+    // Fan-out across at most 2 newest shards (week2 + week1), newest-first, paginated limit=1
+    let page1 = store
+        .query(AuditFilter {
+            flow_run_id: Some(run_id.clone()),
+            invocation_id: Some(inv_id.clone()),
+            decision: None,
+            cursor: None,
+            limit: 1,
+        })
+        .await
+        .expect("query page 1");
+    assert_eq!(page1.items.len(), 1);
+    assert_eq!(page1.items[0].host, "evil.example.com");
+    assert!(page1.next_cursor.is_some());
+
+    let page2 = store
+        .query(AuditFilter {
+            flow_run_id: Some(run_id.clone()),
+            invocation_id: Some(inv_id.clone()),
+            decision: None,
+            cursor: page1.next_cursor,
+            limit: 10,
+        })
+        .await
+        .expect("query page 2");
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].host, "api.anthropic.com");
+    let reason = page2.items[0].reason.as_deref().unwrap_or_default();
+    assert!(!reason.contains("ma_sec_1234567890abcdef1234"));
+    assert!(!reason.contains("sk-ant-real-super-secret-value"));
+    assert!(reason.contains("[REDACTED_SENTINEL]"));
+    assert!(reason.contains("[REDACTED_SECRET]"));
+
+    // Decision filter returns only denials
+    let denies = store
+        .query(AuditFilter {
+            decision: Some("deny".to_owned()),
+            limit: 10,
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("query denies");
+    assert_eq!(denies.items.len(), 1);
+    assert_eq!(denies.items[0].decision, "deny");
+
+    // O(1) TTL shard expiry closes handles and unlinks expired shard (>30d) while keeping recent
+    let expired = store
+        .expire_shards_before(now, 30)
+        .await
+        .expect("expire shards");
+    assert_eq!(expired, 1);
+    assert!(!telemetry_dir.join(weekly_shard_filename(ts_old)).exists());
+    assert!(telemetry_dir.join(weekly_shard_filename(ts_week1)).exists());
+    assert!(telemetry_dir.join(weekly_shard_filename(ts_week2)).exists());
+}
+
+#[tokio::test]
+async fn invocation_audit_log_archives_redacted_jsonl_artifact_to_object_store() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let obj_store = LocalFsObjectStore::new(tmp.path().join("objects")).expect("object store");
+
+    let run_id = FlowRunId::new();
+    let inv_id = InvocationId::new();
+    let inv_log = InvocationAuditLog::new(run_id.clone(), inv_id.clone(), store);
+    inv_log.register_secret("sk-ant-real-super-secret-value");
+
+    inv_log
+        .record(AuditEntry {
+            timestamp: Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap(),
+            flow_run_id: run_id.clone(),
+            invocation_id: inv_id.clone(),
+            host: "api.anthropic.com".to_owned(),
+            port: 443,
+            method: Some("POST".to_owned()),
+            decision: "allow".to_owned(),
+            reason: Some(
+                "leaked ma_sec_1234567890abcdef1234 and sk-ant-real-super-secret-value".to_owned(),
+            ),
+            bytes_sent: 128,
+            bytes_received: 512,
+        })
+        .await;
+    inv_log
+        .record(AuditEntry {
+            timestamp: Utc.with_ymd_and_hms(2026, 11, 27, 12, 0, 0).unwrap(),
+            flow_run_id: run_id,
+            invocation_id: inv_id,
+            host: "evil.example.com".to_owned(),
+            port: 443,
+            method: Some("POST".to_owned()),
+            decision: "deny".to_owned(),
+            reason: Some("sentinel_exfiltration".to_owned()),
+            bytes_sent: 0,
+            bytes_received: 0,
+        })
+        .await;
+
+    let meta = inv_log
+        .archive_to_object_store(&obj_store)
+        .await
+        .expect("archive jsonl");
+    let raw = obj_store.get(&meta.key).await.expect("read artifact");
+    let text = std::str::from_utf8(&raw).expect("utf-8 jsonl");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(!text.contains("ma_sec_1234567890abcdef1234"));
+    assert!(!text.contains("sk-ant-real-super-secret-value"));
+}

@@ -1,5 +1,6 @@
 //! Local Operator API daemon router assembly, three-listener isolation, and lifecycle management.
 
+pub mod audit;
 pub mod auth;
 pub mod bundles;
 pub mod catalog;
@@ -20,8 +21,9 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use chrono::{DateTime, Utc};
 use ma_core::config::{RuntimeConfig, detect_wsl, validate_runtime_dir_not_drvfs};
-use ma_core::traits::{ObjectStore, SandboxBackend, SecretProvider, StateStore};
+use ma_core::traits::{AuditStore, ObjectStore, SandboxBackend, SecretProvider, StateStore};
 use ma_flow::FlowRunner;
+use ma_proxy::audit::SqliteAuditStore;
 use ma_secrets::{EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey};
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use tokio::net::TcpListener;
@@ -42,6 +44,8 @@ pub struct AppState {
     pub config: Arc<RuntimeConfig>,
     /// Authoritative SQLite WAL state repository.
     pub state: Arc<dyn StateStore>,
+    /// Weekly-sharded SQLite WAL Credential Proxy egress audit repository.
+    pub audit: Arc<dyn AuditStore>,
     /// Local filesystem Object Store.
     pub objects: Arc<LocalFsObjectStore>,
     /// Immutable content-addressed manifest bundle store.
@@ -132,7 +136,8 @@ impl DaemonHandle {
 /// Builds the default local Operator API [`Router`] (UDS surface).
 pub fn build_operator_router(state: AppState) -> Router {
     let reload = ReloadHandle::new(Arc::clone(&state.secrets), None);
-    build_operator_uds_router(state, IdempotencyCache::new(), reload)
+    build_operator_uds_router(state.clone(), IdempotencyCache::new(), reload)
+        .merge(audit::router(state))
 }
 
 /// Initializes `<runtime_dir>`, runs startup guards, opens SQLite WAL, Object Store, and
@@ -180,55 +185,24 @@ pub async fn start_daemon_with_env(
     ensure_runtime_dir_layout(&config.runtime_dir)?;
 
     let secret_provider = open_secret_provider(&config, env_vars)?;
-
-    let tls_resolver = match (
-        &config.listeners.operator.tls_cert_file,
-        &config.listeners.operator.tls_key_file,
-    ) {
-        (Some(cert), Some(key)) => Some(Arc::new(ReloadableCertResolver::load_from_files(
-            cert, key,
-        )?)),
-        _ => None,
-    };
-
-    let state_store = Arc::new(
-        SqliteStateStore::open(config.state_db_path())
-            .context("failed opening SQLite WAL state store")?,
-    );
-    let obj_store = Arc::new(
-        LocalFsObjectStore::new(config.object_store_local_root())
-            .context("failed opening local Object Store")?,
-    );
-    let bundles = BundleStore::new((*obj_store).clone());
-    let flow_runner = FlowRunner::new(
-        Arc::clone(&state_store) as Arc<dyn StateStore>,
-        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend),
-        config.runtime_dir.join("sandboxes"),
-    );
-
+    let tls_resolver = load_optional_tls_resolver(&config)?;
     let sock_path = config.operator_uds_path();
     let config_arc = Arc::new(config);
-    let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
-    let idempotency = IdempotencyCache::new();
-
-    let app_state = AppState {
-        config: Arc::clone(&config_arc),
-        state: state_store,
-        objects: obj_store,
-        bundles,
-        secrets: secret_provider,
+    let app_state = build_app_state(
+        Arc::clone(&config_arc),
+        Arc::clone(&secret_provider),
         backend,
-        flow_runner,
-        started_at: Utc::now(),
-    };
+    )?;
+    let reload = ReloadHandle::new(secret_provider, tls_resolver.clone());
+    let idempotency = IdempotencyCache::new();
 
     let shutdown = CancellationToken::new();
     let mut tasks = Vec::with_capacity(4);
 
     // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
     let uds_router =
-        build_operator_uds_router(app_state.clone(), idempotency.clone(), reload.clone());
+        build_operator_uds_router(app_state.clone(), idempotency.clone(), reload.clone())
+            .merge(audit::router(app_state.clone()));
     tasks.push(bind_local_ipc(sock_path.clone(), uds_router, shutdown.clone()).await?);
 
     // 2. Opt-in Operator HTTP/TLS listener
@@ -349,6 +323,58 @@ pub fn open_secret_provider(
             bail!("unsupported secrets.provider '{other}'; expected 'encrypted_file' or 'env_file'")
         }
     }
+}
+
+fn load_optional_tls_resolver(
+    config: &RuntimeConfig,
+) -> Result<Option<Arc<ReloadableCertResolver>>> {
+    match (
+        &config.listeners.operator.tls_cert_file,
+        &config.listeners.operator.tls_key_file,
+    ) {
+        (Some(cert), Some(key)) => Ok(Some(Arc::new(ReloadableCertResolver::load_from_files(
+            cert, key,
+        )?))),
+        _ => Ok(None),
+    }
+}
+
+fn build_app_state(
+    config: Arc<RuntimeConfig>,
+    secrets: Arc<dyn SecretProvider>,
+    backend: Arc<dyn SandboxBackend>,
+) -> Result<AppState> {
+    let state_store = Arc::new(
+        SqliteStateStore::open(config.state_db_path())
+            .context("failed opening SQLite WAL state store")?,
+    );
+    let audit_store: Arc<dyn AuditStore> = Arc::new(
+        SqliteAuditStore::open(config.runtime_dir.join("telemetry"))
+            .context("failed opening weekly SQLite egress audit store")?,
+    );
+    let obj_store = Arc::new(
+        LocalFsObjectStore::new(config.object_store_local_root())
+            .context("failed opening local Object Store")?,
+    );
+    let bundles = BundleStore::new((*obj_store).clone());
+    let flow_runner = FlowRunner::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend),
+        config.runtime_dir.join("sandboxes"),
+    );
+
+    Ok(AppState {
+        config,
+        state: state_store,
+        audit: audit_store,
+        objects: obj_store,
+        bundles,
+        secrets,
+        backend,
+        flow_runner,
+        started_at: Utc::now(),
+    })
 }
 
 fn ensure_runtime_dir_layout(root: &Path) -> Result<()> {
