@@ -6,6 +6,7 @@ pub mod audit;
 pub mod auth;
 pub mod bundles;
 pub mod catalog;
+pub mod dashboard;
 pub mod listeners;
 pub mod observability;
 pub mod openapi;

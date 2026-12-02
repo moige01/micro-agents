@@ -15,6 +15,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
+use ma_core::domain::{FlowRunStatus, ListFilter};
 use ma_core::ids::{InvocationId, ObjectKey};
 use ma_core::traits::ObjectStore;
 use ma_obs::logs::{LogEntry, LogStreamEvent};
@@ -98,8 +99,55 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn get_live_snapshot(State(state): State<AppState>) -> Json<LiveSnapshot> {
-    Json(state.observability.live_snapshot())
+/// Enriched live fleet response for `GET /api/v1/observability/live`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveFleetResponse {
+    /// Core Tier 1 live host and Sandbox ring-buffer snapshot.
+    #[serde(flatten)]
+    pub snapshot: LiveSnapshot,
+    /// Whether the VMM `spawn_breaker` circuit breaker is currently open.
+    pub spawn_breaker_open: bool,
+    /// Optional detail describing `spawn_breaker` state.
+    pub spawn_breaker_detail: Option<String>,
+    /// Current queued Flow Run count awaiting scheduler capacity.
+    pub scheduler_queue_depth: usize,
+    /// Configured `scheduler.max_queue_depth` cap.
+    pub max_queue_depth: u32,
+    /// Configured consultation headroom ratio (`0.0..=1.0`).
+    pub consultation_headroom_ratio: f64,
+    /// Configured minimum consultation headroom memory floor in MiB.
+    pub consultation_min_memory_mib: u64,
+    /// Configured minimum consultation headroom vCPU floor.
+    pub consultation_min_vcpus: u32,
+    /// Active VMM backend identifier.
+    pub vmm_backend: String,
+}
+
+async fn get_live_snapshot(State(state): State<AppState>) -> Json<LiveFleetResponse> {
+    let snapshot = state.observability.live_snapshot();
+    let readyz = state.observability.evaluate_readyz().await;
+    let scheduler_queue_depth = state
+        .state
+        .list_flow_runs(ListFilter {
+            flow_name: None,
+            status: Some(FlowRunStatus::Queued),
+            cursor: None,
+            limit: 200,
+        })
+        .await
+        .map_or(0, |page| page.items.len());
+    let sched = &state.config.scheduler;
+    Json(LiveFleetResponse {
+        snapshot,
+        spawn_breaker_open: !readyz.spawn_breaker.ok,
+        spawn_breaker_detail: readyz.spawn_breaker.detail,
+        scheduler_queue_depth,
+        max_queue_depth: sched.max_queue_depth,
+        consultation_headroom_ratio: sched.reserved_consult_ratio,
+        consultation_min_memory_mib: sched.reserved_consult_min_memory_mib,
+        consultation_min_vcpus: sched.reserved_consult_min_vcpus,
+        vmm_backend: state.backend.name().to_owned(),
+    })
 }
 
 async fn get_timeseries(

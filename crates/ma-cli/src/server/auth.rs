@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
-use axum::extract::{Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -489,14 +489,40 @@ pub struct CreateSessionResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Response payload for `GET /api/v1/auth/session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatusResponse {
+    /// Authenticated token or cookie subject name.
+    pub subject: String,
+    /// Granted RBAC role.
+    pub role: OperatorRole,
+}
+
 /// Builds the `/api/v1/auth/session` sub-router for Operator HTTP listeners.
 pub fn session_router(auth: OperatorAuthState) -> Router {
     Router::new()
         .route(
             "/api/v1/auth/session",
-            post(create_session).delete(delete_session),
+            get(get_session).post(create_session).delete(delete_session),
         )
         .with_state(auth)
+}
+
+async fn get_session(principal: Option<Extension<AuthPrincipal>>) -> Response {
+    match principal {
+        Some(Extension(p)) => (
+            StatusCode::OK,
+            axum::Json(SessionStatusResponse {
+                subject: p.subject,
+                role: p.role,
+            }),
+        )
+            .into_response(),
+        None => unauthorized_response(
+            "valid scoped bearer token or signed session cookie is required",
+            "/api/v1/auth/session",
+        ),
+    }
 }
 
 async fn create_session(
@@ -613,6 +639,13 @@ pub async fn operator_http_auth_middleware(
             .with_instance(&path)
             .into_response();
         }
+        return next.run(req).await;
+    }
+
+    // Embedded Web Dashboard static assets and client-side SPA routes (GET/HEAD outside /api/*
+    // and reserved listener paths) are served without a pre-existing session cookie so browsers
+    // can load the sign-in gate, while still enforcing the Host DNS-rebinding guard above.
+    if crate::server::dashboard::is_dashboard_path(&method, &path) {
         return next.run(req).await;
     }
 
