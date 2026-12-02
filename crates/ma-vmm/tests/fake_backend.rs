@@ -247,3 +247,52 @@ async fn fake_sandbox_backend_speaks_exact_five_port_cbor_handshake() {
     let staged_map = backend.staged_files_for(&spec.sandbox_id).unwrap();
     assert_eq!(staged_map.get("input.json").unwrap(), input_bytes);
 }
+
+#[tokio::test]
+async fn fake_backend_supports_spawn_error_oom_crash_and_hold_gate() {
+    let failing = FakeSandboxBackend::new(FakeGuestScenario {
+        spawn_error: Some("kvm unavailable".to_owned()),
+        ..FakeGuestScenario::default()
+    });
+    let spec = SandboxSpec {
+        sandbox_id: SandboxId::new(),
+        invocation_id: InvocationId::new(),
+        agent_name: "code-reviewer".to_owned(),
+        agent_version: "1.0.0".to_owned(),
+        image: "ghcr.io/acme/claude@sha256:1111".to_owned(),
+        vcpus: 1,
+        memory_mib: 512,
+        scratch_disk_mib: 512,
+        workspace_block_path: None,
+        workspace_mode: WorkspaceMode::None,
+        egress_enabled: false,
+        sandbox_dir: PathBuf::from("unused"),
+    };
+    assert!(failing.spawn(spec.clone()).await.is_err());
+
+    let oom_backend = FakeSandboxBackend::new(FakeGuestScenario {
+        oom_during_exec: true,
+        ..FakeGuestScenario::default()
+    });
+    let handle = oom_backend.spawn(spec).await.unwrap();
+    let mut ctrl = handle.accept_port(PORT_CONTROL).await.unwrap();
+    let _ready: GuestControlMsg = read_frame_limited_async(&mut ctrl, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap();
+    write_frame_limited_async(
+        &mut ctrl,
+        &HostControlMsg::Exec {
+            command: "claude".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            workdir: "/workspace".to_owned(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    let _logs = handle.accept_port(PORT_LOGS).await.unwrap();
+    let status = handle.stop(Duration::from_secs(1)).await.unwrap();
+    assert!(status.oom_killed);
+    assert_eq!(oom_backend.spawn_count(), 1);
+}

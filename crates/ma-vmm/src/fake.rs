@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,7 +20,7 @@ use ma_proto::{
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 const DUPLEX_BUF_BYTES: usize = 64 * 1024;
 
@@ -46,6 +47,10 @@ pub struct FakeExecContext {
 
 /// Scripted guest behavior executed by [`FakeSandboxBackend`].
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "declarative test scenario flags for independent orthogonal guest fault modes"
+)]
 pub struct FakeGuestScenario {
     /// Raw bytes emitted as `output.json` during Port `5005` harvest (when `include_output == true`).
     pub output_json: Option<Vec<u8>>,
@@ -65,6 +70,26 @@ pub struct FakeGuestScenario {
     pub echo_input_as_output: bool,
     /// Optional dynamic handler overriding static fields at `Exec` time.
     pub dynamic_handler: Option<DynamicGuestHandler>,
+    /// If set, [`SandboxBackend::spawn`] immediately fails with a VMM backend error.
+    pub spawn_error: Option<String>,
+    /// If `true`, never emits `GuestControlMsg::Ready` (triggers `boot_timeout`).
+    pub hang_before_ready: bool,
+    /// Delay inserted before emitting `GuestControlMsg::Ready`.
+    pub boot_delay: Duration,
+    /// Delay inserted during `Exec` before emitting `GuestControlMsg::Exited`.
+    pub exec_delay: Duration,
+    /// When set, periodically emits `GuestControlMsg::Heartbeat` while waiting during `Exec`.
+    pub heartbeat_interval: Option<Duration>,
+    /// If `true`, abruptly closes control stream during `Exec` to simulate a VMM crash.
+    pub crash_during_exec: bool,
+    /// If `true`, terminates during `Exec` with `VmmExitStatus::oom_killed = true`.
+    pub oom_during_exec: bool,
+    /// If `true`, ignores `HostControlMsg::Cancel` until killed by `stop()`/`destroy()`.
+    pub ignore_cancel_until_kill: bool,
+    /// Optional gate held during `Exec` until notified by a test harness.
+    pub hold_gate: Option<Arc<Notify>>,
+    /// Optional signal notified as soon as `Exec` starts running.
+    pub on_exec_started: Option<Arc<Notify>>,
 }
 
 impl Debug for FakeGuestScenario {
@@ -79,6 +104,16 @@ impl Debug for FakeGuestScenario {
             .field("send_heartbeat", &self.send_heartbeat)
             .field("echo_input_as_output", &self.echo_input_as_output)
             .field("has_dynamic_handler", &self.dynamic_handler.is_some())
+            .field("spawn_error", &self.spawn_error)
+            .field("hang_before_ready", &self.hang_before_ready)
+            .field("boot_delay", &self.boot_delay)
+            .field("exec_delay", &self.exec_delay)
+            .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("crash_during_exec", &self.crash_during_exec)
+            .field("oom_during_exec", &self.oom_during_exec)
+            .field("ignore_cancel_until_kill", &self.ignore_cancel_until_kill)
+            .field("has_hold_gate", &self.hold_gate.is_some())
+            .field("has_on_exec_started", &self.on_exec_started.is_some())
             .finish()
     }
 }
@@ -95,6 +130,16 @@ impl Default for FakeGuestScenario {
             send_heartbeat: true,
             echo_input_as_output: false,
             dynamic_handler: None,
+            spawn_error: None,
+            hang_before_ready: false,
+            boot_delay: Duration::ZERO,
+            exec_delay: Duration::ZERO,
+            heartbeat_interval: None,
+            crash_during_exec: false,
+            oom_during_exec: false,
+            ignore_cancel_until_kill: false,
+            hold_gate: None,
+            on_exec_started: None,
         }
     }
 }
@@ -105,6 +150,9 @@ pub struct FakeSandboxBackend {
     default_scenario: Arc<RwLock<FakeGuestScenario>>,
     by_agent: Arc<RwLock<BTreeMap<String, FakeGuestScenario>>>,
     staged_history: StagedHistory,
+    spawn_count: Arc<AtomicUsize>,
+    destroy_count: Arc<AtomicUsize>,
+    reap_orphan_count: Arc<AtomicUsize>,
 }
 
 impl FakeSandboxBackend {
@@ -115,6 +163,9 @@ impl FakeSandboxBackend {
             default_scenario: Arc::new(RwLock::new(default_scenario)),
             by_agent: Arc::new(RwLock::new(BTreeMap::new())),
             staged_history: Arc::new(Mutex::new(BTreeMap::new())),
+            spawn_count: Arc::new(AtomicUsize::new(0)),
+            destroy_count: Arc::new(AtomicUsize::new(0)),
+            reap_orphan_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -144,6 +195,23 @@ impl FakeSandboxBackend {
         self.staged_history.lock().get(sandbox_id).cloned()
     }
 
+    /// Returns total number of [`SandboxBackend::spawn`] attempts recorded.
+    #[must_use]
+    pub fn spawn_count(&self) -> usize {
+        self.spawn_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns total number of [`SandboxHandle::destroy`] calls recorded.
+    #[must_use]
+    pub fn destroy_count(&self) -> usize {
+        self.destroy_count.load(Ordering::SeqCst)
+    }
+
+    /// Configures a synthetic orphan count reported by the next [`SandboxBackend::reap_orphans`] call.
+    pub fn set_reap_orphan_count(&self, count: usize) {
+        self.reap_orphan_count.store(count, Ordering::SeqCst);
+    }
+
     fn scenario_for(&self, agent_name: &str) -> FakeGuestScenario {
         if let Some(found) = self.by_agent.read().get(agent_name) {
             return found.clone();
@@ -165,6 +233,8 @@ pub struct FakeSandboxHandle {
     sandbox_id: SandboxId,
     ports: BTreeMap<u32, tokio::sync::Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>>,
     guest_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    oom_killed: Arc<AtomicBool>,
+    destroy_count: Arc<AtomicUsize>,
 }
 
 impl Debug for FakeSandboxHandle {
@@ -182,6 +252,12 @@ impl SandboxBackend for FakeSandboxBackend {
     }
 
     async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        self.spawn_count.fetch_add(1, Ordering::SeqCst);
+        let scenario = self.scenario_for(&spec.agent_name);
+        if let Some(err_msg) = &scenario.spawn_error {
+            return Err(VmmError::backend(err_msg.clone()));
+        }
+
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         let (egress_tx, egress_rx) = mpsc::unbounded_channel();
         let (consult_tx, consult_rx) = mpsc::unbounded_channel();
@@ -195,9 +271,11 @@ impl SandboxBackend for FakeSandboxBackend {
         ports.insert(PORT_LOGS, tokio::sync::Mutex::new(logs_rx));
         ports.insert(PORT_TRANSFER, tokio::sync::Mutex::new(transfer_rx));
 
-        let scenario = self.scenario_for(&spec.agent_name);
         let staged_history = Arc::clone(&self.staged_history);
         let sandbox_id = spec.sandbox_id.clone();
+        let oom_killed = Arc::new(AtomicBool::new(false));
+        let oom_flag = Arc::clone(&oom_killed);
+        let destroy_count = Arc::clone(&self.destroy_count);
 
         let channels = PortChannels {
             control: control_tx,
@@ -208,18 +286,21 @@ impl SandboxBackend for FakeSandboxBackend {
         };
 
         let guest_task = tokio::spawn(async move {
-            run_fake_guest(spec, scenario, channels, staged_history).await;
+            run_fake_guest(spec, scenario, channels, staged_history, oom_flag).await;
         });
 
         Ok(Box::new(FakeSandboxHandle {
             sandbox_id,
             ports,
             guest_task: tokio::sync::Mutex::new(Some(guest_task)),
+            oom_killed,
+            destroy_count,
         }))
     }
 
     async fn reap_orphans(&self, _runtime_dir: &Path) -> Result<u32, VmmError> {
-        Ok(0)
+        let count = self.reap_orphan_count.swap(0, Ordering::SeqCst);
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 }
 
@@ -249,13 +330,23 @@ impl SandboxHandle for FakeSandboxHandle {
 
     async fn stop(&self, grace: Duration) -> Result<VmmExitStatus, VmmError> {
         let mut guard = self.guest_task.lock().await;
-        if let Some(handle) = guard.take()
-            && tokio::time::timeout(grace, handle).await.is_err()
-        {
+        if let Some(handle) = guard.take() {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(grace, handle).await.is_err() {
+                abort_handle.abort();
+                return Ok(VmmExitStatus {
+                    exit_code: None,
+                    signal: Some(9),
+                    oom_killed: self.oom_killed.load(Ordering::SeqCst),
+                });
+            }
+        }
+        let oom = self.oom_killed.load(Ordering::SeqCst);
+        if oom {
             return Ok(VmmExitStatus {
                 exit_code: None,
                 signal: Some(9),
-                oom_killed: false,
+                oom_killed: true,
             });
         }
         Ok(VmmExitStatus {
@@ -266,6 +357,7 @@ impl SandboxHandle for FakeSandboxHandle {
     }
 
     async fn destroy(&self) -> Result<(), VmmError> {
+        self.destroy_count.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.guest_task.lock().await;
         if let Some(handle) = guard.take() {
             handle.abort();
@@ -274,11 +366,16 @@ impl SandboxHandle for FakeSandboxHandle {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential 6-phase in-process guest control loop mirroring Guest Supervisor PID 1"
+)]
 async fn run_fake_guest(
     spec: SandboxSpec,
     initial_scenario: FakeGuestScenario,
     channels: PortChannels,
     staged_history: StagedHistory,
+    oom_flag: Arc<AtomicBool>,
 ) {
     let _egress = channels.egress;
     let _consult = channels.consult;
@@ -286,6 +383,14 @@ async fn run_fake_guest(
     let (host_ctrl, mut guest_ctrl) = tokio::io::duplex(DUPLEX_BUF_BYTES);
     if channels.control.send(Box::new(host_ctrl)).is_err() {
         return;
+    }
+
+    if initial_scenario.hang_before_ready {
+        std::future::pending::<()>().await;
+    }
+
+    if !initial_scenario.boot_delay.is_zero() {
+        tokio::time::sleep(initial_scenario.boot_delay).await;
     }
 
     if write_frame_limited_async(
@@ -345,6 +450,7 @@ async fn run_fake_guest(
                 env,
                 &channels.logs,
                 &mut guest_ctrl,
+                &oom_flag,
             )
             .await
             .is_ok(),
@@ -362,16 +468,21 @@ async fn run_fake_guest(
                 )
                 .await
             }
-            HostControlMsg::Cancel { .. } => write_frame_limited_async(
-                &mut guest_ctrl,
-                &GuestControlMsg::Exited {
-                    exit_code: None,
-                    signal: Some(15),
-                },
-                MAX_CONTROL_FRAME_LEN,
-            )
-            .await
-            .is_ok(),
+            HostControlMsg::Cancel { .. } => {
+                if active_scenario.ignore_cancel_until_kill {
+                    std::future::pending::<()>().await;
+                }
+                write_frame_limited_async(
+                    &mut guest_ctrl,
+                    &GuestControlMsg::Exited {
+                        exit_code: None,
+                        signal: Some(15),
+                    },
+                    MAX_CONTROL_FRAME_LEN,
+                )
+                .await
+                .is_ok()
+            }
             HostControlMsg::Shutdown => break,
         };
         if !ok {
@@ -464,6 +575,7 @@ async fn handle_fake_exec(
     env: Vec<(String, String)>,
     logs_tx: &mpsc::UnboundedSender<Box<dyn AsyncStream>>,
     guest_ctrl: &mut tokio::io::DuplexStream,
+    oom_flag: &Arc<AtomicBool>,
 ) -> Result<(), ()> {
     if let Some(handler) = &active_scenario.dynamic_handler {
         let ctx = FakeExecContext {
@@ -484,6 +596,10 @@ async fn handle_fake_exec(
         {
             active_scenario.stdout_lines.push(text);
         }
+    }
+
+    if let Some(started) = &active_scenario.on_exec_started {
+        started.notify_waiters();
     }
 
     let (host_logs, mut guest_logs) = tokio::io::duplex(DUPLEX_BUF_BYTES);
@@ -513,7 +629,30 @@ async fn handle_fake_exec(
     }
     drop(guest_logs);
 
-    if active_scenario.send_heartbeat {
+    if active_scenario.oom_during_exec {
+        oom_flag.store(true, Ordering::SeqCst);
+        return Err(());
+    }
+
+    if active_scenario.crash_during_exec {
+        return Err(());
+    }
+
+    if !active_scenario.exec_delay.is_zero() || active_scenario.hold_gate.is_some() {
+        let cancelled = wait_during_exec(active_scenario, guest_ctrl).await?;
+        if cancelled {
+            return write_frame_limited_async(
+                &mut *guest_ctrl,
+                &GuestControlMsg::Exited {
+                    exit_code: None,
+                    signal: Some(15),
+                },
+                MAX_CONTROL_FRAME_LEN,
+            )
+            .await
+            .map_err(|_err| ());
+        }
+    } else if active_scenario.send_heartbeat {
         write_frame_limited_async(
             &mut *guest_ctrl,
             &GuestControlMsg::Heartbeat { uptime_ms: 25 },
@@ -533,6 +672,82 @@ async fn handle_fake_exec(
     )
     .await
     .map_err(|_err| ())
+}
+
+async fn wait_during_exec(
+    scenario: &FakeGuestScenario,
+    guest_ctrl: &mut tokio::io::DuplexStream,
+) -> Result<bool, ()> {
+    let deadline = if scenario.exec_delay.is_zero() {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + scenario.exec_delay)
+    };
+    let mut uptime_ms: u64 = 25;
+
+    let gate = scenario.hold_gate.clone();
+    let gate_fut = async move {
+        if let Some(notify) = gate {
+            notify.notified().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(gate_fut);
+
+    let delay_fut = async move {
+        if let Some(until) = deadline {
+            tokio::time::sleep_until(until).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(delay_fut);
+
+    let mut hb_interval = scenario.heartbeat_interval.map(tokio::time::interval);
+    let mut gate_done = scenario.hold_gate.is_none();
+    let mut delay_done = deadline.is_none();
+
+    while !(gate_done && delay_done) {
+        tokio::select! {
+            () = &mut gate_fut, if !gate_done => {
+                gate_done = true;
+            }
+            () = &mut delay_fut, if !delay_done => {
+                delay_done = true;
+            }
+            () = async {
+                if let Some(ref mut iv) = hb_interval {
+                    iv.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                uptime_ms = uptime_ms.saturating_add(10);
+                write_frame_limited_async(
+                    &mut *guest_ctrl,
+                    &GuestControlMsg::Heartbeat { uptime_ms },
+                    MAX_CONTROL_FRAME_LEN,
+                )
+                .await
+                .map_err(|_err| ())?;
+            }
+            ctrl_res = read_frame_limited_async::<_, HostControlMsg>(&mut *guest_ctrl, MAX_CONTROL_FRAME_LEN) => {
+                match ctrl_res {
+                    Ok(HostControlMsg::Cancel { .. }) => {
+                        if !scenario.ignore_cancel_until_kill {
+                            return Ok(true);
+                        }
+                        // Ignore cancel and wait until forcefully aborted/stopped.
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(HostControlMsg::Shutdown) | Err(_) => return Err(()),
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn receive_staged_files(
