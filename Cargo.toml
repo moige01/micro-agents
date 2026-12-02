@@ -4,6 +4,7 @@ members = [
     "crates/ma-proto",
     "crates/ma-core",
     "crates/ma-store",
+    "crates/ma-secrets",
     "crates/ma-vmm",
     "crates/ma-flow",
     "crates/ma-cli",
@@ -21,6 +22,7 @@ publish = false
 ma-proto = { path = "crates/ma-proto" }
 ma-core = { path = "crates/ma-core" }
 ma-store = { path = "crates/ma-store" }
+ma-secrets = { path = "crates/ma-secrets" }
 ma-vmm = { path = "crates/ma-vmm" }
 ma-flow = { path = "crates/ma-flow" }
 
@@ -74,13 +76,22 @@ url = "2.5"
 mime_guess = "2"
 
 # Crypto / Security
+aes-gcm = "0.10"
+hmac = "0.12"
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
 sha2 = "0.10"
+subtle = "2.6"
+tokio-rustls = "0.26"
 zeroize = { version = "1.9", features = ["derive"] }
 rand = "0.9"
 regex = "1"
 
 # CLI / Utilities
 clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
 tempfile = "3"
 walkdir = "2.5"
 

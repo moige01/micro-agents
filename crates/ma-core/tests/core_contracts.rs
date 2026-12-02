@@ -512,3 +512,52 @@ fn exports_valid_json_schemas_for_all_manifests_and_config() {
             .expect("exported schema must compile as valid JSON Schema");
     }
 }
+
+#[test]
+fn parses_operator_listener_tokens_and_allowed_hosts_in_runtime_toml() {
+    let toml_text = r#"
+schema_version = "v1"
+runtime_dir = "/var/lib/micro-agents"
+
+[listeners.operator]
+http_bind = "0.0.0.0:8443"
+trust_proxy_tls = true
+allowed_hosts = ["agents.example.com"]
+session_ttl = "8h"
+
+[[listeners.operator.tokens]]
+name = "ci-operator"
+role = "operator"
+token_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[[listeners.operator.tokens]]
+name = "dashboard-viewer"
+role = "read_only"
+secret = "viewer_token"
+"#;
+
+    let cfg = load_runtime_config(
+        Some(toml_text),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert!(cfg.listeners.operator.trust_proxy_tls);
+    assert_eq!(
+        cfg.listeners.operator.allowed_hosts,
+        vec!["agents.example.com"]
+    );
+    assert_eq!(cfg.listeners.operator.tokens.len(), 2);
+    assert_eq!(
+        cfg.listeners.operator.tokens[0].role,
+        ma_core::config::OperatorRole::Operator
+    );
+    assert_eq!(
+        cfg.listeners.operator.tokens[1].role,
+        ma_core::config::OperatorRole::ReadOnly
+    );
+    assert_eq!(
+        cfg.listeners.operator.session_ttl,
+        Some(std::time::Duration::from_secs(8 * 3600))
+    );
+}
