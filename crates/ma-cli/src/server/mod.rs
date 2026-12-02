@@ -1,5 +1,6 @@
 //! Local Operator API daemon router assembly, three-listener isolation, and lifecycle management.
 
+pub mod actions;
 pub mod audit;
 pub mod auth;
 pub mod bundles;
@@ -22,6 +23,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use chrono::{DateTime, Utc};
+use ma_connectors::{ActionExecutor, ConnectorPoller, ConnectorRegistry};
 use ma_core::config::{RuntimeConfig, detect_wsl, validate_runtime_dir_not_drvfs};
 use ma_core::traits::{AuditStore, ObjectStore, SandboxBackend, SecretProvider, StateStore};
 use ma_flow::FlowRunner;
@@ -64,6 +66,10 @@ pub struct AppState {
     pub flow_runner: FlowRunner,
     /// Trigger event verification, deduplication, and dead-letter ingestion service.
     pub trigger_ingestor: TriggerIngestor,
+    /// Host-only output-driven Action executor supporting approval gates.
+    pub action_executor: ActionExecutor,
+    /// Registry of compiled-in external system Connectors.
+    pub connector_registry: ConnectorRegistry,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
 }
@@ -187,6 +193,29 @@ pub async fn start_daemon_with_env(
     is_wsl: bool,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<DaemonHandle> {
+    start_daemon_with_connectors(
+        config,
+        backend,
+        is_wsl,
+        env_vars,
+        ConnectorRegistry::with_defaults(),
+    )
+    .await
+}
+
+/// Variant of [`start_daemon`] accepting an explicit [`ConnectorRegistry`] (useful for overriding
+/// GitHub/GitLab API base URLs against local mock HTTP servers in tests).
+///
+/// # Errors
+///
+/// Fails fast on startup guards, secret store unlocking, TLS loading, or listener bind failures.
+pub async fn start_daemon_with_connectors(
+    config: RuntimeConfig,
+    backend: Arc<dyn SandboxBackend>,
+    is_wsl: bool,
+    env_vars: &BTreeMap<String, String>,
+    connectors: ConnectorRegistry,
+) -> Result<DaemonHandle> {
     validate_runtime_dir_not_drvfs(&config.runtime_dir, is_wsl)?;
     validate_operator_http_bind(&config.listeners.operator)?;
     ensure_runtime_dir_layout(&config.runtime_dir)?;
@@ -197,14 +226,24 @@ pub async fn start_daemon_with_env(
     let config_arc = Arc::new(config);
     let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
     let idempotency = IdempotencyCache::new();
-    let (app_state, cron_runner) =
-        build_app_state(Arc::clone(&config_arc), secret_provider, backend)?;
+    let (app_state, cron_runner, poller) = build_app_state(
+        Arc::clone(&config_arc),
+        secret_provider,
+        backend,
+        connectors,
+    )?;
 
     let shutdown = CancellationToken::new();
-    let mut tasks = Vec::with_capacity(5);
+    let mut tasks = Vec::with_capacity(6);
     tasks.push(spawn_cron_task(
         app_state.bundles.clone(),
         cron_runner,
+        shutdown.clone(),
+    ));
+    tasks.push(spawn_poller_task(
+        app_state.bundles.clone(),
+        poller,
+        app_state.trigger_ingestor.clone(),
         shutdown.clone(),
     ));
 
@@ -351,7 +390,8 @@ fn build_app_state(
     config: Arc<RuntimeConfig>,
     secret_provider: Arc<dyn SecretProvider>,
     backend: Arc<dyn SandboxBackend>,
-) -> Result<(AppState, CronRunner)> {
+    connector_registry: ConnectorRegistry,
+) -> Result<(AppState, CronRunner, ConnectorPoller)> {
     let state_store = Arc::new(
         SqliteStateStore::open(config.state_db_path())
             .context("failed opening SQLite WAL state store")?,
@@ -365,25 +405,37 @@ fn build_app_state(
             .context("failed opening local Object Store")?,
     );
     let bundles = BundleStore::new((*obj_store).clone());
+    let credential_resolver = Arc::new(CredentialResolver::new(
+        config.credentials.clone(),
+        Arc::clone(&secret_provider),
+    ));
+    let action_executor = ActionExecutor::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        connector_registry.clone(),
+        Arc::clone(&credential_resolver),
+    );
     let flow_runner = FlowRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
         Arc::clone(&backend),
         config.runtime_dir.join("sandboxes"),
-    );
-    let credential_resolver = Arc::new(CredentialResolver::new(
-        config.credentials.clone(),
-        Arc::clone(&secret_provider),
-    ));
+    )
+    .with_action_executor(action_executor.clone());
     let trigger_ingestor = TriggerIngestor::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         flow_runner.clone(),
-        credential_resolver,
+        Arc::clone(&credential_resolver),
         TriggerIngestorConfig::default(),
-    );
+    )
+    .with_connectors(connector_registry.clone());
     let cron_runner = CronRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         trigger_ingestor.clone(),
+    );
+    let poller = ConnectorPoller::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        connector_registry.clone(),
+        credential_resolver,
     );
     let app_state = AppState {
         config,
@@ -395,9 +447,53 @@ fn build_app_state(
         backend,
         flow_runner,
         trigger_ingestor,
+        action_executor,
+        connector_registry,
         started_at: Utc::now(),
     };
-    Ok((app_state, cron_runner))
+    Ok((app_state, cron_runner, poller))
+}
+
+fn spawn_poller_task(
+    bundles: BundleStore<LocalFsObjectStore>,
+    poller: ConnectorPoller,
+    ingestor: TriggerIngestor,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        // Skip the immediate first tick on startup unless polling triggers are active.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Ok(Some(digest)) = bundles.active_digest().await
+                        && let Ok(bundle) = bundles.load_bundle(&digest).await
+                    {
+                        for res in poller.poll_bundle(&bundle, Utc::now()).await {
+                            match res {
+                                Ok(batch) => {
+                                    for event in batch.events {
+                                        if let Err(err) = ingestor
+                                            .dispatch_canonical_event(&bundle, &digest, event)
+                                            .await
+                                        {
+                                            tracing::warn!(%err, trigger = %batch.trigger_name, "failed dispatching polled trigger event");
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "connector poll tick failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn spawn_cron_task(

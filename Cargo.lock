@@ -1647,6 +1647,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lru",
+ "ma-connectors",
  "ma-core",
  "ma-flow",
  "ma-proto",
@@ -1676,6 +1677,32 @@ dependencies = [
  "url",
  "utoipa",
  "zeroize",
+]
+
+[[package]]
+name = "ma-connectors"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "globset",
+ "hex",
+ "hmac",
+ "http",
+ "ma-core",
+ "ma-secrets",
+ "ma-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1712,6 +1739,7 @@ name = "ma-flow"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "cel-interpreter",
  "chrono",
@@ -1720,6 +1748,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonschema",
+ "ma-connectors",
  "ma-core",
  "ma-proto",
  "ma-secrets",

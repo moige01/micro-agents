@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+ma-connectors.workspace = true
 ma-core.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }
 ma-secrets.workspace = true
@@ -32,6 +33,7 @@ ulid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+axum.workspace = true
 ma-store.workspace = true
 ma-vmm.workspace = true
 tempfile.workspace = true

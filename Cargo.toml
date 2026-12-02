@@ -8,6 +8,7 @@ members = [
     "crates/ma-vmm",
     "crates/ma-scheduler",
     "crates/ma-workspace",
+    "crates/ma-connectors",
     "crates/ma-flow",
     "crates/ma-proxy",
     "crates/ma-cli",
@@ -29,6 +30,7 @@ ma-secrets = { path = "crates/ma-secrets" }
 ma-vmm = { path = "crates/ma-vmm" }
 ma-scheduler = { path = "crates/ma-scheduler" }
 ma-workspace = { path = "crates/ma-workspace" }
+ma-connectors = { path = "crates/ma-connectors" }
 ma-flow = { path = "crates/ma-flow" }
 ma-proxy = { path = "crates/ma-proxy" }
 

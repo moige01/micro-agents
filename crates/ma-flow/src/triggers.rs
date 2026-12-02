@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
+use ma_connectors::ConnectorRegistry;
 use ma_core::domain::{
     DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, ListFilter,
     TriggerEvent,
@@ -64,6 +65,7 @@ pub struct IngestError {
 enum ErrorKind {
     NotFound(String),
     Unauthorized(String),
+    Forbidden(String),
     PayloadTooLarge {
         max_bytes: usize,
         actual_bytes: usize,
@@ -92,6 +94,12 @@ impl IngestError {
         matches!(*self.kind, ErrorKind::Unauthorized(_))
     }
 
+    /// Returns `true` when repository allowlist or policy checks rejected the webhook.
+    #[must_use]
+    pub fn is_forbidden(&self) -> bool {
+        matches!(*self.kind, ErrorKind::Forbidden(_))
+    }
+
     /// Returns `true` when the webhook payload exceeded `max_webhook_payload_bytes`.
     #[must_use]
     pub fn is_payload_too_large(&self) -> bool {
@@ -116,6 +124,7 @@ impl Display for IngestError {
         match &*self.kind {
             ErrorKind::NotFound(msg) => write!(f, "not found: {msg}"),
             ErrorKind::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+            ErrorKind::Forbidden(msg) => write!(f, "forbidden: {msg}"),
             ErrorKind::PayloadTooLarge {
                 max_bytes,
                 actual_bytes,
@@ -180,19 +189,21 @@ pub struct TriggerIngestor {
     state: Arc<dyn StateStore>,
     flow_runner: FlowRunner,
     credentials: Arc<CredentialResolver>,
+    connectors: ConnectorRegistry,
     config: TriggerIngestorConfig,
 }
 
 impl Debug for TriggerIngestor {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("TriggerIngestor")
+            .field("connectors", &self.connectors)
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
 
 impl TriggerIngestor {
-    /// Creates a new [`TriggerIngestor`].
+    /// Creates a new [`TriggerIngestor`] pre-wired with the default built-in Connectors.
     #[must_use]
     pub fn new(
         state: Arc<dyn StateStore>,
@@ -204,8 +215,16 @@ impl TriggerIngestor {
             state,
             flow_runner,
             credentials,
+            connectors: ConnectorRegistry::with_defaults(),
             config,
         }
+    }
+
+    /// Replaces the [`ConnectorRegistry`] used for compiled-in webhook verification and normalization.
+    #[must_use]
+    pub fn with_connectors(mut self, connectors: ConnectorRegistry) -> Self {
+        self.connectors = connectors;
+        self
     }
 
     /// Returns the configured maximum webhook payload size in bytes.
@@ -254,6 +273,20 @@ impl TriggerIngestor {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
             .collect();
+
+        // Delegate to compiled-in Connector (for example `github`, `gitlab`) when registered.
+        if let Some(connector) = self.connectors.get(&trigger.connector) {
+            return self
+                .ingest_connector_webhook(
+                    bundle,
+                    bundle_digest,
+                    trigger,
+                    connector,
+                    headers,
+                    &request.body,
+                )
+                .await;
+        }
 
         self.verify_webhook_auth(trigger, &headers, &request.body, now)
             .await?;
@@ -389,6 +422,78 @@ impl TriggerIngestor {
         }
 
         Ok(outcome)
+    }
+
+    async fn ingest_connector_webhook(
+        &self,
+        bundle: &ManifestBundle,
+        bundle_digest: &BundleDigest,
+        trigger: &TriggerManifest,
+        connector: Arc<dyn ma_core::traits::Connector>,
+        headers: BTreeMap<String, String>,
+        body: &bytes::Bytes,
+    ) -> Result<IngestOutcome, IngestError> {
+        let Some(cred_name) = &trigger.webhook_credential else {
+            return Err(IngestError::new(ErrorKind::Unauthorized(format!(
+                "trigger '{}' has no webhook_credential configured",
+                trigger.name
+            ))));
+        };
+        let creds = self
+            .credentials
+            .resolve_credential(cred_name)
+            .await
+            .map_err(|err| {
+                IngestError::new(ErrorKind::Unauthorized(format!(
+                    "failed resolving webhook credential '{cred_name}': {err}"
+                )))
+            })?;
+
+        let normalized_req = WebhookRequest {
+            headers: headers.clone(),
+            body: body.clone(),
+        };
+        let events = match connector
+            .verify_and_parse_webhook(&normalized_req, trigger, &creds)
+            .await
+        {
+            Ok(evts) => evts,
+            Err(err) if err.is_unauthorized() => {
+                return Err(IngestError::new(ErrorKind::Unauthorized(err.to_string())));
+            }
+            Err(err) if err.is_forbidden() => {
+                return Err(IngestError::new(ErrorKind::Forbidden(err.to_string())));
+            }
+            Err(err) if err.is_invalid_input() => {
+                let reason = err.to_string();
+                let raw_text = String::from_utf8_lossy(body).into_owned();
+                let dlq_id = self
+                    .record_dead_letter(
+                        &trigger.name,
+                        &reason,
+                        json!({ "raw_body": raw_text, "headers": headers }),
+                    )
+                    .await?;
+                return Ok(IngestOutcome::DeadLettered {
+                    dead_letter_id: dlq_id,
+                    reason,
+                });
+            }
+            Err(err) => {
+                return Err(IngestError::new(ErrorKind::BadRequest(err.to_string())));
+            }
+        };
+
+        let Some(first_event) = events.into_iter().next() else {
+            return Ok(IngestOutcome::Ignored {
+                reason: format!(
+                    "connector '{}' ignored webhook event for trigger '{}'",
+                    trigger.connector, trigger.name
+                ),
+            });
+        };
+        self.dispatch_trigger_event(bundle, bundle_digest, trigger, first_event)
+            .await
     }
 
     async fn find_dead_letter(

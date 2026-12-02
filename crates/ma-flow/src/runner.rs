@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use dashmap::DashMap;
+use ma_connectors::{ActionDispatchOutcome, ActionDispatchSpec, ActionExecutor};
 use ma_core::domain::{
     ActionRecord, ActionStatus, ArtifactRecord, FailureClass, FailureCode, FlowRunRecord,
     FlowRunStatus, InvocationRecord, InvocationStatus, ListFilter, PhaseTimings, TriggerEvent,
@@ -266,6 +267,7 @@ pub struct FlowRunner {
     backend: Arc<dyn SandboxBackend>,
     sandboxes_dir: PathBuf,
     coordinator: Arc<ConcurrencyCoordinator>,
+    action_executor: Option<ActionExecutor>,
     retry_backoff_base: Duration,
     retry_backoff_max: Duration,
 }
@@ -275,6 +277,7 @@ impl Debug for FlowRunner {
         f.debug_struct("FlowRunner")
             .field("backend", &self.backend.name())
             .field("sandboxes_dir", &self.sandboxes_dir)
+            .field("has_action_executor", &self.action_executor.is_some())
             .field("retry_backoff_base", &self.retry_backoff_base)
             .field("retry_backoff_max", &self.retry_backoff_max)
             .finish_non_exhaustive()
@@ -296,9 +299,17 @@ impl FlowRunner {
             backend,
             sandboxes_dir,
             coordinator: Arc::new(ConcurrencyCoordinator::default()),
+            action_executor: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
             retry_backoff_max: DEFAULT_RETRY_BACKOFF_MAX,
         }
+    }
+
+    /// Attaches a host-only [`ActionExecutor`] for executing `kind: action` steps.
+    #[must_use]
+    pub fn with_action_executor(mut self, executor: ActionExecutor) -> Self {
+        self.action_executor = Some(executor);
+        self
     }
 
     /// Configures retry backoff base and ceiling delays (useful for fast deterministic tests).
@@ -1244,9 +1255,31 @@ impl FlowRunner {
         cel_ctx: &CelContext,
         event: Option<&TriggerEvent>,
     ) -> Result<ActionStepOutcome, InvocationFailure> {
+        // ADR-0001: Target scope (`repo`, `pr_number`, `commit_sha`) MUST bind strictly from
+        // trusted Trigger Event / operator input context — NEVER from untrusted `steps.*` output.
+        for (field, expr) in &step.target {
+            if expr.contains("steps.") {
+                return Err(InvocationFailure::new(
+                    FailureClass::Policy,
+                    FailureCode::InternalError,
+                    format!(
+                        "action step '{}' target.{field} references untrusted step output ('{expr}'); target must bind strictly from trusted Trigger Event context (ADR-0001)",
+                        step.id
+                    ),
+                ));
+            }
+        }
+
+        let trusted_event_json = event
+            .and_then(|e| serde_json::to_value(e).ok())
+            .unwrap_or_else(|| Value::Object(JsonMap::new()));
+        let trusted_target_ctx = CelContext::new()
+            .with_event(trusted_event_json)
+            .with_input(run.input_json.clone());
+
         let connector_expr = step.connector.as_deref().unwrap_or("http");
         let connector = if connector_expr.trim() == "event.connector" {
-            eval_string(connector_expr, cel_ctx).unwrap_or_else(|_| {
+            eval_string(connector_expr, &trusted_target_ctx).unwrap_or_else(|_| {
                 event.map_or_else(|| "manual".to_owned(), |e| e.connector.clone())
             })
         } else {
@@ -1257,11 +1290,81 @@ impl FlowRunner {
             .clone()
             .unwrap_or_else(|| "action.exec".to_owned());
 
-        let target_json = evaluate_cel_map(&step.target, cel_ctx, &step.id, "target")?;
+        let target_json = evaluate_cel_map(&step.target, &trusted_target_ctx, &step.id, "target")?;
         let params_json = evaluate_cel_map(&step.params, cel_ctx, &step.id, "params")?;
-
-        let now = Utc::now();
         let approval = step.approval.unwrap_or(ActionApproval::Auto);
+
+        let credential_profile = step
+            .credential_by_connector
+            .get(&connector)
+            .cloned()
+            .or_else(|| step.credential.clone());
+
+        if let Some(executor) = &self.action_executor {
+            let spec = ActionDispatchSpec {
+                flow_run_id: run.id.clone(),
+                step_id: step.id.clone(),
+                connector,
+                capability,
+                credential_profile,
+                approval,
+                target: target_json,
+                params: params_json,
+            };
+            let outcome = executor.dispatch(spec).await.map_err(|err| {
+                let class = if err.is_policy() {
+                    FailureClass::Policy
+                } else {
+                    FailureClass::Connector
+                };
+                InvocationFailure::new(
+                    class,
+                    FailureCode::InternalError,
+                    format!("host action step '{}' failed: {err}", step.id),
+                )
+            })?;
+            return match outcome {
+                ActionDispatchOutcome::WaitingApproval { .. } => {
+                    Ok(ActionStepOutcome::WaitingApproval)
+                }
+                ActionDispatchOutcome::DryRun { record } => Ok(ActionStepOutcome::Completed(
+                    record
+                        .result_json
+                        .unwrap_or_else(|| json!({ "dry_run": true })),
+                )),
+                ActionDispatchOutcome::Executed { outcome, .. } => {
+                    Ok(ActionStepOutcome::Completed(outcome.result))
+                }
+            };
+        }
+
+        self.record_fallback_action_step(
+            run,
+            step,
+            connector,
+            capability,
+            approval,
+            target_json,
+            params_json,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fallback action persistence helper carries evaluated action step fields"
+    )]
+    async fn record_fallback_action_step(
+        &self,
+        run: &FlowRunRecord,
+        step: &FlowStep,
+        connector: String,
+        capability: String,
+        approval: ActionApproval,
+        target_json: Value,
+        params_json: Value,
+    ) -> Result<ActionStepOutcome, InvocationFailure> {
+        let now = Utc::now();
         let status = match approval {
             ActionApproval::RequireHuman => ActionStatus::WaitingApproval,
             ActionApproval::DryRun => ActionStatus::Succeeded,

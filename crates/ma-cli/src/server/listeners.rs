@@ -37,7 +37,7 @@ use crate::server::auth::{
     IdempotencyCache, OperatorAuthState, idempotency_middleware, operator_http_auth_middleware,
     session_router,
 };
-use crate::server::{audit, bundles, catalog, openapi, runs, secrets, status, triggers};
+use crate::server::{actions, audit, bundles, catalog, openapi, runs, secrets, status, triggers};
 
 /// Prometheus text exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -280,6 +280,7 @@ fn base_operator_routes(state: AppState) -> Router {
         .merge(catalog::router(state.clone()))
         .merge(runs::router(state.clone()))
         .merge(triggers::router(state.clone()))
+        .merge(actions::router(state.clone()))
         .merge(audit::router(state.clone()))
         .merge(secrets::router(state))
         .merge(openapi::router())

@@ -215,8 +215,10 @@ pub enum ActionStatus {
     WaitingApproval,
     /// Approved by an operator and queued for host execution.
     Approved,
-    /// Rejected by an operator.
+    /// Rejected by an operator (non-retried).
     Rejected,
+    /// Approval wait window expired before operator decision (non-retried).
+    TimedOut,
     /// Currently executing against the external Connector.
     Executing,
     /// Completed successfully.
@@ -225,6 +227,17 @@ pub enum ActionStatus {
     Failed,
     /// Cancelled or superseded before execution.
     Cancelled,
+}
+
+impl ActionStatus {
+    /// Returns `true` when the Action has reached a terminal state.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Rejected | Self::TimedOut | Self::Succeeded | Self::Failed | Self::Cancelled
+        )
+    }
 }
 
 /// Persisted Flow Run state record in `state/runtime.db`.
@@ -426,6 +439,19 @@ pub struct ListFilter {
     pub flow_name: Option<String>,
     /// Optional Flow Run status filter.
     pub status: Option<FlowRunStatus>,
+    /// Opaque pagination cursor from a previous [`Page`].
+    pub cursor: Option<String>,
+    /// Maximum items to return (clamped to `1..=200`).
+    pub limit: usize,
+}
+
+/// Query parameters for cursor-paginated Action listing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionListFilter {
+    /// Optional Action status filter.
+    pub status: Option<ActionStatus>,
+    /// Optional owning Flow Run filter.
+    pub flow_run_id: Option<FlowRunId>,
     /// Opaque pagination cursor from a previous [`Page`].
     pub cursor: Option<String>,
     /// Maximum items to return (clamped to `1..=200`).
