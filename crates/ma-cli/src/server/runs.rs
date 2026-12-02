@@ -1,11 +1,13 @@
 //! Flow Run execution, inspection, Invocation lookup, and Artifact retrieval routes.
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use ma_core::domain::{ArtifactRecord, FlowRunRecord, InvocationRecord, ListFilter, Page};
+use ma_core::domain::{
+    ArtifactRecord, DiagnosticBundle, FlowRunRecord, InvocationRecord, ListFilter, Page,
+};
 use ma_core::ids::{ArtifactId, FlowRunId, InvocationId};
 use ma_core::traits::ObjectStore;
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,12 @@ use serde_json::Value;
 
 use crate::problem::{ApiResult, ProblemDetails};
 use crate::server::AppState;
+
+/// Maximum Artifact size eligible for safe inline browser preview (`1 MiB`, ADR-0009).
+pub const MAX_ARTIFACT_PREVIEW_BYTES: usize = 1024 * 1024;
+
+/// Strict Content-Security-Policy applied to all Artifact download and preview responses.
+pub const ARTIFACT_CSP: &str = "default-src 'self'; script-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 /// Request payload for `POST /api/v1/flows/{name}/runs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +52,25 @@ pub struct ListRunsQuery {
     pub limit: Option<usize>,
 }
 
+/// Query parameters for `GET /api/v1/artifacts/{id}/content`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArtifactContentQuery {
+    /// When set (`1`, `true`, `yes`), enforces the `1 MiB` safe plain-text/JSON/Markdown inline
+    /// preview cap instead of attachment download.
+    pub preview: Option<String>,
+}
+
+impl ArtifactContentQuery {
+    fn is_preview(&self) -> bool {
+        self.preview.as_deref().is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+    }
+}
+
 /// Builds the flow-runs, invocations, and artifacts sub-router.
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -52,8 +79,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flow-runs/{id}", get(get_flow_run))
         .route("/api/v1/flow-runs/{id}/cancel", post(cancel_flow_run))
         .route("/api/v1/invocations/{id}", get(get_invocation))
+        .route(
+            "/api/v1/invocations/{id}/diagnostic-bundle",
+            get(get_invocation_diagnostic_bundle),
+        )
         .route("/api/v1/artifacts/{id}", get(get_artifact))
         .route("/api/v1/artifacts/{id}/content", get(get_artifact_content))
+        .route("/api/v1/artifacts/{id}/preview", get(get_artifact_preview))
         .with_state(state)
 }
 
@@ -248,43 +280,237 @@ async fn get_artifact(
     Ok(Json(art))
 }
 
+async fn get_invocation_diagnostic_bundle(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Json<DiagnosticBundle>> {
+    let instance = format!("/api/v1/invocations/{raw_id}/diagnostic-bundle");
+    let id: InvocationId = raw_id.parse().map_err(|err| {
+        ProblemDetails::bad_request(format!("invalid invocation id '{raw_id}': {err}"))
+            .with_instance(&instance)
+    })?;
+    let Some(inv) = state
+        .state
+        .get_invocation(&id)
+        .await
+        .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(&instance))?
+    else {
+        return Err(
+            ProblemDetails::not_found(format!("invocation '{id}' not found"))
+                .with_instance(&instance)
+                .into(),
+        );
+    };
+    let Some(bundle_key) = inv.diagnostic_bundle_key else {
+        return Err(ProblemDetails::not_found(format!(
+            "invocation '{id}' has no diagnostic bundle"
+        ))
+        .with_instance(&instance)
+        .into());
+    };
+    let bytes = state.objects.get(&bundle_key).await.map_err(|err| {
+        if err.is_not_found() {
+            ProblemDetails::not_found(format!("diagnostic bundle for '{id}' not found"))
+                .with_instance(&instance)
+        } else {
+            ProblemDetails::internal(err.to_string()).with_instance(&instance)
+        }
+    })?;
+    let bundle: DiagnosticBundle = serde_json::from_slice(&bytes).map_err(|err| {
+        ProblemDetails::internal(format!("failed decoding diagnostic bundle JSON: {err}"))
+            .with_instance(&instance)
+    })?;
+    Ok(Json(bundle))
+}
+
 async fn get_artifact_content(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    Query(query): Query<ArtifactContentQuery>,
+) -> ApiResult<Response> {
+    serve_artifact_bytes(
+        &state,
+        &raw_id,
+        query.is_preview(),
+        &format!("/api/v1/artifacts/{raw_id}/content"),
+    )
+    .await
+}
+
+async fn get_artifact_preview(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Response> {
+    serve_artifact_bytes(
+        &state,
+        &raw_id,
+        true,
+        &format!("/api/v1/artifacts/{raw_id}/preview"),
+    )
+    .await
+}
+
+async fn serve_artifact_bytes(
+    state: &AppState,
+    raw_id: &str,
+    preview: bool,
+    instance: &str,
 ) -> ApiResult<Response> {
     let id: ArtifactId = raw_id.parse().map_err(|err| {
         ProblemDetails::bad_request(format!("invalid artifact id '{raw_id}': {err}"))
-            .with_instance(format!("/api/v1/artifacts/{raw_id}/content"))
+            .with_instance(instance)
     })?;
     let Some(art) = state
         .state
         .get_artifact(&id)
         .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()))?
+        .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(instance))?
     else {
         return Err(
             ProblemDetails::not_found(format!("artifact '{id}' not found"))
-                .with_instance(format!("/api/v1/artifacts/{id}/content"))
+                .with_instance(instance)
                 .into(),
         );
     };
+
+    if preview {
+        if art.size_bytes > MAX_ARTIFACT_PREVIEW_BYTES as u64 {
+            return Err(ProblemDetails::payload_too_large(format!(
+                "artifact '{}' ({} bytes) exceeds the 1 MiB ({} bytes) safe inline preview cap; download as attachment instead",
+                art.path, art.size_bytes, MAX_ARTIFACT_PREVIEW_BYTES
+            ))
+            .with_instance(instance)
+            .into());
+        }
+        let preview_ct = classify_safe_preview_content_type(&art).ok_or_else(|| {
+            ProblemDetails::unsupported_media_type(format!(
+                "artifact '{}' ({}) is not eligible for safe inline preview; download as attachment instead",
+                art.path, art.content_type
+            ))
+            .with_instance(instance)
+        })?;
+
+        let bytes = state
+            .objects
+            .get(&art.object_key)
+            .await
+            .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(instance))?;
+
+        if bytes.len() > MAX_ARTIFACT_PREVIEW_BYTES {
+            return Err(ProblemDetails::payload_too_large(format!(
+                "artifact '{}' ({} bytes) exceeds the 1 MiB ({} bytes) safe inline preview cap; download as attachment instead",
+                art.path,
+                bytes.len(),
+                MAX_ARTIFACT_PREVIEW_BYTES
+            ))
+            .with_instance(instance)
+            .into());
+        }
+        if std::str::from_utf8(&bytes).is_err() {
+            return Err(ProblemDetails::unsupported_media_type(format!(
+                "artifact '{}' is not valid UTF-8 text and cannot be previewed inline",
+                art.path
+            ))
+            .with_instance(instance)
+            .into());
+        }
+
+        let mut resp = (StatusCode::OK, bytes).into_response();
+        let headers = resp.headers_mut();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(preview_ct));
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("inline"),
+        );
+        attach_hardened_artifact_headers(headers);
+        return Ok(resp);
+    }
+
     let bytes = state
         .objects
         .get(&art.object_key)
         .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()))?;
+        .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(instance))?;
 
     let mut resp = (StatusCode::OK, bytes).into_response();
+    let headers = resp.headers_mut();
     if let Ok(ct) = HeaderValue::from_str(&art.content_type) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+        headers.insert(header::CONTENT_TYPE, ct);
     }
-    resp.headers_mut().insert(
+    headers.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_static("attachment"),
     );
-    resp.headers_mut().insert(
+    attach_hardened_artifact_headers(headers);
+    Ok(resp)
+}
+
+fn attach_hardened_artifact_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    Ok(resp)
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(ARTIFACT_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
+fn classify_safe_preview_content_type(art: &ArtifactRecord) -> Option<&'static str> {
+    let mime = art
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = std::path::Path::new(&art.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let ext_str = ext.as_deref();
+
+    // Never preview active/HTML/SVG/script content inline.
+    if matches!(
+        mime.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/javascript"
+            | "text/javascript"
+    ) || matches!(ext_str, Some("html" | "htm" | "svg"))
+    {
+        return None;
+    }
+
+    if mime == "application/json"
+        || mime.ends_with("+json")
+        || matches!(ext_str, Some("json" | "jsonl"))
+    {
+        return Some("application/json; charset=utf-8");
+    }
+
+    if matches!(
+        mime.as_str(),
+        "text/plain"
+            | "text/markdown"
+            | "text/x-markdown"
+            | "text/csv"
+            | "text/yaml"
+            | "text/x-diff"
+            | "text/x-patch"
+            | "application/yaml"
+            | "application/toml"
+    ) || matches!(
+        ext_str,
+        Some("md" | "markdown" | "txt" | "log" | "diff" | "patch" | "yaml" | "yml")
+    ) {
+        return Some("text/plain; charset=utf-8");
+    }
+
+    None
 }

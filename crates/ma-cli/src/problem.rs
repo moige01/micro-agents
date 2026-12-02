@@ -95,6 +95,17 @@ impl ProblemDetails {
         )
     }
 
+    /// Creates a `415 Unsupported Media Type` problem response.
+    #[must_use]
+    pub fn unsupported_media_type(detail: impl Into<String>) -> Self {
+        Self::new(
+            "https://micro-agents.dev/problems/unsupported-media-type",
+            "Unsupported Media Type",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            detail,
+        )
+    }
+
     /// Creates a `422 Unprocessable Entity` problem response with optional validation errors.
     #[must_use]
     pub fn unprocessable(detail: impl Into<String>, errors: Vec<ValidationIssue>) -> Self {

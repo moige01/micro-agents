@@ -38,8 +38,8 @@ use crate::server::auth::{
     session_router,
 };
 use crate::server::{
-    actions, alerts, audit, bundles, catalog, observability, openapi, runs, secrets, status,
-    triggers,
+    actions, alerts, audit, bundles, catalog, dashboard, observability, openapi, runs, secrets,
+    status, triggers,
 };
 
 /// Prometheus text exposition content type.
@@ -333,7 +333,7 @@ pub fn build_operator_http_router(
 ) -> Router {
     base_operator_routes(state)
         .merge(session_router(auth.clone()))
-        .fallback(not_found_fallback)
+        .fallback(dashboard::serve_dashboard_fallback)
         .layer(middleware::from_fn_with_state(
             idempotency,
             idempotency_middleware,
