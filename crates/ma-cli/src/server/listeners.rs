@@ -37,7 +37,10 @@ use crate::server::auth::{
     IdempotencyCache, OperatorAuthState, idempotency_middleware, operator_http_auth_middleware,
     session_router,
 };
-use crate::server::{actions, audit, bundles, catalog, openapi, runs, secrets, status, triggers};
+use crate::server::{
+    actions, alerts, audit, bundles, catalog, observability, openapi, runs, secrets, status,
+    triggers,
+};
 
 /// Prometheus text exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -282,6 +285,8 @@ fn base_operator_routes(state: AppState) -> Router {
         .merge(triggers::router(state.clone()))
         .merge(actions::router(state.clone()))
         .merge(audit::router(state.clone()))
+        .merge(observability::router(state.clone()))
+        .merge(alerts::router(state.clone()))
         .merge(secrets::router(state))
         .merge(openapi::router())
 }
@@ -385,6 +390,18 @@ pub struct ReadyzResponse {
     pub database: ReadinessCheck,
     /// Host secrets provider readiness.
     pub secrets: ReadinessCheck,
+    /// Active VMM backend readiness.
+    pub vmm_backend: ReadinessCheck,
+    /// VMM `spawn_breaker` circuit breaker readiness.
+    pub spawn_breaker: ReadinessCheck,
+    /// Host memory/CPU pressure brake readiness.
+    pub pressure_brake: ReadinessCheck,
+    /// SQLite WAL size and reachability check.
+    pub sqlite_wal: ReadinessCheck,
+    /// Pluggable Object Store reachability check.
+    pub object_store: ReadinessCheck,
+    /// Registered Connectors health check.
+    pub connectors: ReadinessCheck,
 }
 
 /// Builds the strictly isolated Observability & Health [`Router`].
@@ -412,20 +429,10 @@ async fn get_healthz(State(state): State<AppState>) -> ApiResult<Json<HealthzRes
 }
 
 async fn get_readyz(State(state): State<AppState>) -> Response {
-    let db_res = state.state.wal_size_bytes().await;
+    let report = state.observability.evaluate_readyz().await;
     let secrets_res = state.secrets.list_metadata().await;
     let bundle_res = state.bundles.active_digest().await;
 
-    let db_check = match &db_res {
-        Ok(wal) => ReadinessCheck {
-            ok: true,
-            detail: Some(format!("wal_size_bytes={wal}")),
-        },
-        Err(err) => ReadinessCheck {
-            ok: false,
-            detail: Some(err.to_string()),
-        },
-    };
     let secrets_check = match &secrets_res {
         Ok(items) => ReadinessCheck {
             ok: true,
@@ -436,8 +443,13 @@ async fn get_readyz(State(state): State<AppState>) -> Response {
             detail: Some(err.to_string()),
         },
     };
+    let to_check = |sub: ma_obs::service::SubsystemHealth| ReadinessCheck {
+        ok: sub.ok,
+        detail: sub.detail,
+    };
+    let db_check = to_check(report.sqlite_wal.clone());
     let active_bundle_digest = bundle_res.ok().flatten();
-    let ready = db_check.ok && secrets_check.ok;
+    let ready = report.ready && secrets_check.ok;
     let status_code = if ready {
         StatusCode::OK
     } else {
@@ -453,28 +465,26 @@ async fn get_readyz(State(state): State<AppState>) -> Response {
         active_bundle_digest,
         database: db_check,
         secrets: secrets_check,
+        vmm_backend: to_check(report.vmm_backend),
+        spawn_breaker: to_check(report.spawn_breaker),
+        pressure_brake: to_check(report.pressure_brake),
+        sqlite_wal: to_check(report.sqlite_wal),
+        object_store: to_check(report.object_store),
+        connectors: to_check(report.connectors),
     };
     (status_code, Json(payload)).into_response()
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Response {
-    let wal_size = state.state.wal_size_bytes().await.unwrap_or(0);
     let secrets_count = state
         .secrets
         .list_metadata()
         .await
         .map_or(0, |items| items.len());
-    let body = format!(
-        "# HELP micro_agents_up Whether the Micro Agents runtime is running.\n\
-         # TYPE micro_agents_up gauge\n\
-         micro_agents_up 1\n\
-         # HELP micro_agents_sqlite_wal_bytes Current runtime.db WAL size in bytes.\n\
-         # TYPE micro_agents_sqlite_wal_bytes gauge\n\
-         micro_agents_sqlite_wal_bytes {wal_size}\n\
-         # HELP micro_agents_secrets_count Number of configured host secrets.\n\
-         # TYPE micro_agents_secrets_count gauge\n\
-         micro_agents_secrets_count {secrets_count}\n"
-    );
+    let body = state
+        .observability
+        .render_prometheus_metrics(secrets_count)
+        .await;
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

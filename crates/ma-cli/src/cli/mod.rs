@@ -1,10 +1,12 @@
 //! Top-level Clap CLI argument definitions, `--context` dispatch, and semantic exit code mapping.
 
 pub mod actions;
+pub mod alerts;
 pub mod bundles;
 pub mod context;
 pub mod daemon;
 pub mod dlq;
+pub mod logs;
 pub mod runs;
 pub mod secrets;
 pub mod triggers;
@@ -81,6 +83,10 @@ pub enum Command {
     Reject(actions::RejectArgs),
     /// Inspect and resubmit host-only Actions.
     Actions(actions::ActionsArgs),
+    /// List and acknowledge persisted Runtime alerts.
+    Alerts(alerts::AlertsArgs),
+    /// Inspect or follow (`-f`) redacted Port `5004` Invocation logs.
+    Logs(logs::LogsArgs),
 }
 
 /// Outcome returned by [`run_cli_with_exit`] distinguishing normal output from `--help`/`--version`.
@@ -178,6 +184,8 @@ where
         Command::Actions(a_args) => {
             actions::execute_actions(a_args, &client, cli.json, style).await
         }
+        Command::Alerts(a_args) => alerts::execute(a_args, &client, cli.json, style).await,
+        Command::Logs(l_args) => logs::execute(l_args, &client, cli.json).await,
     }
 }
 
