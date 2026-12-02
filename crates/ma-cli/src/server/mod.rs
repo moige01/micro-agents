@@ -1,10 +1,12 @@
 //! Local Operator API daemon router assembly, three-listener isolation, and lifecycle management.
 
+pub mod alerts;
 pub mod audit;
 pub mod auth;
 pub mod bundles;
 pub mod catalog;
 pub mod listeners;
+pub mod observability;
 pub mod openapi;
 pub mod runs;
 pub mod secrets;
@@ -23,15 +25,21 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use chrono::{DateTime, Utc};
 use ma_core::config::{RuntimeConfig, detect_wsl, validate_runtime_dir_not_drvfs};
-use ma_core::traits::{AuditStore, ObjectStore, SandboxBackend, SecretProvider, StateStore};
+use ma_core::traits::{
+    AuditStore, ObjectStore, ResourceProbe, SandboxBackend, SecretProvider, StateStore,
+};
 use ma_flow::FlowRunner;
 use ma_flow::cron::CronRunner;
 use ma_flow::triggers::{TriggerIngestor, TriggerIngestorConfig};
+use ma_obs::ring_buffer::ProxyCountersSnapshot;
+use ma_obs::rollups::{RollupStoreConfig, SqliteMetricsStore};
+use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
 use ma_proxy::audit::SqliteAuditStore;
 use ma_secrets::{
     CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
 };
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
+use ma_vmm::probe::SystemResourceProbe;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -64,6 +72,8 @@ pub struct AppState {
     pub flow_runner: FlowRunner,
     /// Trigger event verification, deduplication, and dead-letter ingestion service.
     pub trigger_ingestor: TriggerIngestor,
+    /// Unified observability facade (live ring buffer, weekly rollups, Prometheus, logs, events, alerts).
+    pub observability: ObservabilityService,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
 }
@@ -85,6 +95,7 @@ pub struct DaemonHandle {
     operator_http_addr: Option<SocketAddr>,
     webhook_http_addr: Option<SocketAddr>,
     observability_http_addr: Option<SocketAddr>,
+    observability: ObservabilityService,
     reload: ReloadHandle,
     shutdown: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
@@ -95,6 +106,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn sock_path(&self) -> &Path {
         &self.sock_path
+    }
+
+    /// Returns the live [`ObservabilityService`] facade attached to this daemon.
+    #[must_use]
+    pub fn observability(&self) -> &ObservabilityService {
+        &self.observability
     }
 
     /// Returns the bound Operator HTTP/TLS listener address, when enabled.
@@ -201,12 +218,17 @@ pub async fn start_daemon_with_env(
         build_app_state(Arc::clone(&config_arc), secret_provider, backend)?;
 
     let shutdown = CancellationToken::new();
-    let mut tasks = Vec::with_capacity(5);
+    let mut tasks = Vec::with_capacity(6);
     tasks.push(spawn_cron_task(
         app_state.bundles.clone(),
         cron_runner,
         shutdown.clone(),
     ));
+    tasks.push(spawn_live_sampler_task(
+        app_state.observability.clone(),
+        shutdown.clone(),
+    ));
+    let observability_handle = app_state.observability.clone();
 
     // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
     let uds_router =
@@ -265,6 +287,7 @@ pub async fn start_daemon_with_env(
         operator_http_addr,
         webhook_http_addr,
         observability_http_addr,
+        observability: observability_handle,
         reload,
         shutdown,
         tasks,
@@ -381,6 +404,22 @@ fn build_app_state(
         credential_resolver,
         TriggerIngestorConfig::default(),
     );
+    let metrics_store = SqliteMetricsStore::open(
+        config.runtime_dir.join("telemetry"),
+        RollupStoreConfig::default(),
+    )
+    .context("failed opening time-partitioned SQLite telemetry rollup store")?;
+    let probe: Arc<dyn ResourceProbe> = Arc::new(SystemResourceProbe::new(&config.runtime_dir));
+    let observability = ObservabilityService::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        probe,
+        metrics_store,
+        ObservabilityServiceConfig {
+            vmm_backend_name: backend.name().to_owned(),
+            ..ObservabilityServiceConfig::default()
+        },
+    );
     let cron_runner = CronRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         trigger_ingestor.clone(),
@@ -395,9 +434,28 @@ fn build_app_state(
         backend,
         flow_runner,
         trigger_ingestor,
+        observability,
         started_at: Utc::now(),
     };
     Ok((app_state, cron_runner))
+}
+
+fn spawn_live_sampler_task(
+    observability: ObservabilityService,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let _ = observability.sample_live_once(&[], ProxyCountersSnapshot::default());
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn spawn_cron_task(
