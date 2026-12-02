@@ -354,6 +354,21 @@ pub struct ConsultTarget {
     pub input_schema_json: String,
 }
 
+/// Descriptor of an Artifact produced by a Consultation callee, downloadable via `FetchArtifact`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConsultArtifactDescriptor {
+    /// Unique persisted Artifact identifier (`art_...`).
+    pub artifact_id: String,
+    /// Logical artifact path relative to `/run/artifacts/` (for example `review-report.md`).
+    pub name: String,
+    /// MIME media type.
+    pub content_type: String,
+    /// Payload size in bytes.
+    pub size_bytes: u64,
+    /// Lowercase hex SHA-256 digest of the stored Artifact bytes.
+    pub sha256: String,
+}
+
 /// Requests sent from `ma-consult` to the Host Runtime over Port `5003`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -370,6 +385,9 @@ pub enum ConsultRequest {
         idempotency_key: Option<String>,
         /// Optional caller timeout hint in milliseconds.
         timeout_ms: Option<u64>,
+        /// Number of `--attach` files streamed immediately after this request.
+        #[serde(default)]
+        attachment_count: u32,
     },
     /// Dispatch a detached consultation under the current Flow Run.
     InvokeAsync {
@@ -379,6 +397,26 @@ pub enum ConsultRequest {
         input_json: String,
         /// Optional parent-scoped idempotency key.
         idempotency_key: Option<String>,
+        /// Number of `--attach` files streamed immediately after this request.
+        #[serde(default)]
+        attachment_count: u32,
+    },
+    /// Announces the start of one caller `--attach` file staged into the callee's `/run/inputs/*`.
+    AttachStart {
+        /// Safe relative filename or path under `/run/inputs/`.
+        path: String,
+        /// Declared file size in bytes.
+        size_bytes: u64,
+    },
+    /// Bounded attachment payload chunk (`<= MAX_CHUNK_LEN`).
+    AttachChunk {
+        /// Raw payload bytes.
+        data: Vec<u8>,
+    },
+    /// Marks the end of the current attachment file with sender SHA-256 verification.
+    AttachEnd {
+        /// Lowercase hex SHA-256 digest computed by the sender.
+        sha256: String,
     },
     /// Cancel an in-flight consultation invocation by ID.
     Cancel {
@@ -389,7 +427,7 @@ pub enum ConsultRequest {
     FetchArtifact {
         /// Child invocation identifier.
         invocation_id: String,
-        /// Artifact identifier.
+        /// Artifact identifier or relative artifact name.
         artifact_id: String,
     },
 }
@@ -409,6 +447,9 @@ pub enum ConsultResponse {
         invocation_id: String,
         /// Validated JSON output payload.
         output_json: String,
+        /// Callee Artifact descriptors downloadable on demand via `FetchArtifact`.
+        #[serde(default)]
+        artifacts: Vec<ConsultArtifactDescriptor>,
     },
     /// Acknowledgement of an asynchronous consultation dispatch.
     AsyncAccepted {
@@ -419,6 +460,29 @@ pub enum ConsultResponse {
     Cancelled {
         /// Target invocation ID.
         invocation_id: String,
+    },
+    /// Announces the start of a streamed Artifact download in response to `FetchArtifact`.
+    ArtifactStart {
+        /// Persisted Artifact identifier (`art_...`).
+        artifact_id: String,
+        /// Safe relative artifact name.
+        name: String,
+        /// MIME media type.
+        content_type: String,
+        /// Total artifact size in bytes.
+        size_bytes: u64,
+        /// Expected lowercase hex SHA-256 digest.
+        sha256: String,
+    },
+    /// Bounded Artifact payload chunk (`<= MAX_CHUNK_LEN`).
+    ArtifactChunk {
+        /// Raw payload bytes.
+        data: Vec<u8>,
+    },
+    /// Marks the end of a streamed Artifact download.
+    ArtifactEnd {
+        /// Lowercase hex SHA-256 digest of the complete Artifact payload.
+        sha256: String,
     },
     /// Structured non-fatal error returned to the caller without crashing it.
     Error {

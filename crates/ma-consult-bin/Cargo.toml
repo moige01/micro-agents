@@ -1,0 +1,38 @@
+[package]
+name = "ma-consult-bin"
+description = "Static-musl-friendly guest helper binary `ma-consult` exposing MCP stdio tools and CLI over Port 5003."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ma-consult"
+path = "src/main.rs"
+
+[dependencies]
+ma-proto.workspace = true
+clap.workspace = true
+hex.workspace = true
+humantime.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+ma-consult.workspace = true
+ma-core.workspace = true
+ma-store.workspace = true
+ma-vmm.workspace = true
+ma-workspace.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true

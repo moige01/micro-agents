@@ -10,6 +10,8 @@ members = [
     "crates/ma-workspace",
     "crates/ma-flow",
     "crates/ma-proxy",
+    "crates/ma-consult",
+    "crates/ma-consult-bin",
     "crates/ma-cli",
 ]
 
@@ -31,6 +33,7 @@ ma-scheduler = { path = "crates/ma-scheduler" }
 ma-workspace = { path = "crates/ma-workspace" }
 ma-flow = { path = "crates/ma-flow" }
 ma-proxy = { path = "crates/ma-proxy" }
+ma-consult = { path = "crates/ma-consult" }
 
 # Async / Concurrency
 tokio = { version = "1", features = ["full"] }
@@ -109,6 +112,7 @@ walkdir = "2.5"
 tar = "0.4"
 flate2 = "1.1"
 which = "7"
+libc = "0.2"
 
 # Errors / Tracing
 thiserror = "2"
