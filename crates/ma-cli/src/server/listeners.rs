@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::{HeaderValue, Request, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -37,7 +37,7 @@ use crate::server::auth::{
     IdempotencyCache, OperatorAuthState, idempotency_middleware, operator_http_auth_middleware,
     session_router,
 };
-use crate::server::{bundles, catalog, openapi, runs, secrets, status};
+use crate::server::{bundles, catalog, openapi, runs, secrets, status, triggers};
 
 /// Prometheus text exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -279,6 +279,7 @@ fn base_operator_routes(state: AppState) -> Router {
         .merge(bundles::router(state.clone()))
         .merge(catalog::router(state.clone()))
         .merge(runs::router(state.clone()))
+        .merge(triggers::router(state.clone()))
         .merge(secrets::router(state))
         .merge(openapi::router())
 }
@@ -342,50 +343,12 @@ pub fn build_operator_http_router(
 /// routes return `404 Not Found`.
 pub fn build_webhook_router(state: AppState) -> Router {
     Router::new()
-        .route("/webhooks/v1/{trigger}", post(webhook_ingress_stub))
+        .route(
+            "/webhooks/v1/{trigger}",
+            post(triggers::handle_webhook_ingress),
+        )
         .with_state(state)
         .fallback(not_found_fallback)
-}
-
-async fn webhook_ingress_stub(
-    State(state): State<AppState>,
-    AxumPath(trigger_name): AxumPath<String>,
-) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let Some(digest) = state
-        .bundles
-        .active_digest()
-        .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()))?
-    else {
-        return Err(ProblemDetails::not_found(format!(
-            "webhook trigger '{trigger_name}' not found"
-        ))
-        .with_instance(format!("/webhooks/v1/{trigger_name}"))
-        .into());
-    };
-
-    let bundle = state
-        .bundles
-        .load_bundle(&digest)
-        .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()))?;
-
-    let exists = bundle.triggers.iter().any(|t| t.name == trigger_name);
-    if !exists {
-        return Err(ProblemDetails::not_found(format!(
-            "webhook trigger '{trigger_name}' not found"
-        ))
-        .with_instance(format!("/webhooks/v1/{trigger_name}"))
-        .into());
-    }
-
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "status": "accepted",
-            "trigger": trigger_name,
-        })),
-    ))
 }
 
 /// Response body for `GET /healthz`.

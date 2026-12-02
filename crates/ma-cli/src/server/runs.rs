@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/flows/{name}/runs", post(start_flow_run))
         .route("/api/v1/flow-runs", get(list_flow_runs))
         .route("/api/v1/flow-runs/{id}", get(get_flow_run))
+        .route("/api/v1/flow-runs/{id}/cancel", post(cancel_flow_run))
         .route("/api/v1/invocations/{id}", get(get_invocation))
         .route("/api/v1/artifacts/{id}", get(get_artifact))
         .route("/api/v1/artifacts/{id}/content", get(get_artifact_content))
@@ -88,7 +89,7 @@ async fn start_flow_run(
 
     let result = state
         .flow_runner
-        .execute_single_step_flow(&bundle, digest, &flow_name, input)
+        .execute_flow(&bundle, digest, &flow_name, input, None)
         .await
         .map_err(|err| {
             let instance = format!("/api/v1/flows/{flow_name}/runs");
@@ -172,6 +173,33 @@ async fn get_flow_run(
         invocations,
         artifacts,
     }))
+}
+
+async fn cancel_flow_run(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> ApiResult<Json<FlowRunRecord>> {
+    let instance = format!("/api/v1/flow-runs/{raw_id}/cancel");
+    let id: FlowRunId = raw_id.parse().map_err(|err| {
+        ProblemDetails::bad_request(format!("invalid flow run id '{raw_id}': {err}"))
+            .with_instance(&instance)
+    })?;
+
+    let updated = state
+        .flow_runner
+        .cancel_flow_run(&id)
+        .await
+        .map_err(|err| {
+            if err.is_not_found() {
+                ProblemDetails::not_found(err.to_string()).with_instance(&instance)
+            } else if err.is_conflict() {
+                ProblemDetails::conflict(err.to_string()).with_instance(&instance)
+            } else {
+                ProblemDetails::internal(err.to_string()).with_instance(&instance)
+            }
+        })?;
+
+    Ok(Json(updated))
 }
 
 async fn get_invocation(

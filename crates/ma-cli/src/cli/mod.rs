@@ -3,8 +3,10 @@
 pub mod bundles;
 pub mod context;
 pub mod daemon;
+pub mod dlq;
 pub mod runs;
 pub mod secrets;
+pub mod triggers;
 pub mod validate;
 
 use std::collections::BTreeMap;
@@ -66,6 +68,12 @@ pub enum Command {
     Run(runs::RunArgs),
     /// Inspect a Flow Run (`run_`), Invocation (`inv_`), or Artifact (`art_`).
     Inspect(runs::InspectArgs),
+    /// Dispatch a local Trigger Event to a configured Trigger via `/api/v1/triggers/{name}/events`.
+    Trigger(triggers::TriggerArgs),
+    /// Cancel an active or queued Flow Run (`run_...`) and cascade cancellation to its Sandboxes.
+    Cancel(triggers::CancelArgs),
+    /// Inspect and replay dead-lettered Trigger Events.
+    Dlq(dlq::DlqArgs),
 }
 
 /// Outcome returned by [`run_cli_with_exit`] distinguishing normal output from `--help`/`--version`.
@@ -145,6 +153,11 @@ where
         }
         Command::Run(r_args) => runs::execute_run(r_args, &client, cli.json, style).await,
         Command::Inspect(i_args) => runs::execute_inspect(i_args, &client, cli.json).await,
+        Command::Trigger(t_args) => {
+            triggers::execute_trigger(t_args, &client, cli.json, style).await
+        }
+        Command::Cancel(c_args) => triggers::execute_cancel(c_args, &client, cli.json, style).await,
+        Command::Dlq(d_args) => dlq::execute(d_args, &client, cli.json, style).await,
     }
 }
 
