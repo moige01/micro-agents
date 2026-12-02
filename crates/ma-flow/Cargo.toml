@@ -1,0 +1,30 @@
+[package]
+name = "ma-flow"
+description = "Flow execution engine driving Sandbox lifecycle, CLI profiles, output validation, and artifact persistence."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ma-core.workspace = true
+ma-proto = { workspace = true, features = ["tokio"] }
+bytes.workspace = true
+chrono.workspace = true
+hex.workspace = true
+jsonschema.workspace = true
+minijinja.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+ma-store.workspace = true
+ma-vmm.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
