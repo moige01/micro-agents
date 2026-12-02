@@ -1,5 +1,6 @@
 //! Local Operator API daemon router assembly, three-listener isolation, and lifecycle management.
 
+pub mod audit;
 pub mod auth;
 pub mod bundles;
 pub mod catalog;
@@ -22,10 +23,11 @@ use anyhow::{Context, Result, bail};
 use axum::Router;
 use chrono::{DateTime, Utc};
 use ma_core::config::{RuntimeConfig, detect_wsl, validate_runtime_dir_not_drvfs};
-use ma_core::traits::{ObjectStore, SandboxBackend, SecretProvider, StateStore};
+use ma_core::traits::{AuditStore, ObjectStore, SandboxBackend, SecretProvider, StateStore};
 use ma_flow::FlowRunner;
 use ma_flow::cron::CronRunner;
 use ma_flow::triggers::{TriggerIngestor, TriggerIngestorConfig};
+use ma_proxy::audit::SqliteAuditStore;
 use ma_secrets::{
     CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
 };
@@ -48,6 +50,8 @@ pub struct AppState {
     pub config: Arc<RuntimeConfig>,
     /// Authoritative SQLite WAL state repository.
     pub state: Arc<dyn StateStore>,
+    /// Weekly-sharded SQLite WAL Credential Proxy egress audit repository.
+    pub audit: Arc<dyn AuditStore>,
     /// Local filesystem Object Store.
     pub objects: Arc<LocalFsObjectStore>,
     /// Immutable content-addressed manifest bundle store.
@@ -188,17 +192,7 @@ pub async fn start_daemon_with_env(
     ensure_runtime_dir_layout(&config.runtime_dir)?;
 
     let secret_provider = open_secret_provider(&config, env_vars)?;
-
-    let tls_resolver = match (
-        &config.listeners.operator.tls_cert_file,
-        &config.listeners.operator.tls_key_file,
-    ) {
-        (Some(cert), Some(key)) => Some(Arc::new(ReloadableCertResolver::load_from_files(
-            cert, key,
-        )?)),
-        _ => None,
-    };
-
+    let tls_resolver = load_optional_tls_resolver(&config)?;
     let sock_path = config.operator_uds_path();
     let config_arc = Arc::new(config);
     let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
@@ -339,6 +333,20 @@ pub fn open_secret_provider(
     }
 }
 
+fn load_optional_tls_resolver(
+    config: &RuntimeConfig,
+) -> Result<Option<Arc<ReloadableCertResolver>>> {
+    match (
+        &config.listeners.operator.tls_cert_file,
+        &config.listeners.operator.tls_key_file,
+    ) {
+        (Some(cert), Some(key)) => Ok(Some(Arc::new(ReloadableCertResolver::load_from_files(
+            cert, key,
+        )?))),
+        _ => Ok(None),
+    }
+}
+
 fn build_app_state(
     config: Arc<RuntimeConfig>,
     secret_provider: Arc<dyn SecretProvider>,
@@ -347,6 +355,10 @@ fn build_app_state(
     let state_store = Arc::new(
         SqliteStateStore::open(config.state_db_path())
             .context("failed opening SQLite WAL state store")?,
+    );
+    let audit_store: Arc<dyn AuditStore> = Arc::new(
+        SqliteAuditStore::open(config.runtime_dir.join("telemetry"))
+            .context("failed opening weekly SQLite egress audit store")?,
     );
     let obj_store = Arc::new(
         LocalFsObjectStore::new(config.object_store_local_root())
@@ -376,6 +388,7 @@ fn build_app_state(
     let app_state = AppState {
         config,
         state: state_store,
+        audit: audit_store,
         objects: obj_store,
         bundles,
         secrets: secret_provider,
@@ -410,7 +423,6 @@ fn spawn_cron_task(
         Ok(())
     })
 }
-
 fn ensure_runtime_dir_layout(root: &Path) -> Result<()> {
     for sub in [
         "state",

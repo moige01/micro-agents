@@ -1,0 +1,51 @@
+[package]
+name = "ma-proxy"
+description = "Host-side zero-trust vsock Credential Proxy, ephemeral ECDSA P-256 CA, anti-SSRF dialer, L7 profiles, passive SSE LLM usage observer, and weekly SQLite egress audit store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+test-util = []
+
+[dependencies]
+ma-core.workspace = true
+ma-secrets.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+globset.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+parking_lot.workspace = true
+rcgen.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+ma-store.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
