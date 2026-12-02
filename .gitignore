@@ -1,0 +1,7 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+.micro-agents/
+dashboard/node_modules/
+dashboard/dist/
