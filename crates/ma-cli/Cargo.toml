@@ -12,6 +12,7 @@ name = "micro-agents"
 path = "src/main.rs"
 
 [dependencies]
+ma-connectors.workspace = true
 ma-core.workspace = true
 ma-flow.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }

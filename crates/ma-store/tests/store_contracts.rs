@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use chrono::Utc;
 use ma_core::domain::{
-    ActionRecord, ActionStatus, ArtifactRecord, FailureClass, FailureCode, FlowRunRecord,
-    FlowRunStatus, InvocationRecord, InvocationStatus, ListFilter, PhaseTimings, TriggerEvent,
+    ActionListFilter, ActionRecord, ActionStatus, ArtifactRecord, FailureClass, FailureCode,
+    FlowRunRecord, FlowRunStatus, InvocationRecord, InvocationStatus, ListFilter, PhaseTimings,
+    TriggerEvent,
 };
 use ma_core::ids::{
     ActionId, ArtifactId, BundleDigest, FlowRunId, InvocationId, ObjectKey, TriggerEventId,
@@ -344,4 +345,168 @@ async fn local_object_store_and_bundle_manager_publish_rollback_and_protect_acti
     let missing: BundleDigest = format!("sha256:{}", "f".repeat(64)).parse().unwrap();
     mgr.activate(&missing).await.unwrap_err();
     assert_eq!(mgr.active_digest().await.unwrap(), Some(d1));
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SQLite action query, supersede invalidation, and TimedOut contract test"
+)]
+#[tokio::test]
+async fn sqlite_store_queries_actions_and_cancels_waiting_approval_actions_on_supersede() {
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap();
+    let digest: BundleDigest = format!("sha256:{}", "d".repeat(64)).parse().unwrap();
+
+    // Seed a Flow Run parked in waiting_approval with a pending approval Action
+    let run_id = FlowRunId::new();
+    let now = Utc::now();
+    store
+        .insert_flow_run(FlowRunRecord {
+            id: run_id.clone(),
+            flow_name: "pr-review".to_owned(),
+            bundle_digest: digest.clone(),
+            trigger_event_id: None,
+            status: FlowRunStatus::WaitingApproval,
+            concurrency_key: Some("github:acme/payments#42".to_owned()),
+            input_json: json!({"pr_number": 42}),
+            output_json: None,
+            failure_class: None,
+            failure_code: None,
+            error_message: None,
+            trace_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .await
+        .unwrap();
+
+    let waiting_action_id = ActionId::new();
+    store
+        .upsert_action(ActionRecord {
+            id: waiting_action_id.clone(),
+            flow_run_id: run_id.clone(),
+            step_id: "post-approval".to_owned(),
+            connector: "github".to_owned(),
+            capability: "vcs.pr.create_review".to_owned(),
+            status: ActionStatus::WaitingApproval,
+            target_json: json!({"repo": "acme/payments", "pr_number": 42}),
+            params_json: json!({"verdict": "approve"}),
+            idempotency_key: format!("{run_id}:post-approval"),
+            result_json: None,
+            error_message: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // Verify get_action, list_actions, and list_actions_for_run
+    let fetched = store.get_action(&waiting_action_id).await.unwrap().unwrap();
+    assert_eq!(fetched.status, ActionStatus::WaitingApproval);
+    assert_eq!(store.list_actions_for_run(&run_id).await.unwrap().len(), 1);
+    let page = store
+        .list_actions(ActionListFilter {
+            status: Some(ActionStatus::WaitingApproval),
+            flow_run_id: None,
+            cursor: None,
+            limit: 10,
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, waiting_action_id);
+
+    // Superseding PR commit under cancel_in_progress cancels BOTH the Flow Run AND its waiting Action
+    let new_run_id = FlowRunId::new();
+    let event = TriggerEvent {
+        id: TriggerEventId::new(),
+        trigger: "github-pr".to_owned(),
+        connector: "github".to_owned(),
+        event_type: "vcs.pr.synchronized".to_owned(),
+        occurred_at: Utc::now(),
+        idempotency_key: "github:acme/payments#42:newsha123456:vcs.pr.synchronized".to_owned(),
+        concurrency_key: "github:acme/payments#42".to_owned(),
+        provider_delivery_id: Some("deliv-supersede".to_owned()),
+        data: json!({"pr_number": 42}),
+        raw: json!({}),
+    };
+    let inserted = store
+        .insert_trigger_event_and_runs(
+            event,
+            vec![FlowRunRecord {
+                id: new_run_id.clone(),
+                flow_name: "pr-review".to_owned(),
+                bundle_digest: digest,
+                trigger_event_id: None,
+                status: FlowRunStatus::Queued,
+                concurrency_key: Some("github:acme/payments#42".to_owned()),
+                input_json: json!({"pr_number": 42}),
+                output_json: None,
+                failure_class: None,
+                failure_code: None,
+                error_message: None,
+                trace_id: "fedcba9876543210fedcba9876543210".to_owned(),
+                created_at: Utc::now(),
+                started_at: None,
+                finished_at: None,
+            }],
+            Some("github:acme/payments#42".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+
+    let prior_run = store.get_flow_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(prior_run.status, FlowRunStatus::Cancelled);
+    assert_eq!(prior_run.failure_code, Some(FailureCode::Superseded));
+
+    let invalidated = store.get_action(&waiting_action_id).await.unwrap().unwrap();
+    assert_eq!(invalidated.status, ActionStatus::Cancelled);
+
+    // Late approve attempt MUST fail with Conflict
+    let err = store
+        .transition_action(
+            &waiting_action_id,
+            ActionStatus::WaitingApproval,
+            ActionStatus::Approved,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict());
+
+    // Distinct TimedOut state persists and is terminal
+    let timed_out_id = ActionId::new();
+    store
+        .upsert_action(ActionRecord {
+            id: timed_out_id.clone(),
+            flow_run_id: new_run_id,
+            step_id: "post-approval".to_owned(),
+            connector: "github".to_owned(),
+            capability: "vcs.pr.create_review".to_owned(),
+            status: ActionStatus::WaitingApproval,
+            target_json: json!({"repo": "acme/payments", "pr_number": 42}),
+            params_json: json!({"verdict": "approve"}),
+            idempotency_key: "idem-timeout".to_owned(),
+            result_json: None,
+            error_message: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    let timed_out = store
+        .transition_action(
+            &timed_out_id,
+            ActionStatus::WaitingApproval,
+            ActionStatus::TimedOut,
+            None,
+            Some("approval window expired".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status, ActionStatus::TimedOut);
+    assert!(timed_out.status.is_terminal());
 }

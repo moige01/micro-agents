@@ -13,9 +13,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use ma_core::domain::{
-    ActionRecord, ActionStatus, AlertRecord, ArtifactRecord, CursorRecord, DeadLetterRecord,
-    FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord, InvocationStatus,
-    ListFilter, Page, PhaseTimings, TriggerEvent,
+    ActionListFilter, ActionRecord, ActionStatus, AlertRecord, ArtifactRecord, CursorRecord,
+    DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord,
+    InvocationStatus, ListFilter, Page, PhaseTimings, TriggerEvent,
 };
 use ma_core::ids::{
     ActionId, AlertId, ArtifactId, BundleDigest, FlowRunId, InvocationId, ObjectKey, SandboxId,
@@ -120,6 +120,8 @@ CREATE TABLE IF NOT EXISTS actions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_actions_created ON actions (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_actions_flow_run ON actions (flow_run_id, created_at ASC);
 
 CREATE TABLE IF NOT EXISTS cursors (
     trigger_name TEXT NOT NULL,
@@ -195,6 +197,11 @@ enum WriteCmd {
         result_json: Option<Value>,
         error_message: Option<String>,
         reply: oneshot::Sender<Result<ActionRecord, StoreError>>,
+    },
+    CancelActionsForRun {
+        flow_run_id: FlowRunId,
+        reason: String,
+        reply: oneshot::Sender<Result<u64, StoreError>>,
     },
     SetCursor {
         cursor: CursorRecord,
@@ -459,6 +466,28 @@ impl StateStore for SqliteStateStore {
             .await
     }
 
+    async fn get_action(&self, id: &ActionId) -> Result<Option<ActionRecord>, StoreError> {
+        let id_str = id.as_str().to_owned();
+        self.run_read(move |conn| query_action(conn, &id_str)).await
+    }
+
+    async fn list_actions(
+        &self,
+        filter: ActionListFilter,
+    ) -> Result<Page<ActionRecord>, StoreError> {
+        self.run_read(move |conn| query_list_actions(conn, &filter))
+            .await
+    }
+
+    async fn list_actions_for_run(
+        &self,
+        flow_run_id: &FlowRunId,
+    ) -> Result<Vec<ActionRecord>, StoreError> {
+        let run_id = flow_run_id.as_str().to_owned();
+        self.run_read(move |conn| query_actions_for_run(conn, &run_id))
+            .await
+    }
+
     async fn transition_action(
         &self,
         id: &ActionId,
@@ -474,6 +503,21 @@ impl StateStore for SqliteStateStore {
             next,
             result_json,
             error_message,
+            reply,
+        })
+        .await
+    }
+
+    async fn cancel_actions_for_run(
+        &self,
+        flow_run_id: &FlowRunId,
+        reason: &str,
+    ) -> Result<u64, StoreError> {
+        let flow_run_id = flow_run_id.clone();
+        let reason = reason.to_owned();
+        self.send_write(|reply| WriteCmd::CancelActionsForRun {
+            flow_run_id,
+            reason,
             reply,
         })
         .await
@@ -615,6 +659,13 @@ fn writer_loop(conn: &mut Connection, rx: &mpsc::Receiver<WriteCmd>) {
                 );
                 let _ = reply.send(res);
             }
+            WriteCmd::CancelActionsForRun {
+                flow_run_id,
+                reason,
+                reply,
+            } => {
+                let _ = reply.send(exec_cancel_actions_for_run(conn, &flow_run_id, &reason));
+            }
             WriteCmd::SetCursor { cursor, reply } => {
                 let _ = reply.send(exec_set_cursor(conn, &cursor));
             }
@@ -701,6 +752,20 @@ fn exec_insert_trigger_event_and_runs(
 
         if let Some(key) = cancel_concurrency_key {
             let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE actions
+                 SET status = 'cancelled',
+                     error_message = COALESCE(error_message, 'superseded by newer event in concurrency group'),
+                     updated_at = ?1
+                 WHERE flow_run_id IN (
+                     SELECT id FROM flow_runs
+                     WHERE concurrency_key = ?2
+                       AND status IN ('queued', 'running', 'waiting_approval')
+                 )
+                   AND status IN ('pending', 'waiting_approval')",
+                params![now, key],
+            )
+            .map_err(sql_err)?;
             tx.execute(
                 "UPDATE flow_runs
                  SET status = 'cancelled', failure_class = 'cancelled', failure_code = 'superseded',
@@ -793,6 +858,20 @@ fn exec_update_flow_run_status(
             .map_err(sql_err)?;
         if rows == 0 {
             return Err(StoreError::not_found(format!("flow run '{id}'")));
+        }
+        if status == FlowRunStatus::Cancelled {
+            let cancel_reason =
+                error_message.unwrap_or("parent flow run was cancelled before action execution");
+            tx.execute(
+                "UPDATE actions
+                 SET status = 'cancelled',
+                     error_message = COALESCE(error_message, ?1),
+                     updated_at = ?2
+                 WHERE flow_run_id = ?3
+                   AND status IN ('pending', 'waiting_approval')",
+                params![cancel_reason, now, id.as_str()],
+            )
+            .map_err(sql_err)?;
         }
         Ok(())
     })
@@ -970,6 +1049,28 @@ fn exec_transition_action(
             parse_action_row,
         )
         .map_err(sql_err)?
+    })
+}
+
+fn exec_cancel_actions_for_run(
+    conn: &mut Connection,
+    flow_run_id: &FlowRunId,
+    reason: &str,
+) -> Result<u64, StoreError> {
+    with_immediate_tx(conn, |tx| {
+        let now = Utc::now().to_rfc3339();
+        let rows = tx
+            .execute(
+                "UPDATE actions
+                 SET status = 'cancelled',
+                     error_message = COALESCE(error_message, ?1),
+                     updated_at = ?2
+                 WHERE flow_run_id = ?3
+                   AND status IN ('pending', 'waiting_approval')",
+                params![reason, now, flow_run_id.as_str()],
+            )
+            .map_err(sql_err)?;
+        Ok(u64::try_from(rows).unwrap_or(0))
     })
 }
 
@@ -1200,6 +1301,101 @@ fn query_artifacts_for_run(
         .map_err(sql_err)?;
     let rows = stmt
         .query_map(params![flow_run_id], parse_artifact_row)
+        .map_err(sql_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(sql_err)??);
+    }
+    Ok(out)
+}
+
+fn query_action(conn: &Connection, id: &str) -> Result<Option<ActionRecord>, StoreError> {
+    conn.query_row(
+        "SELECT id, flow_run_id, step_id, connector, capability, status,
+                target_json, params_json, idempotency_key, result_json,
+                error_message, created_at, updated_at
+         FROM actions WHERE id = ?1",
+        params![id],
+        parse_action_row,
+    )
+    .optional()
+    .map_err(sql_err)?
+    .transpose()
+}
+
+fn query_list_actions(
+    conn: &Connection,
+    filter: &ActionListFilter,
+) -> Result<Page<ActionRecord>, StoreError> {
+    let limit = clamp_limit(filter.limit);
+    let fetch_limit = i64::try_from(limit + 1).unwrap_or(i64::MAX);
+    let cursor = filter.cursor.as_deref().map(decode_cursor).transpose()?;
+    let status_str = filter.status.map(enum_to_str).transpose()?;
+    let run_id_str = filter.flow_run_id.as_ref().map(FlowRunId::as_str);
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, flow_run_id, step_id, connector, capability, status,
+                    target_json, params_json, idempotency_key, result_json,
+                    error_message, created_at, updated_at
+             FROM actions
+             WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR flow_run_id = ?2)
+               AND (?3 IS NULL OR (created_at < ?3 OR (created_at = ?3 AND id < ?4)))
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?5",
+        )
+        .map_err(sql_err)?;
+
+    let cursor_ts = cursor.as_ref().map(|c| c.created_at.as_str());
+    let cursor_id = cursor.as_ref().map(|c| c.id.as_str());
+    let rows = stmt
+        .query_map(
+            params![
+                status_str.as_deref(),
+                run_id_str,
+                cursor_ts,
+                cursor_id,
+                fetch_limit,
+            ],
+            parse_action_row,
+        )
+        .map_err(sql_err)?;
+
+    let mut items = Vec::with_capacity(limit + 1);
+    for row in rows {
+        items.push(row.map_err(sql_err)??);
+    }
+
+    let next_cursor = if items.len() > limit {
+        items.truncate(limit);
+        items.last().map(|last| {
+            encode_cursor(&PageCursor {
+                created_at: last.created_at.to_rfc3339(),
+                id: last.id.as_str().to_owned(),
+            })
+        })
+    } else {
+        None
+    };
+
+    Ok(Page { items, next_cursor })
+}
+
+fn query_actions_for_run(
+    conn: &Connection,
+    flow_run_id: &str,
+) -> Result<Vec<ActionRecord>, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, flow_run_id, step_id, connector, capability, status,
+                    target_json, params_json, idempotency_key, result_json,
+                    error_message, created_at, updated_at
+             FROM actions WHERE flow_run_id = ?1 ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![flow_run_id], parse_action_row)
         .map_err(sql_err)?;
     let mut out = Vec::new();
     for row in rows {

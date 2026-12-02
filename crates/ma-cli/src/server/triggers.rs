@@ -222,6 +222,10 @@ fn map_ingest_error(err: &IngestError, instance: &str) -> crate::problem::ApiErr
         ProblemDetails::unauthorized(err.to_string())
             .with_instance(instance)
             .into()
+    } else if err.is_forbidden() {
+        ProblemDetails::forbidden(err.to_string())
+            .with_instance(instance)
+            .into()
     } else if err.is_payload_too_large() {
         ProblemDetails::payload_too_large(err.to_string())
             .with_instance(instance)

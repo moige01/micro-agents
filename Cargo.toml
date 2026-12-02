@@ -7,6 +7,7 @@ members = [
     "crates/ma-secrets",
     "crates/ma-vmm",
     "crates/ma-scheduler",
+    "crates/ma-connectors",
     "crates/ma-flow",
     "crates/ma-cli",
 ]
@@ -26,6 +27,7 @@ ma-store = { path = "crates/ma-store" }
 ma-secrets = { path = "crates/ma-secrets" }
 ma-vmm = { path = "crates/ma-vmm" }
 ma-scheduler = { path = "crates/ma-scheduler" }
+ma-connectors = { path = "crates/ma-connectors" }
 ma-flow = { path = "crates/ma-flow" }
 
 # Async / Concurrency
@@ -95,6 +97,7 @@ regex = "1"
 clap = { version = "4", features = ["derive", "env"] }
 croner = "3"
 dirs = "5"
+globset = "0.4"
 sysinfo = "0.31"
 tempfile = "3"
 walkdir = "2.5"

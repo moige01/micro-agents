@@ -1,5 +1,6 @@
 //! Top-level Clap CLI argument definitions, `--context` dispatch, and semantic exit code mapping.
 
+pub mod actions;
 pub mod bundles;
 pub mod context;
 pub mod daemon;
@@ -74,6 +75,12 @@ pub enum Command {
     Cancel(triggers::CancelArgs),
     /// Inspect and replay dead-lettered Trigger Events.
     Dlq(dlq::DlqArgs),
+    /// Approve a single pending host-only Action by explicit ID (never supports `--all`).
+    Approve(actions::ApproveArgs),
+    /// Reject a single pending host-only Action by explicit ID (never supports `--all`).
+    Reject(actions::RejectArgs),
+    /// Inspect and resubmit host-only Actions.
+    Actions(actions::ActionsArgs),
 }
 
 /// Outcome returned by [`run_cli_with_exit`] distinguishing normal output from `--help`/`--version`.
@@ -119,6 +126,12 @@ where
         )
         .map_err(|err| CliError::validation(err.to_string()));
     }
+    if let Command::Approve(a_args) = &cli.command {
+        let _ = actions::validate_approve_args(a_args)?;
+    }
+    if let Command::Reject(r_args) = &cli.command {
+        let _ = actions::validate_reject_args(r_args)?;
+    }
 
     let config = load_cli_runtime_config(&cli)?;
     let default_sock = config.operator_uds_path();
@@ -158,6 +171,13 @@ where
         }
         Command::Cancel(c_args) => triggers::execute_cancel(c_args, &client, cli.json, style).await,
         Command::Dlq(d_args) => dlq::execute(d_args, &client, cli.json, style).await,
+        Command::Approve(a_args) => {
+            actions::execute_approve(a_args, &client, cli.json, style).await
+        }
+        Command::Reject(r_args) => actions::execute_reject(r_args, &client, cli.json, style).await,
+        Command::Actions(a_args) => {
+            actions::execute_actions(a_args, &client, cli.json, style).await
+        }
     }
 }
 

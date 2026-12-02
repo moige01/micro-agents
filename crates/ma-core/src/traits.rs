@@ -15,9 +15,9 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::domain::{
-    ActionRecord, ActionStatus, AlertRecord, ArtifactRecord, CursorRecord, DeadLetterRecord,
-    FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord, ListFilter, Page,
-    SecretBytes, SecretMeta, TriggerEvent,
+    ActionListFilter, ActionRecord, ActionStatus, AlertRecord, ArtifactRecord, CursorRecord,
+    DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord,
+    ListFilter, Page, SecretBytes, SecretMeta, TriggerEvent,
 };
 use crate::ids::{ActionId, AlertId, ArtifactId, FlowRunId, InvocationId, ObjectKey, SandboxId};
 use crate::manifest::TriggerManifest;
@@ -56,6 +56,18 @@ macro_rules! define_canonical_error {
                 Self::new(DomainErrorKind::Backend(msg.into()))
             }
 
+            /// Creates an unauthorized error (for example failed webhook signature or token check).
+            #[must_use]
+            pub fn unauthorized(msg: impl Into<String>) -> Self {
+                Self::new(DomainErrorKind::Unauthorized(msg.into()))
+            }
+
+            /// Creates a forbidden error (for example policy or repository allowlist rejection).
+            #[must_use]
+            pub fn forbidden(msg: impl Into<String>) -> Self {
+                Self::new(DomainErrorKind::Forbidden(msg.into()))
+            }
+
             /// Creates an unsupported operation error.
             #[must_use]
             pub fn unsupported(msg: impl Into<String>) -> Self {
@@ -87,6 +99,18 @@ macro_rules! define_canonical_error {
                 matches!(self.kind, DomainErrorKind::InvalidInput(_))
             }
 
+            /// Returns `true` when authentication or signature verification failed.
+            #[must_use]
+            pub fn is_unauthorized(&self) -> bool {
+                matches!(self.kind, DomainErrorKind::Unauthorized(_))
+            }
+
+            /// Returns `true` when a policy or allowlist check rejected the operation.
+            #[must_use]
+            pub fn is_forbidden(&self) -> bool {
+                matches!(self.kind, DomainErrorKind::Forbidden(_))
+            }
+
             /// Returns the captured backtrace for diagnostics.
             #[must_use]
             pub fn backtrace(&self) -> &Backtrace {
@@ -100,6 +124,8 @@ macro_rules! define_canonical_error {
                     DomainErrorKind::NotFound(msg) => write!(f, "not found: {msg}"),
                     DomainErrorKind::Conflict(msg) => write!(f, "conflict: {msg}"),
                     DomainErrorKind::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+                    DomainErrorKind::Unauthorized(msg) => write!(f, "unauthorized: {msg}"),
+                    DomainErrorKind::Forbidden(msg) => write!(f, "forbidden: {msg}"),
                     DomainErrorKind::Backend(msg) => write!(f, "backend error: {msg}"),
                     DomainErrorKind::Unsupported(msg) => write!(f, "unsupported: {msg}"),
                 }
@@ -115,6 +141,8 @@ enum DomainErrorKind {
     NotFound(String),
     Conflict(String),
     InvalidInput(String),
+    Unauthorized(String),
+    Forbidden(String),
     Backend(String),
     Unsupported(String),
 }
@@ -217,6 +245,21 @@ pub trait StateStore: Send + Sync {
     /// Inserts or updates an Action record.
     async fn upsert_action(&self, action: ActionRecord) -> Result<(), StoreError>;
 
+    /// Loads an Action record by identifier.
+    async fn get_action(&self, id: &ActionId) -> Result<Option<ActionRecord>, StoreError>;
+
+    /// Lists Action records using cursor pagination and optional filters.
+    async fn list_actions(
+        &self,
+        filter: ActionListFilter,
+    ) -> Result<Page<ActionRecord>, StoreError>;
+
+    /// Lists all Actions belonging to a Flow Run ordered by creation time.
+    async fn list_actions_for_run(
+        &self,
+        flow_run_id: &FlowRunId,
+    ) -> Result<Vec<ActionRecord>, StoreError>;
+
     /// Transitions an Action status using compare-and-swap semantics (`expected` -> `next`).
     async fn transition_action(
         &self,
@@ -226,6 +269,13 @@ pub trait StateStore: Send + Sync {
         result_json: Option<Value>,
         error_message: Option<String>,
     ) -> Result<ActionRecord, StoreError>;
+
+    /// Cancels all `pending` or `waiting_approval` Actions belonging to `flow_run_id`.
+    async fn cancel_actions_for_run(
+        &self,
+        flow_run_id: &FlowRunId,
+        reason: &str,
+    ) -> Result<u64, StoreError>;
 
     /// Reads a Connector polling cursor.
     async fn get_cursor(
