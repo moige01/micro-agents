@@ -1,6 +1,7 @@
 //! `SandboxBackend` and `ResourceProbe` implementations for Micro Agents.
 
 pub mod fake;
+pub mod firecracker;
 pub mod probe;
 
 pub use fake::{FakeExecContext, FakeGuestScenario, FakeSandboxBackend, FakeSandboxHandle};
