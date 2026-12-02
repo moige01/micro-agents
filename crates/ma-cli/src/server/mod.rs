@@ -8,6 +8,7 @@ pub mod openapi;
 pub mod runs;
 pub mod secrets;
 pub mod status;
+pub mod triggers;
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
@@ -15,6 +16,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
@@ -22,7 +24,11 @@ use chrono::{DateTime, Utc};
 use ma_core::config::{RuntimeConfig, detect_wsl, validate_runtime_dir_not_drvfs};
 use ma_core::traits::{ObjectStore, SandboxBackend, SecretProvider, StateStore};
 use ma_flow::FlowRunner;
-use ma_secrets::{EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey};
+use ma_flow::cron::CronRunner;
+use ma_flow::triggers::{TriggerIngestor, TriggerIngestorConfig};
+use ma_secrets::{
+    CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
+};
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -50,8 +56,10 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretProvider>,
     /// Active Sandbox VMM backend.
     pub backend: Arc<dyn SandboxBackend>,
-    /// Single-step Flow execution runner.
+    /// Multi-step DAG Flow execution runner.
     pub flow_runner: FlowRunner,
+    /// Trigger event verification, deduplication, and dead-letter ingestion service.
+    pub trigger_ingestor: TriggerIngestor,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
 }
@@ -191,40 +199,20 @@ pub async fn start_daemon_with_env(
         _ => None,
     };
 
-    let state_store = Arc::new(
-        SqliteStateStore::open(config.state_db_path())
-            .context("failed opening SQLite WAL state store")?,
-    );
-    let obj_store = Arc::new(
-        LocalFsObjectStore::new(config.object_store_local_root())
-            .context("failed opening local Object Store")?,
-    );
-    let bundles = BundleStore::new((*obj_store).clone());
-    let flow_runner = FlowRunner::new(
-        Arc::clone(&state_store) as Arc<dyn StateStore>,
-        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend),
-        config.runtime_dir.join("sandboxes"),
-    );
-
     let sock_path = config.operator_uds_path();
     let config_arc = Arc::new(config);
     let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
     let idempotency = IdempotencyCache::new();
-
-    let app_state = AppState {
-        config: Arc::clone(&config_arc),
-        state: state_store,
-        objects: obj_store,
-        bundles,
-        secrets: secret_provider,
-        backend,
-        flow_runner,
-        started_at: Utc::now(),
-    };
+    let (app_state, cron_runner) =
+        build_app_state(Arc::clone(&config_arc), secret_provider, backend)?;
 
     let shutdown = CancellationToken::new();
-    let mut tasks = Vec::with_capacity(4);
+    let mut tasks = Vec::with_capacity(5);
+    tasks.push(spawn_cron_task(
+        app_state.bundles.clone(),
+        cron_runner,
+        shutdown.clone(),
+    ));
 
     // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
     let uds_router =
@@ -349,6 +337,78 @@ pub fn open_secret_provider(
             bail!("unsupported secrets.provider '{other}'; expected 'encrypted_file' or 'env_file'")
         }
     }
+}
+
+fn build_app_state(
+    config: Arc<RuntimeConfig>,
+    secret_provider: Arc<dyn SecretProvider>,
+    backend: Arc<dyn SandboxBackend>,
+) -> Result<(AppState, CronRunner)> {
+    let state_store = Arc::new(
+        SqliteStateStore::open(config.state_db_path())
+            .context("failed opening SQLite WAL state store")?,
+    );
+    let obj_store = Arc::new(
+        LocalFsObjectStore::new(config.object_store_local_root())
+            .context("failed opening local Object Store")?,
+    );
+    let bundles = BundleStore::new((*obj_store).clone());
+    let flow_runner = FlowRunner::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend),
+        config.runtime_dir.join("sandboxes"),
+    );
+    let credential_resolver = Arc::new(CredentialResolver::new(
+        config.credentials.clone(),
+        Arc::clone(&secret_provider),
+    ));
+    let trigger_ingestor = TriggerIngestor::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        flow_runner.clone(),
+        credential_resolver,
+        TriggerIngestorConfig::default(),
+    );
+    let cron_runner = CronRunner::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        trigger_ingestor.clone(),
+    );
+    let app_state = AppState {
+        config,
+        state: state_store,
+        objects: obj_store,
+        bundles,
+        secrets: secret_provider,
+        backend,
+        flow_runner,
+        trigger_ingestor,
+        started_at: Utc::now(),
+    };
+    Ok((app_state, cron_runner))
+}
+
+fn spawn_cron_task(
+    bundles: BundleStore<LocalFsObjectStore>,
+    cron_runner: CronRunner,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Ok(Some(digest)) = bundles.active_digest().await
+                        && let Ok(bundle) = bundles.load_bundle(&digest).await
+                        && let Err(err) = cron_runner.tick_once(&bundle, &digest, Utc::now()).await
+                    {
+                        tracing::warn!(%err, "cron trigger evaluation tick failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 fn ensure_runtime_dir_layout(root: &Path) -> Result<()> {

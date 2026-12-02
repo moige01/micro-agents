@@ -84,6 +84,17 @@ impl ProblemDetails {
         )
     }
 
+    /// Creates a `413 Payload Too Large` problem response.
+    #[must_use]
+    pub fn payload_too_large(detail: impl Into<String>) -> Self {
+        Self::new(
+            "https://micro-agents.dev/problems/payload-too-large",
+            "Payload Too Large",
+            StatusCode::PAYLOAD_TOO_LARGE,
+            detail,
+        )
+    }
+
     /// Creates a `422 Unprocessable Entity` problem response with optional validation errors.
     #[must_use]
     pub fn unprocessable(detail: impl Into<String>, errors: Vec<ValidationIssue>) -> Self {

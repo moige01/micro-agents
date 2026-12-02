@@ -10,18 +10,28 @@ publish.workspace = true
 [dependencies]
 ma-core.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }
+ma-secrets.workspace = true
 bytes.workspace = true
+cel-interpreter.workspace = true
 chrono.workspace = true
+croner.workspace = true
+dashmap.workspace = true
 hex.workspace = true
+hmac.workspace = true
 jsonschema.workspace = true
 minijinja.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 ma-store.workspace = true
 ma-vmm.workspace = true
 tempfile.workspace = true

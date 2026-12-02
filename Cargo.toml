@@ -91,6 +91,7 @@ regex = "1"
 
 # CLI / Utilities
 clap = { version = "4", features = ["derive", "env"] }
+croner = "3"
 dirs = "5"
 tempfile = "3"
 walkdir = "2.5"
