@@ -161,6 +161,19 @@ impl RuntimeConfig {
         }
         self.runtime_dir.join("objects")
     }
+
+    /// Returns the resolved path to the backing secrets store (`secrets.enc` or `secrets.env`).
+    #[must_use]
+    pub fn secrets_file_path(&self) -> PathBuf {
+        if let Some(path) = &self.secrets.file {
+            return path.clone();
+        }
+        if self.secrets.provider == "env_file" {
+            self.runtime_dir.join("secrets.env")
+        } else {
+            self.runtime_dir.join("secrets.enc")
+        }
+    }
 }
 
 /// VMM backend selection and sandbox timeout configuration.
@@ -224,6 +237,47 @@ pub struct ListenersConfig {
     pub observability: ObservabilityListenerConfig,
 }
 
+/// Scoped RBAC role assigned to an Operator HTTP bearer token or session cookie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorRole {
+    /// Full Operator Control API permissions (excluding raw Secret writes over HTTP).
+    Admin,
+    /// Manage bundles, start/cancel Flow Runs, approve/reject Actions, replay DLQ, ack alerts.
+    Operator,
+    /// Read-only inspection plus local trigger event ingestion (`POST /api/v1/triggers/{name}/events`).
+    Ingest,
+    /// Strictly read-only inspection (`GET`/`HEAD` routes only).
+    ReadOnly,
+}
+
+impl Display for OperatorRole {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Admin => f.write_str("admin"),
+            Self::Operator => f.write_str("operator"),
+            Self::Ingest => f.write_str("ingest"),
+            Self::ReadOnly => f.write_str("read_only"),
+        }
+    }
+}
+
+/// Configured Operator HTTP authentication token entry (hash-verified in constant time).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorTokenConfig {
+    /// Human-readable token identifier recorded in audit logs and session subjects.
+    pub name: String,
+    /// Authorization role granted to bearers of this token.
+    pub role: OperatorRole,
+    /// Hex-encoded SHA-256 hash of the raw bearer token.
+    #[serde(default)]
+    pub token_sha256: Option<String>,
+    /// Optional logical secret name in the host [`SecretProvider`] holding the raw token.
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
 /// Operator Control API listener configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -239,6 +293,16 @@ pub struct OperatorListenerConfig {
     pub tls_cert_file: Option<PathBuf>,
     /// Optional TLS private key PEM path.
     pub tls_key_file: Option<PathBuf>,
+    /// Scoped bearer tokens accepted by the Operator HTTP listener.
+    #[serde(default)]
+    pub tokens: Vec<OperatorTokenConfig>,
+    /// Explicit `Host` / `Origin` allowlist for DNS-rebinding and anti-CSRF protection.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    /// Optional signed session cookie lifetime (defaults to `12h`).
+    #[serde(default, with = "humantime_serde")]
+    #[schemars(with = "Option<String>")]
+    pub session_ttl: Option<Duration>,
 }
 
 /// External Webhook Ingress listener configuration.
@@ -550,6 +614,12 @@ fn apply_env_overrides(
             "LISTENERS__OPERATOR__TRUST_PROXY_TLS" => {
                 cfg.listeners.operator.trust_proxy_tls = parse_env_bool(key, value)?;
             }
+            "LISTENERS__OPERATOR__TLS_CERT_FILE" => {
+                cfg.listeners.operator.tls_cert_file = Some(PathBuf::from(value));
+            }
+            "LISTENERS__OPERATOR__TLS_KEY_FILE" => {
+                cfg.listeners.operator.tls_key_file = Some(PathBuf::from(value));
+            }
             "LISTENERS__WEBHOOKS__HTTP_BIND" => {
                 cfg.listeners.webhooks.http_bind = Some(value.clone());
             }
@@ -561,6 +631,12 @@ fn apply_env_overrides(
             }
             "SECRETS__PROVIDER" => {
                 cfg.secrets.provider.clone_from(value);
+            }
+            "SECRETS__FILE" => {
+                cfg.secrets.file = Some(PathBuf::from(value));
+            }
+            "SECRETS__MASTER_KEY_FILE" => {
+                cfg.secrets.master_key_file = Some(PathBuf::from(value));
             }
             "SCHEDULER__MAX_SANDBOXES" => {
                 cfg.scheduler.max_sandboxes = parse_env_u32(key, value)?;

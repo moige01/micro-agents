@@ -40,6 +40,28 @@ impl ProblemDetails {
         )
     }
 
+    /// Creates a `401 Unauthorized` problem response.
+    #[must_use]
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self::new(
+            "https://micro-agents.dev/problems/unauthorized",
+            "Unauthorized",
+            StatusCode::UNAUTHORIZED,
+            detail,
+        )
+    }
+
+    /// Creates a `403 Forbidden` problem response.
+    #[must_use]
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self::new(
+            "https://micro-agents.dev/problems/forbidden",
+            "Forbidden",
+            StatusCode::FORBIDDEN,
+            detail,
+        )
+    }
+
     /// Creates a `404 Not Found` problem response.
     #[must_use]
     pub fn not_found(detail: impl Into<String>) -> Self {
@@ -82,6 +104,17 @@ impl ProblemDetails {
             "https://micro-agents.dev/problems/internal-error",
             "Internal Server Error",
             StatusCode::INTERNAL_SERVER_ERROR,
+            detail,
+        )
+    }
+
+    /// Creates a `503 Service Unavailable` problem response.
+    #[must_use]
+    pub fn service_unavailable(detail: impl Into<String>) -> Self {
+        Self::new(
+            "https://micro-agents.dev/problems/service-unavailable",
+            "Service Unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
             detail,
         )
     }
