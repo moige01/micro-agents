@@ -1845,6 +1845,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-guest-supervisor"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libc",
+ "ma-proto",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "ma-obs"
 version = "0.1.0"
 dependencies = [
@@ -1998,9 +2009,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "hex",
+ "libc",
  "ma-core",
  "ma-proto",
  "parking_lot",
+ "serde",
  "serde_json",
  "sha2",
  "sysinfo",

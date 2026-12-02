@@ -1,0 +1,643 @@
+//! Real Linux/WSL 2 [`FirecrackerBackend`] implementing [`ma_core::traits::SandboxBackend`].
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ma_core::config::RuntimeConfig;
+use ma_core::ids::is_valid_sha256_hex;
+use ma_core::traits::{SandboxBackend, SandboxHandle, SandboxSpec, VmmError};
+use ma_proto::{PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER};
+
+use crate::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
+use crate::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root};
+use crate::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig};
+
+/// Canonical 5 Guest-to-Host `virtio-vsock` ports bound synchronously BEFORE Firecracker starts.
+pub const ALL_VSOCK_PORTS: [u32; 5] = [
+    PORT_CONTROL,
+    PORT_EGRESS_PROXY,
+    PORT_CONSULT,
+    PORT_LOGS,
+    PORT_TRANSFER,
+];
+
+/// Operational configuration for [`FirecrackerBackend`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirecrackerConfig {
+    /// Path to the `firecracker` binary.
+    pub firecracker_binary: PathBuf,
+    /// Path to uncompressed `vmlinux` kernel image.
+    pub kernel_image_path: PathBuf,
+    /// Path to `initramfs` carrying the static musl PID 1 Guest Supervisor.
+    pub initramfs_path: PathBuf,
+    /// Directory containing digest-cached read-only OCI rootfs `ext4` images (`<hex>.ext4`).
+    pub images_dir: PathBuf,
+    /// Isolation mode (`Direct` rootless default or opt-in `Jailer`).
+    pub isolation: IsolationMode,
+    /// Delegated `cgroup v2` parent directory (auto-detected on Linux when `None`).
+    pub cgroup_root: Option<PathBuf>,
+    /// Extra host memory headroom (MiB) above guest RAM for Firecracker VMM overhead in `memory.max`.
+    pub vmm_memory_overhead_mib: u64,
+    /// Maximum time to wait for `firecracker.sock` to appear after spawning the child.
+    pub api_socket_timeout: Duration,
+    /// Linux kernel boot arguments.
+    pub boot_args: String,
+    /// Guest `virtio-vsock` CID (`>= 3`).
+    pub guest_cid: u32,
+    /// Path to `/dev/kvm`.
+    pub kvm_device_path: PathBuf,
+}
+
+impl FirecrackerConfig {
+    /// Derives default Firecracker asset and isolation paths from `<runtime_dir>` and [`RuntimeConfig`].
+    #[must_use]
+    pub fn from_runtime_config(config: &RuntimeConfig) -> Self {
+        let assets = config.runtime_dir.join("assets");
+        let isolation = if config.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+            IsolationMode::Jailer(JailerConfig {
+                jailer_binary: assets.join("jailer"),
+                ..JailerConfig::default()
+            })
+        } else {
+            IsolationMode::Direct
+        };
+        Self {
+            firecracker_binary: assets.join("firecracker"),
+            kernel_image_path: assets.join("vmlinux"),
+            initramfs_path: assets.join("initramfs.cpio.gz"),
+            images_dir: config.runtime_dir.join("images"),
+            isolation,
+            cgroup_root: detect_delegated_cgroup_root(),
+            vmm_memory_overhead_mib: DEFAULT_VMM_MEMORY_OVERHEAD_MIB,
+            api_socket_timeout: Duration::from_secs(5),
+            boot_args: DEFAULT_BOOT_ARGS.to_owned(),
+            guest_cid: DEFAULT_GUEST_VSOCK_CID,
+            kvm_device_path: PathBuf::from(DEFAULT_KVM_DEVICE_PATH),
+        }
+    }
+}
+
+/// Computes the Firecracker host-side UDS path for Guest-to-Host `virtio-vsock` `port`
+/// (`<vsock_uds>_<port>`, for example `vsock.sock_5001`).
+#[must_use]
+pub fn vsock_port_socket_path(vsock_uds: &Path, port: u32) -> PathBuf {
+    let mut os = vsock_uds.as_os_str().to_os_string();
+    os.push(format!("_{port}"));
+    PathBuf::from(os)
+}
+
+/// Resolves an OCI image reference (`...@sha256:<64hex>`) or direct local `.ext4` path to a host
+/// rootfs block image path under `images_dir`.
+///
+/// # Errors
+///
+/// Returns [`VmmError`] if `image_ref` is neither an existing path nor a valid `@sha256:` reference.
+pub fn resolve_rootfs_image_path(images_dir: &Path, image_ref: &str) -> Result<PathBuf, VmmError> {
+    let trimmed = image_ref.trim();
+    if trimmed.is_empty() {
+        return Err(VmmError::invalid_input("rootfs image reference is empty"));
+    }
+    let candidate = Path::new(trimmed);
+    if candidate.is_file() {
+        return Ok(candidate.to_path_buf());
+    }
+    let Some((_repo, digest_hex)) = trimmed.split_once("@sha256:") else {
+        return Err(VmmError::invalid_input(format!(
+            "rootfs image '{trimmed}' is neither an existing local file nor a pinned '@sha256:<64hex>' OCI digest"
+        )));
+    };
+    if !is_valid_sha256_hex(digest_hex) {
+        return Err(VmmError::invalid_input(format!(
+            "rootfs image '{trimmed}' has invalid sha256 digest '{digest_hex}'"
+        )));
+    }
+    Ok(images_dir.join(format!("{digest_hex}.ext4")))
+}
+
+/// Linux/WSL 2 Firecracker [`SandboxBackend`] spawning one isolated `MicroVM` child per Sandbox.
+#[derive(Debug, Clone)]
+pub struct FirecrackerBackend {
+    config: FirecrackerConfig,
+}
+
+impl FirecrackerBackend {
+    /// Creates a [`FirecrackerBackend`] with explicit configuration.
+    #[must_use]
+    pub const fn new(config: FirecrackerConfig) -> Self {
+        Self { config }
+    }
+
+    /// Creates a [`FirecrackerBackend`] configured from [`RuntimeConfig`].
+    #[must_use]
+    pub fn from_runtime_config(config: &RuntimeConfig) -> Self {
+        Self::new(FirecrackerConfig::from_runtime_config(config))
+    }
+
+    /// Returns the active [`FirecrackerConfig`].
+    #[must_use]
+    pub const fn config(&self) -> &FirecrackerConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for FirecrackerBackend {
+    fn name(&self) -> &'static str {
+        "firecracker"
+    }
+
+    async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_backend::spawn_firecracker(&self.config, spec).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = spec;
+            Err(VmmError::unsupported(
+                "Firecracker backend requires Linux or WSL 2 with /dev/kvm",
+            ))
+        }
+    }
+
+    async fn reap_orphans(&self, runtime_dir: &Path) -> Result<u32, VmmError> {
+        let mut reaped: u32 = 0;
+
+        #[cfg(target_os = "linux")]
+        {
+            reaped = reaped.saturating_add(linux_backend::reap_stale_cgroups(
+                self.config.cgroup_root.as_deref(),
+            ));
+        }
+
+        let sandboxes_dir = runtime_dir.join("sandboxes");
+        let Ok(entries) = fs::read_dir(&sandboxes_dir) else {
+            return Ok(reaped);
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            linux_backend::kill_recorded_pid(&path);
+
+            if fs::remove_dir_all(&path).is_ok() {
+                reaped = reaped.saturating_add(1);
+            }
+        }
+
+        Ok(reaped)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_backend {
+    use std::collections::BTreeMap;
+    use std::fs::{self, File, OpenOptions};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use ma_core::ids::SandboxId;
+    use ma_core::traits::{AsyncStream, SandboxHandle, SandboxSpec, VmmError, VmmExitStatus};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::process::{Child, Command as TokioCommand};
+    use tokio::sync::Mutex;
+
+    use super::{
+        ALL_VSOCK_PORTS, FirecrackerConfig, resolve_rootfs_image_path, vsock_port_socket_path,
+    };
+    use crate::firecracker::api::{
+        InstanceAction, VmPlanInput, build_vm_boot_plan, firecracker_put_uds, send_put_json_async,
+    };
+    use crate::firecracker::cgroup::{BYTES_PER_MIB, CgroupLeaf, compute_cgroup_memory_max_bytes};
+    use crate::firecracker::isolation::{
+        IsolationMode, build_direct_launch_spec, build_jailer_launch_spec, check_kvm_device,
+        pre_exec_set_pdeathsig_sigkill,
+    };
+
+    const PID_FILE_NAME: &str = "vmm.pid";
+    const CONSOLE_LOG_NAME: &str = "console.log";
+    const API_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    pub(super) struct FirecrackerSandboxHandle {
+        id: SandboxId,
+        pid: Option<u32>,
+        child: Arc<Mutex<Option<Child>>>,
+        listeners: BTreeMap<u32, Arc<UnixListener>>,
+        api_sock: PathBuf,
+        sandbox_dir: PathBuf,
+        cgroup: Option<CgroupLeaf>,
+    }
+
+    pub(super) async fn spawn_firecracker(
+        config: &FirecrackerConfig,
+        spec: SandboxSpec,
+    ) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        check_kvm_device(&config.kvm_device_path)?;
+
+        ensure_file_exists(&config.kernel_image_path, "vmlinux kernel image")?;
+        ensure_file_exists(&config.initramfs_path, "Guest Supervisor initramfs")?;
+
+        let rootfs_path = resolve_rootfs_image_path(&config.images_dir, &spec.image)?;
+        ensure_file_exists(&rootfs_path, "OCI rootfs ext4 block image")?;
+        if let Some(ws) = &spec.workspace_block_path {
+            ensure_file_exists(ws, "Workspace ext4 block image")?;
+        }
+
+        fs::create_dir_all(&spec.sandbox_dir).map_err(|err| {
+            VmmError::backend(format!(
+                "failed creating sandbox_dir '{}': {err}",
+                spec.sandbox_dir.display()
+            ))
+        })?;
+
+        let scratch_path = spec.sandbox_dir.join("scratch.ext4");
+        create_sparse_ext4_scratch(&scratch_path, spec.scratch_disk_mib)?;
+
+        let vsock_base = spec.sandbox_dir.join("vsock.sock");
+        let _ = fs::remove_file(&vsock_base);
+
+        // CRITICAL WSL 2 / Linux Firecracker invariant: bind & listen on ALL 5 Guest-to-Host
+        // `vsock.sock_<port>` sockets BEFORE spawning Firecracker so PID 1 never races on connect.
+        let mut listeners = BTreeMap::new();
+        for port in ALL_VSOCK_PORTS {
+            let sock_path = vsock_port_socket_path(&vsock_base, port);
+            let _ = fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).map_err(|err| {
+                VmmError::backend(format!(
+                    "failed pre-binding vsock listener '{}': {err}",
+                    sock_path.display()
+                ))
+            })?;
+            listeners.insert(port, Arc::new(listener));
+        }
+
+        let api_sock_direct = spec.sandbox_dir.join("firecracker.sock");
+        let _ = fs::remove_file(&api_sock_direct);
+
+        let launch = match &config.isolation {
+            IsolationMode::Direct => build_direct_launch_spec(
+                &config.firecracker_binary,
+                &spec.sandbox_id,
+                &api_sock_direct,
+            ),
+            IsolationMode::Jailer(jailer_cfg) => {
+                build_jailer_launch_spec(&config.firecracker_binary, &spec.sandbox_id, jailer_cfg)?
+            }
+        };
+
+        let cgroup = if let Some(cg_root) = &config.cgroup_root {
+            let mem_max =
+                compute_cgroup_memory_max_bytes(spec.memory_mib, config.vmm_memory_overhead_mib);
+            match CgroupLeaf::create(cg_root, &spec.sandbox_id, mem_max) {
+                Ok(leaf) => Some(leaf),
+                Err(err) => {
+                    tracing::warn!(
+                        sandbox_id = %spec.sandbox_id,
+                        %err,
+                        "delegated cgroup v2 leaf unavailable; continuing without cgroup limit"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let console_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(spec.sandbox_dir.join(CONSOLE_LOG_NAME))
+            .map_err(|err| VmmError::backend(format!("failed creating console.log: {err}")))?;
+        let console_err = console_file
+            .try_clone()
+            .map_err(|err| VmmError::backend(format!("failed cloning console.log fd: {err}")))?;
+
+        // SAFETY: `getpid` is always safe and returns the current daemon PID.
+        let parent_pid = unsafe { libc::getpid() };
+
+        let mut cmd = TokioCommand::new(&launch.program);
+        cmd.args(&launch.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(console_file))
+            .stderr(Stdio::from(console_err))
+            .kill_on_drop(true);
+
+        // SAFETY: `pre_exec_set_pdeathsig_sigkill` invokes only async-signal-safe `prctl`/`getppid`/`_exit`.
+        unsafe {
+            cmd.pre_exec(move || pre_exec_set_pdeathsig_sigkill(parent_pid));
+        }
+
+        let mut child = cmd.spawn().map_err(|err| {
+            VmmError::backend(format!(
+                "failed spawning Firecracker '{}': {err}",
+                launch.program.display()
+            ))
+        })?;
+        let pid = child.id();
+
+        if let Some(raw_pid) = pid {
+            let _ = fs::write(spec.sandbox_dir.join(PID_FILE_NAME), raw_pid.to_string());
+            if let Some(leaf) = &cgroup
+                && let Err(err) = leaf.add_pid(raw_pid)
+            {
+                tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
+            }
+        }
+
+        wait_for_api_socket(
+            &launch.effective_api_sock,
+            &mut child,
+            config.api_socket_timeout,
+        )
+        .await?;
+
+        let plan = build_vm_boot_plan(&VmPlanInput {
+            vcpus: spec.vcpus,
+            memory_mib: spec.memory_mib,
+            kernel_image_path: config.kernel_image_path.clone(),
+            initramfs_path: config.initramfs_path.clone(),
+            boot_args: config.boot_args.clone(),
+            rootfs_path,
+            scratch_path,
+            workspace_path: spec.workspace_block_path,
+            vsock_uds_path: vsock_base,
+            guest_cid: config.guest_cid,
+        })?;
+
+        let mut api_stream = UnixStream::connect(&launch.effective_api_sock)
+            .await
+            .map_err(|err| {
+                VmmError::backend(format!(
+                    "failed connecting to Firecracker API '{}': {err}",
+                    launch.effective_api_sock.display()
+                ))
+            })?;
+
+        for call in &plan {
+            send_put_json_async(&mut api_stream, &call.path, &call.body_json).await?;
+        }
+
+        Ok(Box::new(FirecrackerSandboxHandle {
+            id: spec.sandbox_id,
+            pid,
+            child: Arc::new(Mutex::new(Some(child))),
+            listeners,
+            api_sock: launch.effective_api_sock,
+            sandbox_dir: spec.sandbox_dir,
+            cgroup,
+        }))
+    }
+
+    #[async_trait]
+    impl SandboxHandle for FirecrackerSandboxHandle {
+        fn id(&self) -> &SandboxId {
+            &self.id
+        }
+
+        fn pid(&self) -> Option<u32> {
+            self.pid
+        }
+
+        async fn accept_port(&self, port: u32) -> Result<Box<dyn AsyncStream>, VmmError> {
+            let Some(listener) = self.listeners.get(&port) else {
+                return Err(VmmError::invalid_input(format!(
+                    "unsupported Firecracker vsock port {port}"
+                )));
+            };
+            let (stream, _addr) = listener.accept().await.map_err(|err| {
+                VmmError::backend(format!(
+                    "failed accepting Guest-to-Host stream on port {port}: {err}"
+                ))
+            })?;
+            Ok(Box::new(stream))
+        }
+
+        async fn stop(&self, grace: Duration) -> Result<VmmExitStatus, VmmError> {
+            let mut guard = self.child.lock().await;
+            let Some(child) = guard.as_mut() else {
+                let oom_killed = self
+                    .cgroup
+                    .as_ref()
+                    .and_then(|c| c.read_snapshot(0))
+                    .is_some_and(|s| s.oom_killed);
+                return Ok(VmmExitStatus {
+                    exit_code: Some(0),
+                    signal: None,
+                    oom_killed,
+                });
+            };
+
+            if let Ok(Some(status)) = child.try_wait() {
+                let oom_killed = self.read_oom_killed();
+                *guard = None;
+                return Ok(VmmExitStatus {
+                    exit_code: status.code(),
+                    signal: status.signal(),
+                    oom_killed,
+                });
+            }
+
+            // Try clean guest reboot via Firecracker Ctrl+Alt+Del before signaling.
+            if let Ok(action_json) = serde_json::to_string(&InstanceAction::send_ctrl_alt_del()) {
+                let _ = firecracker_put_uds(&self.api_sock, "/actions", &action_json).await;
+            }
+
+            if let Ok(Ok(status)) = tokio::time::timeout(grace, child.wait()).await {
+                let oom_killed = self.read_oom_killed();
+                *guard = None;
+                return Ok(VmmExitStatus {
+                    exit_code: status.code(),
+                    signal: status.signal(),
+                    oom_killed,
+                });
+            }
+
+            // Escalate: SIGTERM -> short grace -> SIGKILL + cgroup.kill
+            if let Some(raw_pid) = child.id()
+                && let Ok(pid_t) = libc::pid_t::try_from(raw_pid)
+            {
+                // SAFETY: Signaling our owned Firecracker child process.
+                unsafe {
+                    libc::kill(pid_t, libc::SIGTERM);
+                }
+            }
+            if let Ok(Ok(status)) =
+                tokio::time::timeout(Duration::from_millis(250), child.wait()).await
+            {
+                let oom_killed = self.read_oom_killed();
+                *guard = None;
+                return Ok(VmmExitStatus {
+                    exit_code: status.code(),
+                    signal: status.signal(),
+                    oom_killed,
+                });
+            }
+
+            if let Some(cg) = &self.cgroup {
+                let _ = cg.kill_all();
+            }
+            let _ = child.kill().await;
+            let status = child.wait().await.ok();
+            let oom_killed = self.read_oom_killed();
+            *guard = None;
+
+            Ok(VmmExitStatus {
+                exit_code: status.and_then(|s| s.code()),
+                signal: status.and_then(|s| s.signal()),
+                oom_killed,
+            })
+        }
+
+        async fn destroy(&self) -> Result<(), VmmError> {
+            let _ = self.stop(Duration::from_millis(100)).await;
+            if let Some(cg) = &self.cgroup {
+                let _ = cg.kill_all();
+                let _ = cg.remove();
+            }
+            if self.sandbox_dir.exists() {
+                fs::remove_dir_all(&self.sandbox_dir).map_err(|err| {
+                    VmmError::backend(format!(
+                        "failed removing sandbox_dir '{}': {err}",
+                        self.sandbox_dir.display()
+                    ))
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    impl FirecrackerSandboxHandle {
+        fn read_oom_killed(&self) -> bool {
+            self.cgroup
+                .as_ref()
+                .and_then(|cg| cg.read_snapshot(0))
+                .is_some_and(|snap| snap.oom_killed)
+        }
+    }
+
+    fn ensure_file_exists(path: &Path, label: &str) -> Result<(), VmmError> {
+        if !path.is_file() {
+            return Err(VmmError::not_found(format!(
+                "{label} not found at '{}'",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn create_sparse_ext4_scratch(scratch_path: &Path, size_mib: u64) -> Result<(), VmmError> {
+        let size_bytes = size_mib.max(16).saturating_mul(BYTES_PER_MIB);
+        let file = File::create(scratch_path).map_err(|err| {
+            VmmError::backend(format!(
+                "failed creating sparse scratch disk '{}': {err}",
+                scratch_path.display()
+            ))
+        })?;
+        file.set_len(size_bytes).map_err(|err| {
+            VmmError::backend(format!(
+                "failed sizing sparse scratch disk '{}': {err}",
+                scratch_path.display()
+            ))
+        })?;
+        drop(file);
+
+        let output = Command::new("mke2fs")
+            .args([
+                "-t",
+                "ext4",
+                "-q",
+                "-F",
+                "-E",
+                "lazy_itable_init=0,lazy_journal_init=0",
+            ])
+            .arg(scratch_path)
+            .output()
+            .map_err(|err| {
+                VmmError::backend(format!(
+                    "failed running mke2fs to format scratch disk '{}': {err}",
+                    scratch_path.display()
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(VmmError::backend(format!(
+                "mke2fs failed formatting '{}': {}",
+                scratch_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn wait_for_api_socket(
+        api_sock: &Path,
+        child: &mut Child,
+        timeout: Duration,
+    ) -> Result<(), VmmError> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if api_sock.exists() {
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(VmmError::backend(format!(
+                    "Firecracker exited prematurely before creating API socket '{}' (status={status})",
+                    api_sock.display()
+                )));
+            }
+            tokio::time::sleep(API_POLL_INTERVAL).await;
+        }
+        Err(VmmError::backend(format!(
+            "timed out waiting for Firecracker API socket '{}'",
+            api_sock.display()
+        )))
+    }
+
+    pub(super) fn reap_stale_cgroups(cgroup_root: Option<&Path>) -> u32 {
+        let Some(root) = cgroup_root else {
+            return 0;
+        };
+        let Ok(entries) = fs::read_dir(root) else {
+            return 0;
+        };
+        let mut count = 0_u32;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("ma-sbx_") {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let _ = fs::write(path.join("cgroup.kill"), "1");
+            if fs::remove_dir(&path).is_ok() {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
+    pub(super) fn kill_recorded_pid(sandbox_dir: &Path) {
+        let Ok(raw) = fs::read_to_string(sandbox_dir.join(PID_FILE_NAME)) else {
+            return;
+        };
+        if let Ok(pid) = raw.trim().parse::<libc::pid_t>()
+            && pid > 1
+        {
+            // SAFETY: Killing a recorded stale Firecracker child PID during orphan reaping.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}

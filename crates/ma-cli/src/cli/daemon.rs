@@ -6,13 +6,14 @@ use anyhow::{Result, bail};
 use clap::Args;
 use ma_core::config::RuntimeConfig;
 use ma_vmm::FakeSandboxBackend;
+use ma_vmm::firecracker::FirecrackerBackend;
 
 use crate::server::start_daemon;
 
 /// Arguments for `micro-agents daemon`.
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Override VMM backend (`fake` in V1 walking skeleton).
+    /// Override VMM backend (`firecracker` on Linux/WSL 2 or `fake`).
     #[arg(long)]
     pub backend: Option<String>,
 }
@@ -31,8 +32,13 @@ pub async fn execute(args: &DaemonArgs, mut config: RuntimeConfig) -> Result<Str
 
     let backend: Arc<dyn ma_core::traits::SandboxBackend> = match config.vmm.backend.as_str() {
         "fake" => Arc::new(FakeSandboxBackend::echo_default()),
+        "firecracker" => {
+            let fc = FirecrackerBackend::from_runtime_config(&config);
+            ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
+            Arc::new(fc)
+        }
         other => bail!(
-            "VMM backend '{other}' is not enabled in this build; pass `--backend fake` for the walking skeleton"
+            "VMM backend '{other}' is not enabled in this build; use `firecracker` (Linux/WSL 2) or `--backend fake`"
         ),
     };
 
