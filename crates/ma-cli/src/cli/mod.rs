@@ -5,7 +5,10 @@ pub mod alerts;
 pub mod bundles;
 pub mod context;
 pub mod daemon;
+pub mod dev;
 pub mod dlq;
+pub mod doctor;
+pub mod init;
 pub mod logs;
 pub mod runs;
 pub mod secrets;
@@ -55,6 +58,10 @@ pub struct Cli {
 /// Top-level `micro-agents` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Initialize `<runtime_dir>`, starter `runtime.toml`, pinned guest/VMM assets, and OS services.
+    Init(init::InitArgs),
+    /// Run host pre-flight diagnostics (`/dev/kvm`, WSL 2 `DrvFs`, tools, asset SHA-256, config guards).
+    Doctor(doctor::DoctorArgs),
     /// Validate `runtime.toml` and declarative YAML manifests or export JSON Schemas.
     Validate(validate::ValidateArgs),
     /// Validate and atomically publish an immutable manifest bundle.
@@ -63,6 +70,8 @@ pub enum Command {
     Bundles(bundles::BundlesArgs),
     /// Start the Micro Agents daemon with configured listeners.
     Daemon(daemon::DaemonArgs),
+    /// Start an ergonomic local development Runtime with manifest hot-reload and Dashboard auth.
+    Dev(dev::DevArgs),
     /// Query daemon status over local UDS or a configured remote `--context`.
     Status,
     /// Manage host-side encrypted Secrets locally (CLI/UDS only; never over HTTP).
@@ -123,6 +132,25 @@ where
 
     let style = OutputStyle::from_env(cli.json);
 
+    if let Command::Init(i_args) = &cli.command {
+        return init::execute(
+            i_args,
+            cli.config.as_deref(),
+            cli.runtime_dir.as_deref(),
+            cli.json,
+        )
+        .await
+        .map_err(CliError::from);
+    }
+    if let Command::Doctor(d_args) = &cli.command {
+        return doctor::execute(
+            d_args,
+            cli.config.as_deref(),
+            cli.runtime_dir.as_deref(),
+            cli.json,
+            style,
+        );
+    }
     if let Command::Validate(v_args) = &cli.command {
         return validate::execute(
             v_args,
@@ -149,7 +177,9 @@ where
     )?;
 
     match &cli.command {
-        Command::Validate(_) => unreachable!("handled above"),
+        Command::Init(_) | Command::Doctor(_) | Command::Validate(_) => {
+            unreachable!("handled above")
+        }
         Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json)
             .await
             .map_err(|err| {
@@ -166,6 +196,7 @@ where
         Command::Daemon(d_args) => daemon::execute(d_args, config)
             .await
             .map_err(CliError::from),
+        Command::Dev(d_args) => dev::execute(d_args, config).await.map_err(CliError::from),
         Command::Status => execute_status(&client, cli.json, style).await,
         Command::Secrets(s_args) => {
             secrets::execute(s_args, &config, &client, cli.json, style).await

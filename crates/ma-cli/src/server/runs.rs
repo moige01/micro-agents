@@ -119,20 +119,43 @@ async fn start_flow_run(
         req.input
     };
 
-    let result = state
+    // Stage ephemeral `local_path` Workspaces (ADR-0010 / `micro-agents dev`) before running the
+    // Flow and always unlink them upon Flow Run completion.
+    let staging_run_id = FlowRunId::new();
+    let local_leases = if let Some(flow) = bundle.find_flow(&flow_name) {
+        crate::cli::dev::stage_local_workspaces_for_flow(&state.workspaces, flow, &staging_run_id)
+            .await
+            .map_err(|err| {
+                let _ =
+                    crate::cli::dev::cleanup_local_workspaces(&state.workspaces, &staging_run_id);
+                ProblemDetails::unprocessable(err.to_string(), Vec::new())
+                    .with_instance(format!("/api/v1/flows/{flow_name}/runs"))
+            })?
+    } else {
+        Vec::new()
+    };
+
+    let flow_result = state
         .flow_runner
         .execute_flow(&bundle, digest, &flow_name, input, None)
-        .await
-        .map_err(|err| {
-            let instance = format!("/api/v1/flows/{flow_name}/runs");
-            if err.is_not_found() {
-                ProblemDetails::not_found(err.to_string()).with_instance(instance)
-            } else if err.is_invalid_input() {
-                ProblemDetails::unprocessable(err.to_string(), Vec::new()).with_instance(instance)
-            } else {
-                ProblemDetails::internal(err.to_string()).with_instance(instance)
-            }
-        })?;
+        .await;
+
+    drop(local_leases);
+    if let Err(err) = crate::cli::dev::cleanup_local_workspaces(&state.workspaces, &staging_run_id)
+    {
+        tracing::warn!(%err, run_id = %staging_run_id, "failed cleaning up ephemeral local_path workspaces");
+    }
+
+    let result = flow_result.map_err(|err| {
+        let instance = format!("/api/v1/flows/{flow_name}/runs");
+        if err.is_not_found() {
+            ProblemDetails::not_found(err.to_string()).with_instance(instance)
+        } else if err.is_invalid_input() {
+            ProblemDetails::unprocessable(err.to_string(), Vec::new()).with_instance(instance)
+        } else {
+            ProblemDetails::internal(err.to_string()).with_instance(instance)
+        }
+    })?;
 
     Ok((
         StatusCode::CREATED,

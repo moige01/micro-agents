@@ -43,6 +43,7 @@ use ma_secrets::{
 };
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::firecracker::CgroupResourceProbe;
+use ma_workspace::workspace::{WorkspaceCache, WorkspaceCacheConfig};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -81,6 +82,8 @@ pub struct AppState {
     pub connector_registry: ConnectorRegistry,
     /// Unified observability facade (live ring buffer, weekly rollups, Prometheus, logs, events, alerts).
     pub observability: ObservabilityService,
+    /// Host-staged Workspace cache (git mirrors, RO snapshots, and ephemeral `local_path` snapshots).
+    pub workspaces: WorkspaceCache,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
 }
@@ -103,6 +106,7 @@ pub struct DaemonHandle {
     webhook_http_addr: Option<SocketAddr>,
     observability_http_addr: Option<SocketAddr>,
     observability: ObservabilityService,
+    workspaces: WorkspaceCache,
     reload: ReloadHandle,
     shutdown: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
@@ -119,6 +123,12 @@ impl DaemonHandle {
     #[must_use]
     pub fn observability(&self) -> &ObservabilityService {
         &self.observability
+    }
+
+    /// Returns the [`WorkspaceCache`] attached to this daemon.
+    #[must_use]
+    pub fn workspaces(&self) -> &WorkspaceCache {
+        &self.workspaces
     }
 
     /// Returns the bound Operator HTTP/TLS listener address, when enabled.
@@ -269,6 +279,7 @@ pub async fn start_daemon_with_connectors(
         shutdown.clone(),
     ));
     let observability_handle = app_state.observability.clone();
+    let workspaces_handle = app_state.workspaces.clone();
 
     // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
     let uds_router =
@@ -328,6 +339,7 @@ pub async fn start_daemon_with_connectors(
         webhook_http_addr,
         observability_http_addr,
         observability: observability_handle,
+        workspaces: workspaces_handle,
         reload,
         shutdown,
         tasks,
@@ -478,6 +490,11 @@ fn build_app_state(
         connector_registry.clone(),
         credential_resolver,
     );
+    let workspaces = WorkspaceCache::new(WorkspaceCacheConfig::from_runtime_config(
+        config.runtime_dir.join("workspaces"),
+        &config.workspaces,
+    ))
+    .context("failed initializing host WorkspaceCache")?;
     let app_state = AppState {
         config,
         state: state_store,
@@ -491,6 +508,7 @@ fn build_app_state(
         action_executor,
         connector_registry,
         observability,
+        workspaces,
         started_at: Utc::now(),
     };
     Ok((app_state, cron_runner, poller))
