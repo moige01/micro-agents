@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiClientError } from './api/client';
 import { AuthGate } from './components/AuthGate';
-import { PlaceholderView } from './components/PlaceholderView';
 import { Shell } from './components/Shell';
 import { parseRoute, routeToPath, type NavView, type RouteState } from './state/router';
 import { MultiplexedEventStream, type SseStatusSnapshot } from './state/sse';
-import type { AlertRecord, LiveFleetResponse, SessionInfo, StatusResponse } from './types/api';
+import type { ActionRecord, AlertRecord, LiveFleetResponse, SessionInfo, StatusResponse } from './types/api';
+import { ApprovalsView, type ActionSseUpdate } from './views/ApprovalsView';
+import { AuditAlertsDlqView } from './views/AuditAlertsDlqView';
 import { FleetView } from './views/FleetView';
 import { FlowRunsView } from './views/FlowRunsView';
 import { LogsView } from './views/LogsView';
+import { RollupsView } from './views/RollupsView';
 
 export function App() {
   const [session, setSession] = useState<SessionInfo | null>(null);
@@ -20,7 +22,10 @@ export function App() {
   const [fleetLoading, setFleetLoading] = useState(false);
   const [fleetError, setFleetError] = useState<string | null>(null);
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
+  const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
   const [runsRefreshNonce, setRunsRefreshNonce] = useState(0);
+  const [actionsRefreshNonce, setActionsRefreshNonce] = useState(0);
+  const [latestActionEvent, setLatestActionEvent] = useState<ActionSseUpdate | null>(null);
   const [sseStatus, setSseStatus] = useState<SseStatusSnapshot>({
     state: 'disconnected',
     lastEventId: null,
@@ -122,11 +127,22 @@ export function App() {
           }
           return;
         }
+        if (event.event_type === 'action.updated') {
+          const payload = event.payload as Partial<ActionRecord>;
+          if (payload && typeof payload.id === 'string') {
+            setLatestActionEvent({ nonce: event.id, action: payload });
+          } else {
+            setActionsRefreshNonce((n) => n + 1);
+          }
+          setRunsRefreshNonce((n) => n + 1);
+          return;
+        }
         if (
           event.event_type.startsWith('flow_run.') ||
           event.event_type.startsWith('invocation.')
         ) {
           setRunsRefreshNonce((n) => n + 1);
+          setActionsRefreshNonce((n) => n + 1);
           void api.getLiveFleet().then(setFleet).catch(() => {});
           return;
         }
@@ -137,6 +153,7 @@ export function App() {
       onLagged: () => {
         void refreshFleetAndAlerts();
         setRunsRefreshNonce((n) => n + 1);
+        setActionsRefreshNonce((n) => n + 1);
       },
     });
 
@@ -200,6 +217,7 @@ export function App() {
       status={status}
       sseStatus={sseStatus}
       activeAlertCount={activeAlertCount}
+      pendingApprovalCount={pendingApprovalCount}
       onSignOut={() => void handleSignOut()}
     >
       {route.view === 'fleet' && (
@@ -231,28 +249,24 @@ export function App() {
       )}
 
       {route.view === 'approvals' && (
-        <PlaceholderView
-          title="Pending Action Approval Inbox"
-          endpointHint="GET /api/v1/actions?status=waiting_approval"
-          summary="View 4 provides explicit human sign-off for host-executed Actions (approve/reject with exact target bindings and 409 Conflict supersession feedback)."
+        <ApprovalsView
+          refreshNonce={actionsRefreshNonce}
+          latestActionEvent={latestActionEvent}
+          onSelectRun={(runId) => navigate({ view: 'runs', runId })}
+          onPendingCountChange={setPendingApprovalCount}
         />
       )}
 
       {route.view === 'audit' && (
-        <PlaceholderView
-          title="Egress Audit, Alert Triage & Dead-Letter Queue"
-          endpointHint="GET /api/v1/audit/egress • GET /api/v1/alerts • GET /api/v1/dead-letters"
-          summary="View 5 provides Credential Proxy egress audit search, Runtime alert management, and dead-letter payload inspection & replay."
+        <AuditAlertsDlqView
+          alerts={alerts}
+          onAckAlert={handleAckAlert}
+          onSelectRun={(runId) => navigate({ view: 'runs', runId })}
+          onInspectLogs={(invId) => navigate({ view: 'logs', invocationId: invId })}
         />
       )}
 
-      {route.view === 'metrics' && (
-        <PlaceholderView
-          title="Historical 1m / 1h Rollup Charts"
-          endpointHint="GET /api/v1/observability/timeseries"
-          summary="View 6 visualizes fixed-bucket p50/p95/p99 latency, throughput, and token/cost rollups from weekly telemetry_1m and telemetry_1h SQLite shards."
-        />
-      )}
+      {route.view === 'metrics' && <RollupsView />}
     </Shell>
   );
 }

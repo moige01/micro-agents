@@ -246,3 +246,91 @@ export interface LlmUsageSummary {
   estimated_cost_usd?: number;
   source?: string;
 }
+
+export type ActionStatus =
+  | 'pending'
+  | 'waiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'timed_out'
+  | 'executing'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface ActionRecord {
+  id: string;
+  flow_run_id: string;
+  step_id: string;
+  connector: string;
+  capability: string;
+  status: ActionStatus;
+  target_json: Record<string, unknown> | unknown;
+  params_json: Record<string, unknown> | unknown;
+  idempotency_key: string;
+  result_json: unknown | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AuditDecision = 'allow' | 'deny';
+
+export interface EgressAuditItem {
+  timestamp: string;
+  flow_run_id: string;
+  invocation_id: string;
+  host: string;
+  port: number;
+  method: string | null;
+  decision: AuditDecision | string;
+  reason: string | null;
+  bytes_sent: number;
+  bytes_received: number;
+}
+
+export interface EgressAuditListResponse {
+  items: EgressAuditItem[];
+  next_cursor: string | null;
+}
+
+export interface DeadLetterRecord {
+  id: string;
+  trigger_name: string;
+  reason: string;
+  payload_json: unknown;
+  replayed: boolean;
+  created_at: string;
+}
+
+export type IngestOutcome =
+  | { status: 'accepted'; event_id: string; flow_run_ids: string[] }
+  | { status: 'deduplicated'; idempotency_key: string }
+  | { status: 'ignored'; reason: string }
+  | { status: 'dead_lettered'; dead_letter_id: string; reason: string };
+
+export interface FixedHistogram {
+  bounds: number[];
+  counts: number[];
+  sum: number;
+  total_count: number;
+}
+
+export interface QuantilePoint {
+  timestamp: string;
+  count: number;
+  sum: number;
+  avg: number;
+  min: number;
+  max: number;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  histogram: FixedHistogram;
+}
+
+export interface TimeseriesResponse {
+  metric: string;
+  step_secs: number;
+  points: QuantilePoint[];
+}

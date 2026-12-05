@@ -48,6 +48,8 @@ pub struct TimeseriesParams {
     pub agent: Option<String>,
     /// Optional low-cardinality `flow` label filter.
     pub flow: Option<String>,
+    /// Optional low-cardinality `failure_class` label filter (`infra`, `resource`, `agent`, `policy`, `connector`, `cancelled`).
+    pub failure_class: Option<String>,
 }
 
 /// JSON response payload returned by `GET /api/v1/observability/timeseries`.
@@ -185,6 +187,9 @@ async fn get_timeseries(
     }
     if let Some(flow) = params.flow.filter(|s| !s.is_empty()) {
         labels.insert("flow".to_owned(), flow);
+    }
+    if let Some(failure_class) = params.failure_class.filter(|s| !s.is_empty()) {
+        labels.insert("failure_class".to_owned(), failure_class);
     }
 
     let points = state

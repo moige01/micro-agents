@@ -125,6 +125,7 @@ async fn approve_action(
         .await
         .map_err(|err| map_action_error(&err, &instance))?;
 
+    publish_action_updated(&state, &updated);
     Ok(Json(updated))
 }
 
@@ -154,6 +155,7 @@ async fn reject_action(
         .await
         .map_err(|err| map_action_error(&err, &instance))?;
 
+    publish_action_updated(&state, &updated);
     Ok(Json(updated))
 }
 
@@ -173,7 +175,19 @@ async fn resubmit_action(
         .await
         .map_err(|err| map_action_error(&err, &instance))?;
 
+    publish_action_updated(&state, &updated);
     Ok(Json(updated))
+}
+
+fn publish_action_updated(state: &AppState, action: &ActionRecord) {
+    let payload = serde_json::to_value(action).unwrap_or_else(|_| {
+        serde_json::json!({
+            "id": action.id.as_str(),
+            "flow_run_id": action.flow_run_id.as_str(),
+            "status": action.status,
+        })
+    });
+    let _ = state.observability.publish_event("action.updated", payload);
 }
 
 async fn resolve_action_credential_profile(

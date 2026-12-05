@@ -1,15 +1,23 @@
 import type {
+  ActionRecord,
+  ActionStatus,
   AlertRecord,
+  AuditDecision,
+  DeadLetterRecord,
   DiagnosticBundle,
+  EgressAuditListResponse,
+  FailureClass,
   FlowRunDetailResponse,
   FlowRunRecord,
   FlowsListResponse,
+  IngestOutcome,
   InvocationLogsResponse,
   LiveFleetResponse,
   Page,
   ProblemDetails,
   SessionInfo,
   StatusResponse,
+  TimeseriesResponse,
 } from '../types/api';
 
 /** Maximum artifact size allowed for safe inline browser preview (1 MiB). */
@@ -114,8 +122,11 @@ export const api = {
     return requestJson<LiveFleetResponse>('/api/v1/observability/live');
   },
 
-  listAlerts(limit = 50): Promise<Page<AlertRecord>> {
-    return requestJson<Page<AlertRecord>>(`/api/v1/alerts?limit=${limit}`);
+  listAlerts(limit = 50, cursor?: string): Promise<Page<AlertRecord>> {
+    const qs = new URLSearchParams();
+    qs.set('limit', String(limit));
+    if (cursor) qs.set('cursor', cursor);
+    return requestJson<Page<AlertRecord>>(`/api/v1/alerts?${qs.toString()}`);
   },
 
   ackAlert(id: string): Promise<{ id: string; acknowledged: boolean }> {
@@ -123,6 +134,98 @@ export const api = {
       `/api/v1/alerts/${encodeURIComponent(id)}/ack`,
       { method: 'POST' },
     );
+  },
+
+  listActions(params?: {
+    status?: ActionStatus;
+    flow_run_id?: string;
+    cursor?: string;
+    limit?: number;
+  }): Promise<Page<ActionRecord>> {
+    const qs = new URLSearchParams();
+    if (params?.status) qs.set('status', params.status);
+    if (params?.flow_run_id) qs.set('flow_run_id', params.flow_run_id);
+    if (params?.cursor) qs.set('cursor', params.cursor);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<Page<ActionRecord>>(`/api/v1/actions${suffix}`);
+  },
+
+  getAction(id: string): Promise<ActionRecord> {
+    return requestJson<ActionRecord>(`/api/v1/actions/${encodeURIComponent(id)}`);
+  },
+
+  approveAction(id: string): Promise<ActionRecord> {
+    return requestJson<ActionRecord>(`/api/v1/actions/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+    });
+  },
+
+  rejectAction(id: string, reason?: string): Promise<ActionRecord> {
+    const body = reason && reason.trim().length > 0 ? JSON.stringify({ reason: reason.trim() }) : undefined;
+    return requestJson<ActionRecord>(`/api/v1/actions/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      body,
+    });
+  },
+
+  resubmitAction(id: string): Promise<ActionRecord> {
+    return requestJson<ActionRecord>(`/api/v1/actions/${encodeURIComponent(id)}/resubmit`, {
+      method: 'POST',
+    });
+  },
+
+  listEgressAudit(params?: {
+    flow_run_id?: string;
+    invocation_id?: string;
+    decision?: AuditDecision;
+    cursor?: string;
+    limit?: number;
+  }): Promise<EgressAuditListResponse> {
+    const qs = new URLSearchParams();
+    if (params?.flow_run_id) qs.set('flow_run_id', params.flow_run_id);
+    if (params?.invocation_id) qs.set('invocation_id', params.invocation_id);
+    if (params?.decision) qs.set('decision', params.decision);
+    if (params?.cursor) qs.set('cursor', params.cursor);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<EgressAuditListResponse>(`/api/v1/audit/egress${suffix}`);
+  },
+
+  listDeadLetters(params?: { cursor?: string; limit?: number }): Promise<Page<DeadLetterRecord>> {
+    const qs = new URLSearchParams();
+    if (params?.cursor) qs.set('cursor', params.cursor);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return requestJson<Page<DeadLetterRecord>>(`/api/v1/dead-letters${suffix}`);
+  },
+
+  replayDeadLetter(id: string, payload?: unknown): Promise<IngestOutcome> {
+    const body = payload !== undefined ? JSON.stringify({ payload }) : undefined;
+    return requestJson<IngestOutcome>(`/api/v1/dead-letters/${encodeURIComponent(id)}/replay`, {
+      method: 'POST',
+      body,
+    });
+  },
+
+  queryTimeseries(params: {
+    metric: string;
+    start?: string;
+    end?: string;
+    step?: 60 | 3600;
+    agent?: string;
+    flow?: string;
+    failure_class?: FailureClass;
+  }): Promise<TimeseriesResponse> {
+    const qs = new URLSearchParams();
+    qs.set('metric', params.metric);
+    if (params.start) qs.set('start', params.start);
+    if (params.end) qs.set('end', params.end);
+    if (params.step) qs.set('step', String(params.step));
+    if (params.agent) qs.set('agent', params.agent);
+    if (params.flow) qs.set('flow', params.flow);
+    if (params.failure_class) qs.set('failure_class', params.failure_class);
+    return requestJson<TimeseriesResponse>(`/api/v1/observability/timeseries?${qs.toString()}`);
   },
 
   listFlows(): Promise<FlowsListResponse> {
