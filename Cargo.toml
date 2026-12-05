@@ -15,6 +15,7 @@ members = [
     "crates/ma-consult",
     "crates/ma-consult-bin",
     "crates/ma-guest-supervisor",
+    "crates/ma-vz-helper",
     "crates/ma-cli",
 ]
 
@@ -39,6 +40,7 @@ ma-flow = { path = "crates/ma-flow" }
 ma-proxy = { path = "crates/ma-proxy" }
 ma-obs = { path = "crates/ma-obs" }
 ma-consult = { path = "crates/ma-consult" }
+ma-vz-helper = { path = "crates/ma-vz-helper" }
 
 # Async / Concurrency
 tokio = { version = "1", features = ["full"] }

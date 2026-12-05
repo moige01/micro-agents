@@ -7,13 +7,14 @@ use clap::Args;
 use ma_core::config::RuntimeConfig;
 use ma_vmm::FakeSandboxBackend;
 use ma_vmm::firecracker::FirecrackerBackend;
+use ma_vmm::vz::VzBackend;
 
 use crate::server::start_daemon;
 
 /// Arguments for `micro-agents daemon`.
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Override VMM backend (`firecracker` on Linux/WSL 2 or `fake`).
+    /// Override VMM backend (`firecracker` on Linux/WSL 2, `vz` on macOS, or `fake`).
     #[arg(long)]
     pub backend: Option<String>,
 }
@@ -37,8 +38,13 @@ pub async fn execute(args: &DaemonArgs, mut config: RuntimeConfig) -> Result<Str
             ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
             Arc::new(fc)
         }
+        "vz" => {
+            let vz = VzBackend::from_runtime_config(&config);
+            vz.preflight_check()?;
+            Arc::new(vz)
+        }
         other => bail!(
-            "VMM backend '{other}' is not enabled in this build; use `firecracker` (Linux/WSL 2) or `--backend fake`"
+            "VMM backend '{other}' is not enabled in this build; use `firecracker` (Linux/WSL 2), `vz` (macOS), or `--backend fake`"
         ),
     };
 
