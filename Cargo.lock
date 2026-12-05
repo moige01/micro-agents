@@ -2058,6 +2058,7 @@ dependencies = [
  "libc",
  "ma-core",
  "ma-proto",
+ "ma-vz-helper",
  "parking_lot",
  "serde",
  "serde_json",
@@ -2066,6 +2067,21 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ma-vz-helper"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "ma-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

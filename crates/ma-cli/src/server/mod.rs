@@ -43,6 +43,7 @@ use ma_secrets::{
 };
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::firecracker::CgroupResourceProbe;
+use ma_vmm::vz::MacosResourceProbe;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -457,8 +458,11 @@ fn build_app_state(
         RollupStoreConfig::default(),
     )
     .context("failed opening time-partitioned SQLite telemetry rollup store")?;
-    let probe: Arc<dyn ResourceProbe> =
-        Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir));
+    let probe: Arc<dyn ResourceProbe> = if backend.name() == "vz" {
+        Arc::new(MacosResourceProbe::new(&config.runtime_dir))
+    } else {
+        Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir))
+    };
     let observability = ObservabilityService::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
