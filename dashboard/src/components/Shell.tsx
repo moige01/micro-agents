@@ -10,6 +10,7 @@ interface ShellProps {
   status: StatusResponse | null;
   sseStatus: SseStatusSnapshot;
   activeAlertCount: number;
+  pendingApprovalCount?: number;
   onSignOut: () => void;
   children: ReactNode;
 }
@@ -18,16 +19,15 @@ interface NavItem {
   id: NavView;
   label: string;
   description: string;
-  phase: 'core' | 'upcoming';
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'fleet', label: 'Live Fleet', description: 'Host & Sandboxes', phase: 'core' },
-  { id: 'runs', label: 'Flow Runs', description: 'DAG, Consults & Artifacts', phase: 'core' },
-  { id: 'logs', label: 'Live Logs', description: 'Port 5004 Stream Viewer', phase: 'core' },
-  { id: 'approvals', label: 'Approvals', description: 'Action Sign-Off Inbox', phase: 'upcoming' },
-  { id: 'audit', label: 'Audit & DLQ', description: 'Egress, Alerts & Replay', phase: 'upcoming' },
-  { id: 'metrics', label: 'Metrics', description: '1m / 1h Quantile Rollups', phase: 'upcoming' },
+  { id: 'fleet', label: 'Live Fleet', description: 'Host & Sandboxes' },
+  { id: 'runs', label: 'Flow Runs', description: 'DAG, Consults & Artifacts' },
+  { id: 'logs', label: 'Live Logs', description: 'Port 5004 Stream Viewer' },
+  { id: 'approvals', label: 'Approvals', description: 'Action Sign-Off Inbox' },
+  { id: 'audit', label: 'Audit & DLQ', description: 'Egress, Alerts & Replay' },
+  { id: 'metrics', label: 'Metrics', description: '1m / 1h Quantile Rollups' },
 ];
 
 export function Shell({
@@ -37,6 +37,7 @@ export function Shell({
   status,
   sseStatus,
   activeAlertCount,
+  pendingApprovalCount = 0,
   onSignOut,
   children,
 }: ShellProps) {
@@ -115,13 +116,18 @@ export function Shell({
                 >
                   <div className="flex w-full items-center justify-between gap-2">
                     <span className="text-sm font-medium">{item.label}</span>
-                    {item.id === 'fleet' && activeAlertCount > 0 && (
+                    {item.id === 'approvals' && pendingApprovalCount > 0 && (
+                      <span
+                        data-testid="nav-approvals-badge"
+                        className="tabular-nums rounded bg-[#f59e0b]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#f59e0b]"
+                      >
+                        {pendingApprovalCount}
+                      </span>
+                    )}
+                    {(item.id === 'fleet' || item.id === 'audit') && activeAlertCount > 0 && (
                       <span className="tabular-nums rounded bg-[#f87171]/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#f87171]">
                         {activeAlertCount}
                       </span>
-                    )}
-                    {item.phase === 'upcoming' && (
-                      <span className="font-mono text-[10px] text-[#5c6f85]">v1.6</span>
                     )}
                   </div>
                   <span className="hidden text-xs text-[#6f8299] md:block">{item.description}</span>

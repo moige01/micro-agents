@@ -231,6 +231,16 @@ async fn cancel_flow_run(
             }
         })?;
 
+    let payload = serde_json::to_value(&updated).unwrap_or_else(|_| {
+        serde_json::json!({
+            "id": updated.id.as_str(),
+            "status": updated.status,
+        })
+    });
+    let _ = state
+        .observability
+        .publish_event("flow_run.updated", payload);
+
     Ok(Json(updated))
 }
 
