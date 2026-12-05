@@ -114,6 +114,7 @@ regex = "1"
 clap = { version = "4", features = ["derive", "env"] }
 croner = "3"
 dirs = "5"
+notify = "8"
 sysinfo = "0.31"
 tempfile = "3"
 walkdir = "2.5"

@@ -53,6 +53,7 @@ impl CliExitCode {
 pub struct CliError {
     code: CliExitCode,
     message: String,
+    stdout: Option<String>,
 }
 
 impl CliError {
@@ -62,6 +63,7 @@ impl CliError {
         Self {
             code: CliExitCode::Operational,
             message: msg.into(),
+            stdout: None,
         }
     }
 
@@ -71,6 +73,7 @@ impl CliError {
         Self {
             code: CliExitCode::Validation,
             message: msg.into(),
+            stdout: None,
         }
     }
 
@@ -80,6 +83,7 @@ impl CliError {
         Self {
             code: CliExitCode::Unreachable,
             message: msg.into(),
+            stdout: None,
         }
     }
 
@@ -89,7 +93,22 @@ impl CliError {
         Self {
             code: CliExitCode::AuthOrPolicy,
             message: msg.into(),
+            stdout: None,
         }
+    }
+
+    /// Attaches a formatted stdout payload (for example structured `--json` diagnostic output from
+    /// `micro-agents doctor`) that should be printed to stdout before exiting non-zero.
+    #[must_use]
+    pub fn with_stdout(mut self, payload: impl Into<String>) -> Self {
+        self.stdout = Some(payload.into());
+        self
+    }
+
+    /// Returns the optional formatted stdout payload attached to this error.
+    #[must_use]
+    pub fn stdout(&self) -> Option<&str> {
+        self.stdout.as_deref()
     }
 
     /// Maps an HTTP error status and optional RFC 9457 `ProblemDetails` body into a [`CliError`].
@@ -118,7 +137,11 @@ impl CliError {
             }
             _ => CliExitCode::Operational,
         };
-        Self { code, message }
+        Self {
+            code,
+            message,
+            stdout: None,
+        }
     }
 
     /// Returns the semantic exit code associated with this error.
