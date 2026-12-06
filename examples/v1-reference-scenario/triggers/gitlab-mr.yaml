@@ -1,0 +1,13 @@
+# triggers/gitlab-mr.yaml
+schema_version: "v1"
+name: gitlab-mr
+connector: gitlab
+mode: push_or_poll
+webhook_credential: gitlab-webhook      # verifies X-Gitlab-Token
+poll_credential: gitlab-read
+poll_interval: "60s"
+repos:
+  - "acme/payments"
+events:
+  - vcs.pr.opened
+  - vcs.pr.synchronized

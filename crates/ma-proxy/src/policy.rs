@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use http::Method;
-use ma_core::config::EgressCeilingConfig;
+use ma_core::config::{CredentialProfile, EgressCeilingConfig};
+use ma_core::manifest::SecretBinding;
 use ma_secrets::SentinelToken;
 use parking_lot::Mutex;
 
@@ -486,6 +487,93 @@ fn build_glob_set(patterns: &[String]) -> Result<GlobSet, ProxyError> {
     builder
         .build()
         .map_err(|err| ProxyError::config(format!("failed compiling domain glob set: {err}")))
+}
+
+/// Compiled per-Invocation Egress Policy paired with guest Sentinel Token environment bindings.
+#[derive(Debug, Clone)]
+pub struct InvocationEgressPlan {
+    /// Compiled effective default-deny Egress Policy.
+    pub policy: EffectiveEgressPolicy,
+    /// Guest environment variables (`(ENV_NAME, "ma_sec_...")`) injected into `HostControlMsg::Exec`.
+    pub sentinel_env: Vec<(String, String)>,
+    /// Logical secret names bound to this Invocation (for host-side log redaction).
+    pub bound_secret_names: Vec<String>,
+}
+
+/// Compiles an [`InvocationEgressPlan`] from an Agent's declared `secrets` / `egress.allow`,
+/// a step/consultation's `secret_profiles` bindings, global `[egress.ceiling]`, and host-side
+/// `[credentials.*]` profiles.
+///
+/// # Errors
+///
+/// Returns [`ProxyError`] if any domain glob or `sentinel_exfiltration_mode` is invalid.
+pub fn build_invocation_egress_plan(
+    agent_secrets: &BTreeMap<String, SecretBinding>,
+    step_secret_profiles: &BTreeMap<String, String>,
+    allow_domains: &[String],
+    ceiling: &EgressCeilingConfig,
+    profiles: &BTreeMap<String, CredentialProfile>,
+) -> Result<InvocationEgressPlan, ProxyError> {
+    let mut builder = EffectiveEgressPolicy::builder()
+        .allow_domains(allow_domains.iter().cloned())
+        .ceiling(ceiling.clone());
+    let mut sentinel_env = Vec::with_capacity(agent_secrets.len());
+    let mut bound_secret_names = Vec::with_capacity(agent_secrets.len());
+
+    for (slot, binding) in agent_secrets {
+        let Some(profile_name) = step_secret_profiles.get(slot) else {
+            continue;
+        };
+        let Some(profile) = profiles.get(profile_name) else {
+            continue;
+        };
+        let sentinel = SentinelToken::generate();
+        sentinel_env.push((binding.env.clone(), sentinel.expose_str().to_owned()));
+
+        match profile {
+            CredentialProfile::StaticHeader {
+                secret,
+                hosts,
+                header,
+                prefix,
+            } => {
+                bound_secret_names.push(secret.clone());
+                builder = builder.credential(CredentialBinding {
+                    sentinel,
+                    secret_name: secret.clone(),
+                    allowed_hosts: hosts.clone(),
+                    header: Some(header.clone()),
+                    prefix: prefix.clone(),
+                });
+            }
+            CredentialProfile::GitlabToken { secret, host } => {
+                bound_secret_names.push(secret.clone());
+                builder = builder.credential(CredentialBinding {
+                    sentinel,
+                    secret_name: secret.clone(),
+                    allowed_hosts: vec![host.clone()],
+                    header: Some("PRIVATE-TOKEN".to_owned()),
+                    prefix: None,
+                });
+            }
+            CredentialProfile::StaticToken { secret }
+            | CredentialProfile::HmacSecret { secret, .. } => {
+                bound_secret_names.push(secret.clone());
+            }
+            CredentialProfile::GithubApp {
+                private_key_secret, ..
+            } => {
+                bound_secret_names.push(private_key_secret.clone());
+            }
+        }
+    }
+
+    let policy = builder.build()?;
+    Ok(InvocationEgressPlan {
+        policy,
+        sentinel_env,
+        bound_secret_names,
+    })
 }
 
 /// Live per-Sandbox concurrency, byte, and request-rate quota tracker.

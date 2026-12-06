@@ -1,0 +1,60 @@
+# agents/sheriff.yaml
+schema_version: "v1"
+name: sheriff
+version: "1.0.0"
+description: "Performs focused security and policy audits on specific PR files or diffs."
+image: "ghcr.io/acme/micro-agents-claude@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+resources:
+  vcpus: 1
+  memory_mib: 512
+  scratch_disk_mib: 512
+timeout: "3m"
+
+cli:
+  profile: claude
+  output_mode: stdout_json              # Host extracts structured JSON from stdout, scrubs ma_sec_*, validates & saves output.json
+
+secrets:
+  llm_api_key:
+    env: ANTHROPIC_API_KEY
+
+egress:
+  allow: []                             # LLM-only via bound Credential Profile; zero VCS egress
+
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [suspect_paths, concern]
+  properties:
+    suspect_paths:
+      type: array
+      minItems: 1
+      items: { type: string }
+    concern: { type: string, minLength: 1 }
+
+output_schema:
+  type: object
+  additionalProperties: false
+  required: [severity, blocking, findings]
+  properties:
+    severity: { enum: [none, low, medium, high, critical] }
+    blocking: { type: boolean }
+    findings:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        required: [path, line, rule, explanation]
+        properties:
+          path: { type: string }
+          line: { type: integer, minimum: 1 }
+          rule: { type: string }
+          explanation: { type: string }
+
+prompt_template: |
+  Audit the following repository paths in /workspace (mounted read-only):
+  {% for p in input.suspect_paths %}- {{ p }}
+  {% endfor %}
+  Reported concern: {{ input.concern }}
+  Inspect `git diff $MICRO_AGENTS_BASE_SHA...HEAD -- <paths>` and return structured JSON matching your output schema.

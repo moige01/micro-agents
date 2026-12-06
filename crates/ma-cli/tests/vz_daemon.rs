@@ -96,3 +96,31 @@ async fn daemon_vz_backend_arm_runs_macos_preflight_guard() {
         let _ = (args, cfg);
     }
 }
+
+#[tokio::test]
+async fn dev_vz_backend_arm_runs_macos_preflight_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    };
+    let args = ma_cli::cli::dev::DevArgs {
+        manifests: tmp.path().to_path_buf(),
+        http_bind: "127.0.0.1:0".to_owned(),
+        backend: "vz".to_owned(),
+        debounce_ms: 50,
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let err =
+            ma_cli::cli::dev::start_dev_runtime(&args, cfg, std::time::Duration::from_millis(50))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("macOS"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (args, cfg);
+    }
+}

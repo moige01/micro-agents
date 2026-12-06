@@ -1,0 +1,76 @@
+# agents/code-reviewer.yaml
+schema_version: "v1"
+name: code-reviewer
+version: "1.0.0"
+description: "Reviews a pull request diff for correctness, maintainability, and security risks."
+image: "ghcr.io/acme/micro-agents-claude@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+resources:
+  vcpus: 2
+  memory_mib: 1024
+  scratch_disk_mib: 1024
+timeout: "10m"
+
+cli:
+  profile: claude                       # Host-side CLI profile: wires MCP config & parses stdout LLM usage
+  output_mode: file                     # Writes /run/output.json (harvested on Port 5005)
+  # Optional command override omitted; host claude profile invokes headless non-interactive mode
+
+secrets:
+  llm_api_key:
+    env: ANTHROPIC_API_KEY              # Receives host-generated ma_sec_* Sentinel Token
+
+egress:
+  # Empty baseline: only hosts bound via Credential Profiles (api.anthropic.com) are permitted.
+  # Zero VCS network egress needed because /workspace is host-staged with offline base/head refs.
+  allow: []
+
+consults:
+  - agent: "sheriff@^1.0"
+    modes: [sync]
+
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [repo, pr_number, title, head_sha, base_sha]
+  properties:
+    repo: { type: string }
+    pr_number: { type: integer, minimum: 1 }
+    title: { type: string }
+    head_sha: { type: string }
+    base_sha: { type: string }
+
+output_schema:
+  type: object
+  additionalProperties: false
+  required: [verdict, summary, comments]
+  properties:
+    verdict: { enum: [approve, request_changes, comment] }
+    summary: { type: string, minLength: 1 }
+    comments:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        required: [path, line, body]
+        properties:
+          path: { type: string, minLength: 1 }
+          line: { type: integer, minimum: 1 }
+          side: { enum: [LEFT, RIGHT], default: RIGHT }
+          body: { type: string, minLength: 1 }
+    consultation_warnings:
+      type: array
+      items: { type: string }
+
+prompt_template: |
+  You are reviewing PR #{{ input.pr_number }} in {{ input.repo }}: "{{ input.title }}".
+  The repository is mounted read-only at /workspace with base {{ input.base_sha }} and head {{ input.head_sha }}.
+  Inspect the diff using `git diff $MICRO_AGENTS_BASE_SHA...HEAD`.
+
+  If you observe any authentication, authorization, secret handling, cryptography, or payment-integrity risk,
+  call the `consult_sheriff` tool with the suspect file paths and risk hypothesis.
+  If `consult_sheriff` returns an error (e.g., timeout or unavailable), do NOT emit `verdict: "approve"`;
+  fall back to `verdict: "comment"` and record the failure in `consultation_warnings`.
+
+  Write your final JSON result matching the required schema to `/run/output.json` and optionally write
+  a detailed Markdown summary to `/run/artifacts/review-report.md`.

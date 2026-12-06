@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,8 +16,8 @@ use ma_core::traits::{
 use ma_proto::{
     GuestControlMsg, HostControlMsg, LogFrame, LogStreamKind, MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN,
     MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY,
-    PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, TransferMsg, read_frame_limited_async,
-    write_frame_limited_async,
+    PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, TransferMsg, WorkspaceMode,
+    read_frame_limited_async, write_frame_limited_async,
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
@@ -27,10 +28,17 @@ const DUPLEX_BUF_BYTES: usize = 64 * 1024;
 /// Dynamic guest scenario callback invoked at `Exec` time.
 pub type DynamicGuestHandler = Arc<dyn Fn(&FakeExecContext) -> FakeGuestScenario + Send + Sync>;
 
+/// Asynchronous guest script callback invoked during `Exec` with live Port `5002`/`5003` handles.
+pub type AsyncGuestHandler = Arc<
+    dyn Fn(FakeAsyncExecContext) -> Pin<Box<dyn Future<Output = FakeGuestScenario> + Send>>
+        + Send
+        + Sync,
+>;
+
 type StagedFileMap = BTreeMap<String, Vec<u8>>;
 type StagedHistory = Arc<Mutex<BTreeMap<SandboxId, StagedFileMap>>>;
 
-/// Context passed to an optional dynamic guest script hook.
+/// Context passed to an optional synchronous dynamic guest script hook.
 #[derive(Debug, Clone)]
 pub struct FakeExecContext {
     /// Target Micro Agent name.
@@ -43,6 +51,80 @@ pub struct FakeExecContext {
     pub args: Vec<String>,
     /// Environment variables passed in `HostControlMsg::Exec`.
     pub env: Vec<(String, String)>,
+}
+
+/// Live asynchronous execution context passed to [`AsyncGuestHandler`], allowing scripted guests
+/// to open real Port `5002` (Credential Proxy) and Port `5003` (Consultation RPC) streams.
+#[derive(Clone)]
+pub struct FakeAsyncExecContext {
+    /// Complete [`SandboxSpec`] passed to [`SandboxBackend::spawn`].
+    pub spec: SandboxSpec,
+    /// Staged files received over Port `5005` keyed by relative `/run/` path.
+    pub staged_files: BTreeMap<String, Vec<u8>>,
+    /// Command passed in `HostControlMsg::Exec`.
+    pub command: String,
+    /// Arguments passed in `HostControlMsg::Exec`.
+    pub args: Vec<String>,
+    /// Environment variables passed in `HostControlMsg::Exec`.
+    pub env: Vec<(String, String)>,
+    /// Ephemeral per-Sandbox proxy CA PEM received in `HostControlMsg::Prepare`.
+    pub proxy_ca_pem: Option<Vec<u8>>,
+    /// Workspace mount mode received in `HostControlMsg::Prepare`.
+    pub workspace_mode: WorkspaceMode,
+    /// Whether outbound egress was enabled in `HostControlMsg::Prepare`.
+    pub egress_enabled: bool,
+    egress_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
+    consult_tx: mpsc::UnboundedSender<Box<dyn AsyncStream>>,
+}
+
+impl Debug for FakeAsyncExecContext {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeAsyncExecContext")
+            .field("agent_name", &self.spec.agent_name)
+            .field("workspace_mode", &self.workspace_mode)
+            .field("egress_enabled", &self.egress_enabled)
+            .field("has_proxy_ca_pem", &self.proxy_ca_pem.is_some())
+            .field("staged_file_count", &self.staged_files.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FakeAsyncExecContext {
+    /// Opens a live Guest-to-Host stream on Port `5002` (Credential Proxy).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the host closed Port `5002`.
+    pub fn open_egress(&self) -> Result<tokio::io::DuplexStream, &'static str> {
+        let (host_io, guest_io) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        self.egress_tx
+            .send(Box::new(host_io))
+            .map_err(|_closed| "host closed Port 5002 egress listener")?;
+        Ok(guest_io)
+    }
+
+    /// Opens a live Guest-to-Host stream on Port `5003` (Consultation RPC).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the host closed Port `5003`.
+    pub fn open_consult(&self) -> Result<tokio::io::DuplexStream, &'static str> {
+        let (host_io, guest_io) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+        self.consult_tx
+            .send(Box::new(host_io))
+            .map_err(|_closed| "host closed Port 5003 consultation listener")?;
+        Ok(guest_io)
+    }
+
+    /// Looks up the last value of environment variable `key` passed in `HostControlMsg::Exec`.
+    #[must_use]
+    pub fn env_var(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// Scripted guest behavior executed by [`FakeSandboxBackend`].
@@ -70,6 +152,8 @@ pub struct FakeGuestScenario {
     pub echo_input_as_output: bool,
     /// Optional dynamic handler overriding static fields at `Exec` time.
     pub dynamic_handler: Option<DynamicGuestHandler>,
+    /// Optional asynchronous handler executing real Port `5002`/`5003` interactions during `Exec`.
+    pub async_handler: Option<AsyncGuestHandler>,
     /// If set, [`SandboxBackend::spawn`] immediately fails with a VMM backend error.
     pub spawn_error: Option<String>,
     /// If `true`, never emits `GuestControlMsg::Ready` (triggers `boot_timeout`).
@@ -104,6 +188,7 @@ impl Debug for FakeGuestScenario {
             .field("send_heartbeat", &self.send_heartbeat)
             .field("echo_input_as_output", &self.echo_input_as_output)
             .field("has_dynamic_handler", &self.dynamic_handler.is_some())
+            .field("has_async_handler", &self.async_handler.is_some())
             .field("spawn_error", &self.spawn_error)
             .field("hang_before_ready", &self.hang_before_ready)
             .field("boot_delay", &self.boot_delay)
@@ -130,6 +215,7 @@ impl Default for FakeGuestScenario {
             send_heartbeat: true,
             echo_input_as_output: false,
             dynamic_handler: None,
+            async_handler: None,
             spawn_error: None,
             hang_before_ready: false,
             boot_delay: Duration::ZERO,
@@ -150,6 +236,7 @@ pub struct FakeSandboxBackend {
     default_scenario: Arc<RwLock<FakeGuestScenario>>,
     by_agent: Arc<RwLock<BTreeMap<String, FakeGuestScenario>>>,
     staged_history: StagedHistory,
+    recorded_specs: Arc<Mutex<Vec<SandboxSpec>>>,
     spawn_count: Arc<AtomicUsize>,
     destroy_count: Arc<AtomicUsize>,
     reap_orphan_count: Arc<AtomicUsize>,
@@ -163,6 +250,7 @@ impl FakeSandboxBackend {
             default_scenario: Arc::new(RwLock::new(default_scenario)),
             by_agent: Arc::new(RwLock::new(BTreeMap::new())),
             staged_history: Arc::new(Mutex::new(BTreeMap::new())),
+            recorded_specs: Arc::new(Mutex::new(Vec::new())),
             spawn_count: Arc::new(AtomicUsize::new(0)),
             destroy_count: Arc::new(AtomicUsize::new(0)),
             reap_orphan_count: Arc::new(AtomicUsize::new(0)),
@@ -193,6 +281,12 @@ impl FakeSandboxBackend {
     #[must_use]
     pub fn staged_files_for(&self, sandbox_id: &SandboxId) -> Option<BTreeMap<String, Vec<u8>>> {
         self.staged_history.lock().get(sandbox_id).cloned()
+    }
+
+    /// Returns all [`SandboxSpec`] values recorded across every [`SandboxBackend::spawn`] call.
+    #[must_use]
+    pub fn recorded_specs(&self) -> Vec<SandboxSpec> {
+        self.recorded_specs.lock().clone()
     }
 
     /// Returns total number of [`SandboxBackend::spawn`] attempts recorded.
@@ -253,6 +347,7 @@ impl SandboxBackend for FakeSandboxBackend {
 
     async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
         self.spawn_count.fetch_add(1, Ordering::SeqCst);
+        self.recorded_specs.lock().push(spec.clone());
         let scenario = self.scenario_for(&spec.agent_name);
         if let Some(err_msg) = &scenario.spawn_error {
             return Err(VmmError::backend(err_msg.clone()));
@@ -377,8 +472,8 @@ async fn run_fake_guest(
     staged_history: StagedHistory,
     oom_flag: Arc<AtomicBool>,
 ) {
-    let _egress = channels.egress;
-    let _consult = channels.consult;
+    let egress_tx = channels.egress;
+    let consult_tx = channels.consult;
 
     let (host_ctrl, mut guest_ctrl) = tokio::io::duplex(DUPLEX_BUF_BYTES);
     if channels.control.send(Box::new(host_ctrl)).is_err() {
@@ -409,6 +504,9 @@ async fn run_fake_guest(
 
     let mut staged_files = BTreeMap::new();
     let mut active_scenario = initial_scenario;
+    let mut prepared_ca_pem: Option<Vec<u8>> = None;
+    let mut prepared_workspace_mode = WorkspaceMode::None;
+    let mut prepared_egress_enabled = false;
 
     loop {
         let Ok(msg) =
@@ -419,7 +517,15 @@ async fn run_fake_guest(
         };
 
         let ok = match msg {
-            HostControlMsg::Prepare { egress_enabled, .. } => {
+            HostControlMsg::Prepare {
+                workspace_mode,
+                egress_enabled,
+                proxy_ca_pem,
+                ..
+            } => {
+                prepared_workspace_mode = workspace_mode;
+                prepared_egress_enabled = egress_enabled;
+                prepared_ca_pem = proxy_ca_pem;
                 let proxy_port = egress_enabled.then_some(18_080);
                 write_frame_limited_async(
                     &mut guest_ctrl,
@@ -448,6 +554,11 @@ async fn run_fake_guest(
                 command,
                 args,
                 env,
+                prepared_ca_pem.clone(),
+                prepared_workspace_mode,
+                prepared_egress_enabled,
+                &egress_tx,
+                &consult_tx,
                 &channels.logs,
                 &mut guest_ctrl,
                 &oom_flag,
@@ -564,7 +675,8 @@ async fn handle_fake_harvest(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper factoring out fake Exec handshake"
+    clippy::too_many_lines,
+    reason = "internal helper factoring out fake Exec handshake including async Port 5002/5003 hooks"
 )]
 async fn handle_fake_exec(
     spec: &SandboxSpec,
@@ -573,11 +685,34 @@ async fn handle_fake_exec(
     command: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    proxy_ca_pem: Option<Vec<u8>>,
+    workspace_mode: WorkspaceMode,
+    egress_enabled: bool,
+    egress_tx: &mpsc::UnboundedSender<Box<dyn AsyncStream>>,
+    consult_tx: &mpsc::UnboundedSender<Box<dyn AsyncStream>>,
     logs_tx: &mpsc::UnboundedSender<Box<dyn AsyncStream>>,
     guest_ctrl: &mut tokio::io::DuplexStream,
     oom_flag: &Arc<AtomicBool>,
 ) -> Result<(), ()> {
-    if let Some(handler) = &active_scenario.dynamic_handler {
+    // Open Port 5004 immediately before running async guest logic, mirroring Guest Supervisor PID 1.
+    let (host_logs, mut guest_logs) = tokio::io::duplex(DUPLEX_BUF_BYTES);
+    logs_tx.send(Box::new(host_logs)).map_err(|_closed| ())?;
+
+    if let Some(async_handler) = active_scenario.async_handler.clone() {
+        let ctx = FakeAsyncExecContext {
+            spec: spec.clone(),
+            staged_files: staged_files.clone(),
+            command,
+            args,
+            env,
+            proxy_ca_pem,
+            workspace_mode,
+            egress_enabled,
+            egress_tx: egress_tx.clone(),
+            consult_tx: consult_tx.clone(),
+        };
+        *active_scenario = async_handler(ctx).await;
+    } else if let Some(handler) = &active_scenario.dynamic_handler {
         let ctx = FakeExecContext {
             agent_name: spec.agent_name.clone(),
             staged_files: staged_files.clone(),
@@ -601,9 +736,6 @@ async fn handle_fake_exec(
     if let Some(started) = &active_scenario.on_exec_started {
         started.notify_waiters();
     }
-
-    let (host_logs, mut guest_logs) = tokio::io::duplex(DUPLEX_BUF_BYTES);
-    logs_tx.send(Box::new(host_logs)).map_err(|_closed| ())?;
 
     let mut seq: u64 = 1;
     for (kind, lines) in [

@@ -38,13 +38,16 @@ use ma_obs::ring_buffer::ProxyCountersSnapshot;
 use ma_obs::rollups::{RollupStoreConfig, SqliteMetricsStore};
 use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
 use ma_proxy::audit::SqliteAuditStore;
+use ma_proxy::ssrf::Dialer;
 use ma_secrets::{
     CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
 };
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::firecracker::CgroupResourceProbe;
 use ma_vmm::vz::MacosResourceProbe;
+use ma_workspace::block_builder::default_block_builder;
 use ma_workspace::workspace::{WorkspaceCache, WorkspaceCacheConfig};
+use rustls::ClientConfig;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -99,8 +102,44 @@ impl Debug for AppState {
     }
 }
 
+/// Optional dependency overrides for [`start_daemon_with_options`] (used in E2E verification).
+#[derive(Clone)]
+pub struct DaemonOptions {
+    /// Compiled-in or overridden external Connectors (`github`, `gitlab`, ...).
+    pub connectors: ConnectorRegistry,
+    /// Optional custom outbound TCP [`Dialer`] for the Credential Proxy (defaults to anti-SSRF dialer).
+    pub proxy_dialer: Option<Arc<dyn Dialer>>,
+    /// Optional custom upstream TLS config for the Credential Proxy (defaults to `webpki-roots`).
+    pub proxy_upstream_tls: Option<Arc<ClientConfig>>,
+    /// Permits plaintext `http://` git clone URLs in `WorkspaceCache` (local test servers only).
+    pub allow_insecure_http_git: bool,
+    /// Optional Flow step retry backoff override `(base, max)`.
+    pub retry_backoff: Option<(Duration, Duration)>,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            connectors: ConnectorRegistry::with_defaults(),
+            proxy_dialer: None,
+            proxy_upstream_tls: None,
+            allow_insecure_http_git: false,
+            retry_backoff: None,
+        }
+    }
+}
+
+impl Debug for DaemonOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonOptions")
+            .field("connectors", &self.connectors)
+            .field("has_proxy_dialer", &self.proxy_dialer.is_some())
+            .field("allow_insecure_http_git", &self.allow_insecure_http_git)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Handle to a running Micro Agents daemon instance and its isolated listeners.
-#[derive(Debug)]
 pub struct DaemonHandle {
     sock_path: PathBuf,
     operator_http_addr: Option<SocketAddr>,
@@ -108,9 +147,25 @@ pub struct DaemonHandle {
     observability_http_addr: Option<SocketAddr>,
     observability: ObservabilityService,
     workspaces: WorkspaceCache,
+    bundles: BundleStore<LocalFsObjectStore>,
+    poller: ConnectorPoller,
+    trigger_ingestor: TriggerIngestor,
+    action_executor: ActionExecutor,
+    audit: Arc<dyn AuditStore>,
     reload: ReloadHandle,
     shutdown: CancellationToken,
     tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl Debug for DaemonHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonHandle")
+            .field("sock_path", &self.sock_path)
+            .field("operator_http_addr", &self.operator_http_addr)
+            .field("webhook_http_addr", &self.webhook_http_addr)
+            .field("observability_http_addr", &self.observability_http_addr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DaemonHandle {
@@ -130,6 +185,45 @@ impl DaemonHandle {
     #[must_use]
     pub fn workspaces(&self) -> &WorkspaceCache {
         &self.workspaces
+    }
+
+    /// Returns the host-only [`ActionExecutor`] attached to this daemon.
+    #[must_use]
+    pub fn action_executor(&self) -> &ActionExecutor {
+        &self.action_executor
+    }
+
+    /// Returns the weekly SQLite egress [`AuditStore`] attached to this daemon.
+    #[must_use]
+    pub fn audit_store(&self) -> &Arc<dyn AuditStore> {
+        &self.audit
+    }
+
+    /// Runs a single conditional `ETag` poll cycle across the active manifest bundle and
+    /// dispatches any newly discovered canonical Trigger Events through [`TriggerIngestor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if loading the active bundle or dispatching a polled event fails.
+    pub async fn poll_once(&self) -> Result<usize> {
+        let Some(digest) = self.bundles.active_digest().await? else {
+            return Ok(0);
+        };
+        let bundle = self.bundles.load_bundle(&digest).await?;
+        let mut dispatched = 0_usize;
+        for res in self.poller.poll_bundle(&bundle, Utc::now()).await {
+            let batch = res?;
+            for event in batch.events {
+                let outcome = self
+                    .trigger_ingestor
+                    .dispatch_canonical_event(&bundle, &digest, event)
+                    .await?;
+                if matches!(outcome, ma_flow::triggers::IngestOutcome::Accepted { .. }) {
+                    dispatched += 1;
+                }
+            }
+        }
+        Ok(dispatched)
     }
 
     /// Returns the bound Operator HTTP/TLS listener address, when enabled.
@@ -245,6 +339,31 @@ pub async fn start_daemon_with_connectors(
     env_vars: &BTreeMap<String, String>,
     connectors: ConnectorRegistry,
 ) -> Result<DaemonHandle> {
+    start_daemon_with_options(
+        config,
+        backend,
+        is_wsl,
+        env_vars,
+        DaemonOptions {
+            connectors,
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+}
+
+/// Variant of [`start_daemon`] accepting full [`DaemonOptions`] for local integration tests.
+///
+/// # Errors
+///
+/// Fails fast on startup guards, secret store unlocking, TLS loading, or listener bind failures.
+pub async fn start_daemon_with_options(
+    config: RuntimeConfig,
+    backend: Arc<dyn SandboxBackend>,
+    is_wsl: bool,
+    env_vars: &BTreeMap<String, String>,
+    options: DaemonOptions,
+) -> Result<DaemonHandle> {
     validate_runtime_dir_not_drvfs(&config.runtime_dir, is_wsl)?;
     validate_operator_http_bind(&config.listeners.operator)?;
     ensure_runtime_dir_layout(&config.runtime_dir)?;
@@ -255,12 +374,8 @@ pub async fn start_daemon_with_connectors(
     let config_arc = Arc::new(config);
     let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
     let idempotency = IdempotencyCache::new();
-    let (app_state, cron_runner, poller) = build_app_state(
-        Arc::clone(&config_arc),
-        secret_provider,
-        backend,
-        connectors,
-    )?;
+    let (app_state, cron_runner, poller) =
+        build_app_state(Arc::clone(&config_arc), secret_provider, backend, options)?;
 
     let shutdown = CancellationToken::new();
     let mut tasks = Vec::with_capacity(6);
@@ -271,7 +386,7 @@ pub async fn start_daemon_with_connectors(
     ));
     tasks.push(spawn_poller_task(
         app_state.bundles.clone(),
-        poller,
+        poller.clone(),
         app_state.trigger_ingestor.clone(),
         shutdown.clone(),
     ));
@@ -281,6 +396,10 @@ pub async fn start_daemon_with_connectors(
     ));
     let observability_handle = app_state.observability.clone();
     let workspaces_handle = app_state.workspaces.clone();
+    let bundles_handle = app_state.bundles.clone();
+    let trigger_ingestor_handle = app_state.trigger_ingestor.clone();
+    let action_executor_handle = app_state.action_executor.clone();
+    let audit_handle = Arc::clone(&app_state.audit);
 
     // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
     let uds_router =
@@ -341,6 +460,11 @@ pub async fn start_daemon_with_connectors(
         observability_http_addr,
         observability: observability_handle,
         workspaces: workspaces_handle,
+        bundles: bundles_handle,
+        poller,
+        trigger_ingestor: trigger_ingestor_handle,
+        action_executor: action_executor_handle,
+        audit: audit_handle,
         reload,
         shutdown,
         tasks,
@@ -423,12 +547,17 @@ fn load_optional_tls_resolver(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "wires all real daemon stores, WorkspaceCache, ObservabilityService, ActionExecutor, FlowRunner, and Connectors"
+)]
 fn build_app_state(
     config: Arc<RuntimeConfig>,
     secret_provider: Arc<dyn SecretProvider>,
     backend: Arc<dyn SandboxBackend>,
-    connector_registry: ConnectorRegistry,
+    options: DaemonOptions,
 ) -> Result<(AppState, CronRunner, ConnectorPoller)> {
+    let connector_registry = options.connectors;
     let state_store = Arc::new(
         SqliteStateStore::open(config.state_db_path())
             .context("failed opening SQLite WAL state store")?,
@@ -451,20 +580,6 @@ fn build_app_state(
         connector_registry.clone(),
         Arc::clone(&credential_resolver),
     );
-    let flow_runner = FlowRunner::new(
-        Arc::clone(&state_store) as Arc<dyn StateStore>,
-        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend),
-        config.runtime_dir.join("sandboxes"),
-    )
-    .with_action_executor(action_executor.clone());
-    let trigger_ingestor = TriggerIngestor::new(
-        Arc::clone(&state_store) as Arc<dyn StateStore>,
-        flow_runner.clone(),
-        Arc::clone(&credential_resolver),
-        TriggerIngestorConfig::default(),
-    )
-    .with_connectors(connector_registry.clone());
     let metrics_store = SqliteMetricsStore::open(
         config.runtime_dir.join("telemetry"),
         RollupStoreConfig::default(),
@@ -485,6 +600,42 @@ fn build_app_state(
             ..ObservabilityServiceConfig::default()
         },
     );
+    let mut ws_cfg = WorkspaceCacheConfig::from_runtime_config(
+        config.runtime_dir.join("workspaces"),
+        &config.workspaces,
+    );
+    ws_cfg.allow_insecure_http_git = options.allow_insecure_http_git;
+    let workspaces = WorkspaceCache::with_dependencies(
+        ws_cfg,
+        default_block_builder(),
+        Some(Arc::clone(&credential_resolver)),
+    )
+    .context("failed initializing host WorkspaceCache")?;
+
+    let mut flow_runner = FlowRunner::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend),
+        config.runtime_dir.join("sandboxes"),
+    )
+    .with_action_executor(action_executor.clone())
+    .with_workspaces(workspaces.clone())
+    .with_runtime_config(Arc::clone(&config))
+    .with_secrets(Arc::clone(&secret_provider))
+    .with_audit_store(Arc::clone(&audit_store))
+    .with_observability(observability.clone())
+    .with_proxy_network(options.proxy_dialer, options.proxy_upstream_tls);
+    if let Some((base, max)) = options.retry_backoff {
+        flow_runner = flow_runner.with_retry_backoff(base, max);
+    }
+
+    let trigger_ingestor = TriggerIngestor::new(
+        Arc::clone(&state_store) as Arc<dyn StateStore>,
+        flow_runner.clone(),
+        Arc::clone(&credential_resolver),
+        TriggerIngestorConfig::default(),
+    )
+    .with_connectors(connector_registry.clone());
     let cron_runner = CronRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         trigger_ingestor.clone(),
@@ -494,11 +645,6 @@ fn build_app_state(
         connector_registry.clone(),
         credential_resolver,
     );
-    let workspaces = WorkspaceCache::new(WorkspaceCacheConfig::from_runtime_config(
-        config.runtime_dir.join("workspaces"),
-        &config.workspaces,
-    ))
-    .context("failed initializing host WorkspaceCache")?;
     let app_state = AppState {
         config,
         state: state_store,
