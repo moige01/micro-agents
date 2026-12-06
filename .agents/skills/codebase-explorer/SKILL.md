@@ -1,16 +1,11 @@
 ---
 name: codebase-explorer
 description: >-
-  Explore and explain how features or processes work inside the micro-agents
-  codebase. Use when the user asks how something works in the source code (for
-  example: "how do secrets work in the code?", "how does a sandbox make
-  requests to external resources?", "trace flow execution", "how do crates
-  interact for consultations?", or in Spanish: "cómo funcionan los secretos en
-  el código", "explícame el flujo en el código", "traza cómo interactúan los
-  módulos"). Traces live Rust and TypeScript files to produce a friendly
-  walkthrough with a step-by-step call graph, cross-boundary interactions, edge
-  cases, and clickable source links. For purely functional/operator usage or
-  configuration questions without source code, use micro-agents-guide instead.
+  Walk through end-to-end feature flows and multi-crate architecture in
+  micro-agents source code. Use when the user asks for a full code walkthrough,
+  cross-crate trace, or host/guest boundary explanation — not for quick
+  single-symbol or log lookups, and not for operator/usage questions (use
+  micro-agents-guide).
 ---
 
 # Micro Agents Codebase Explorer

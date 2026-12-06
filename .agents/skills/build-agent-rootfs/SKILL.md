@@ -1,10 +1,8 @@
 ---
 name: build-agent-rootfs
 description: >-
-  Build a micro-agents read-only rootfs.ext4 from an OCI image for any coding
-  agent CLI (opencode, claude, codex, pi, agy, or custom). Use when packaging a
-  coding agent into an OCI image, converting an OCI image to rootfs.ext4, or
-  pre-seeding <runtime_dir>/images/<sha256>.ext4 to test a workflow.
+  Package a coding agent CLI into an OCI image and convert it to a micro-agents
+  read-only rootfs.ext4 under <runtime_dir>/images/.
 ---
 
 # Build Coding Agent `rootfs.ext4`

@@ -114,6 +114,7 @@ async fn dev_vz_backend_arm_runs_macos_preflight_guard() {
         backend: "vz".to_owned(),
         debounce_ms: 50,
         verbose: 0,
+        log_file: None,
     };
 
     #[cfg(not(target_os = "macos"))]

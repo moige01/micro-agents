@@ -1,11 +1,7 @@
 ---
 name: agent-tester
-description: >-
-  Testing agent that onboards and verifies a new micro-agents coding agent
-  (opencode, claude, codex, pi, agy, or custom). Detects the OS (using WSL2
-  ma-sandbox via wsl2-sandbox-init on Windows, or native Linux/macOS), builds
-  rootfs.ext4 via build-agent-rootfs, creates the agent .yaml manifest, and
-  validates it.
+disable-model-invocation: true
+description: Onboard and verify a new micro-agents coding agent end-to-end (rootfs.ext4 + manifest + validation).
 ---
 
 # New Agent Onboarding & Verification Agent

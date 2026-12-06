@@ -1,11 +1,8 @@
 ---
 name: micro-agents
 description: >-
-  Translates natural-language user queries into runnable `micro-agents` (`ma-cli`)
-  CLI commands, or explains clearly why a query cannot be translated into a valid
-  CLI command. Use when the user asks for a `micro-agents` / `ma-cli` command to
-  perform an operation, invokes `/micro-agents`, or wants to know how to express
-  a task as a `micro-agents` CLI invocation.
+  Translate natural-language requests into runnable micro-agents (ma-cli) CLI
+  commands, or explain why a request cannot be expressed via the CLI.
 ---
 
 # `micro-agents` (`ma-cli`) Query-to-Command Translator
@@ -33,7 +30,7 @@ Select the command template from the host OS before emitting or executing any CL
   ```powershell
   wsl -d ma-sandbox -e sh -c 'exec env XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope --quiet -- micro-agents "$@"' _ <commands>
   ```
-  Use Linux paths inside `ma-sandbox` (e.g., `/var/lib/micro-agents`, `~/manifests/<bundle>`). Using `-e sh -c '...' _` keeps `$(id -u)` evaluated inside WSL2 (not PowerShell) and passes `<commands>` verbatim through `"$@"` inside the delegated `user@<uid>.service` cgroup v2 scope. If `ma-sandbox` does not exist when running a command, stop and suggest provisioning it with the `wsl2-sandbox-init` skill.
+  Use Linux paths inside `ma-sandbox` (e.g., `/var/lib/micro-agents`, `~/manifests/<bundle>`). Using `-e sh -c '...' _` keeps `$(id -u)` evaluated inside WSL2 (not PowerShell) and passes `<commands>` verbatim through `"$@"` inside the delegated `user@<uid>.service` cgroup v2 scope. If `ma-sandbox` does not exist when running a command, stop and suggest provisioning it with the `wsl2-sandbox-init` skill (`.agents/skills/wsl2-sandbox-init/SKILL.md`).
 - **Linux / macOS**: run and emit `micro-agents <commands>` directly in a fenced `bash` code block.
 
 ### 3. Classify and Respond

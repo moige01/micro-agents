@@ -1,12 +1,7 @@
 ---
 name: wsl2-sandbox-init
-description: >-
-  Bootstrap a minimal WSL2 test instance named ma-sandbox on Windows with the
-  compiled micro-agents binary, Firecracker, pinned guest/VMM assets (assets.json
-  and checksums.json), native ext4 runtime_dir, delegated cgroup v2 subtree, and
-  rootfs.ext4 build tooling. Use on Windows when setting up a fresh WSL2
-  environment for micro-agents or preparing a Linux host to build OCI
-  rootfs.ext4 images.
+disable-model-invocation: true
+description: Bootstrap the WSL2 ma-sandbox test instance on Windows with micro-agents, Firecracker, pinned assets, and delegated cgroup v2.
 ---
 
 # Initialize WSL2 Test Sandbox (`ma-sandbox`)

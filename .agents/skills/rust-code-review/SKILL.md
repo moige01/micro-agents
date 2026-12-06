@@ -1,6 +1,9 @@
 ---
 name: rust-code-review
-description: Reviews Rust source code against Microsoft's Pragmatic Rust Guidelines and delivers a structured report where every finding states what is wrong, why it is wrong, and the change (suggested or applied). Two modes - review only (no edits) and review + fixes (applies the changes, verifies the build, then reports). Use this skill whenever the user asks to review, audit, check, critique or assess the quality of Rust code (.rs files, a crate, a workspace, a diff or a PR that contains Rust), or asks to fix, correct or clean up what such a review finds, even if they never mention guidelines. Triggers in Spanish too - "revisa este código Rust", "haz un code review del crate", "audita este módulo", "revisa y corrige", "aplica las correcciones del review". Not for writing new Rust features from scratch or debugging one specific runtime error.
+description: >-
+  Review Rust code, crates, or diffs against Microsoft's Pragmatic Rust
+  Guidelines (report-only or review-and-fix). Use when asked to audit, critique,
+  or clean up Rust code.
 ---
 
 # Rust code review

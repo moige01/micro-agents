@@ -5,11 +5,11 @@
 //! loopback Operator HTTP and embedded Web Dashboard listener.
 
 use std::fmt::{self, Debug, Display, Formatter};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +43,9 @@ pub const DEFAULT_DEV_HTTP_BIND: &str = "127.0.0.1:8080";
 /// Default debounce window for manifest directory file-watcher events.
 pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 150;
 
+/// Default plain-text log filename written inside `<runtime_dir>` by `micro-agents dev`.
+pub const DEFAULT_DEV_LOG_FILE_NAME: &str = "dev.log";
+
 /// Arguments for `micro-agents dev`.
 #[derive(Debug, Clone, Args)]
 pub struct DevArgs {
@@ -61,6 +64,9 @@ pub struct DevArgs {
     /// Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace on `ma_*`, `-vvvv` = full trace; default: warn).
     #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
     pub verbose: u8,
+    /// File path to tee plain-text logs alongside stderr (defaults to `<runtime_dir>/dev.log`).
+    #[arg(long)]
+    pub log_file: Option<PathBuf>,
 }
 
 /// Error returned when a `micro-agents dev` manifests directory lacks the minimum usable layout.
@@ -471,18 +477,100 @@ pub fn dev_log_filter_directive(verbose: u8, env_rust_log: Option<&str>) -> Stri
     }
 }
 
-/// Configures human-formatted structured logging via `tracing-subscriber` for local dev mode.
-pub fn init_dev_logging(verbose: u8) {
+/// Resolves the `micro-agents dev` log file path, defaulting to `<runtime_dir>/dev.log`.
+#[must_use]
+pub fn resolve_dev_log_path(explicit: Option<&Path>, runtime_dir: &Path) -> PathBuf {
+    explicit.map_or_else(
+        || runtime_dir.join(DEFAULT_DEV_LOG_FILE_NAME),
+        Path::to_path_buf,
+    )
+}
+
+/// Creates missing parent directories and opens `path` in append mode for dev runtime logs.
+///
+/// # Errors
+///
+/// Returns an error if creating parent directories or opening the log file fails.
+pub fn open_dev_log_file(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed creating parent directory for dev log file '{}'",
+                path.display()
+            )
+        })?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed opening dev log file '{}'", path.display()))
+}
+
+/// Builds a `tracing` subscriber that writes compact logs to `terminal_writer` and optionally
+/// tees plain-text (non-ANSI) logs to `file_writer`.
+#[must_use]
+pub fn build_dev_log_subscriber<W1, W2>(
+    directive: &str,
+    terminal_writer: W1,
+    file_writer: Option<W2>,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W1: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    W2: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let filter = tracing_subscriber::EnvFilter::try_new(directive)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let terminal_layer = tracing_subscriber::fmt::layer()
+        .compact()
+        .with_target(true)
+        .with_writer(terminal_writer);
+    let file_layer = file_writer.map(|writer| {
+        tracing_subscriber::fmt::layer()
+            .compact()
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(writer)
+    });
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(terminal_layer)
+        .with(file_layer)
+}
+
+/// Configures human-formatted structured logging to stderr and an optional plain-text log file.
+///
+/// Returns the active log file path when file teeing succeeded, or `None` when logging to stderr
+/// only.
+pub fn init_dev_logging_with_file(verbose: u8, log_file: Option<&Path>) -> Option<PathBuf> {
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
     let env_rust_log = std::env::var("RUST_LOG").ok();
     let directive = dev_log_filter_directive(verbose, env_rust_log.as_deref());
-    let filter = tracing_subscriber::EnvFilter::try_new(&directive)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .compact()
-        .with_writer(std::io::stderr)
-        .try_init();
+    let (file_writer, active_path) = match log_file {
+        Some(path) => match open_dev_log_file(path) {
+            Ok(file) => (Some(Mutex::new(file)), Some(path.to_path_buf())),
+            Err(err) => {
+                eprintln!(
+                    "warning: could not open dev log file '{}': {err}; logging to stderr only",
+                    path.display()
+                );
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let _ = build_dev_log_subscriber(&directive, std::io::stderr, file_writer).try_init();
+    active_path
+}
+
+/// Configures human-formatted structured logging via `tracing-subscriber` for local dev mode.
+pub fn init_dev_logging(verbose: u8) {
+    let _ = init_dev_logging_with_file(verbose, None);
 }
 
 /// Stages all ephemeral `source: local_path` Workspaces declared in `flow` for `flow_run_id`.
@@ -665,6 +753,7 @@ pub async fn start_dev_runtime(
     });
 
     let objects_root = config.object_store_local_root();
+    let log_file_path = resolve_dev_log_path(args.log_file.as_deref(), &config.runtime_dir);
     let config_for_validation = config.clone();
     let daemon = start_daemon(config, backend).await?;
     let http_addr = daemon
@@ -696,6 +785,7 @@ pub async fn start_dev_runtime(
         &sock_path,
         &args.manifests,
         &args.backend,
+        &log_file_path,
         initial_digest.as_ref(),
         token.expose(),
     );
@@ -820,6 +910,7 @@ fn format_dev_startup_banner(
     sock_path: &Path,
     manifests_dir: &Path,
     backend: &str,
+    log_file: &Path,
     active_digest: Option<&BundleDigest>,
     ephemeral_token: &str,
 ) -> String {
@@ -831,6 +922,7 @@ fn format_dev_startup_banner(
         "Micro Agents local dev Runtime ready\n\
          \x20 Dashboard & API : http://{http_addr}/\n\
          \x20 Local IPC socket: {}\n\
+         \x20 Log file        : {}\n\
          \x20 Watched dir     : {} (mutable OCI tags allowed in dev mode only)\n\
          \x20 VMM backend     : {backend}\n\
          \x20 Active bundle   : {active}\n\
@@ -838,6 +930,7 @@ fn format_dev_startup_banner(
          \x20   {ephemeral_token}\n\
          \x20 Press Ctrl+C to stop.",
         sock_path.display(),
+        log_file.display(),
         manifests_dir.display(),
     )
 }
@@ -848,12 +941,14 @@ fn format_dev_startup_banner(
 ///
 /// Propagates startup, manifest watcher, or daemon shutdown errors.
 pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
-    init_dev_logging(args.verbose);
+    let log_path = resolve_dev_log_path(args.log_file.as_deref(), &config.runtime_dir);
+    let active_log_file = init_dev_logging_with_file(args.verbose, Some(&log_path));
     tracing::info!(
         manifests_dir = %args.manifests.display(),
         backend = %args.backend,
         http_bind = %args.http_bind,
         verbose = args.verbose,
+        log_file = active_log_file.as_deref().map(|p| tracing::field::display(p.display())),
         "starting micro-agents dev runtime"
     );
     let handle = start_dev_runtime(args, config, Duration::from_millis(args.debounce_ms)).await?;

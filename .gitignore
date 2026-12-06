@@ -5,3 +5,4 @@
 .micro-agents/
 dashboard/node_modules/
 *.tsbuildinfo
+local/*.log

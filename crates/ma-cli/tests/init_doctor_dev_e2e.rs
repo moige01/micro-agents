@@ -10,8 +10,9 @@ use ma_cli::cli::Cli;
 use ma_cli::cli::Command as CliCommand;
 use ma_cli::cli::context::{CliExitCode, OutputStyle};
 use ma_cli::cli::dev::{
-    DevArgs, DevManifestReloader, EphemeralDevToken, ReloadOutcome, cleanup_local_workspaces,
-    dev_log_filter_directive, stage_local_workspaces_for_flow, start_dev_runtime,
+    DEFAULT_DEV_LOG_FILE_NAME, DevArgs, DevManifestReloader, EphemeralDevToken, ReloadOutcome,
+    build_dev_log_subscriber, cleanup_local_workspaces, dev_log_filter_directive,
+    open_dev_log_file, resolve_dev_log_path, stage_local_workspaces_for_flow, start_dev_runtime,
     validate_dev_manifests_dir,
 };
 use ma_cli::cli::doctor::{
@@ -879,6 +880,7 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
         backend: "fake".to_owned(),
         debounce_ms: 50,
         verbose: 0,
+        log_file: None,
     };
     let cfg = RuntimeConfig {
         runtime_dir: runtime_dir.clone(),
@@ -1112,6 +1114,7 @@ async fn dev_rejects_unusable_manifest_directories_before_starting_runtime() {
         backend: "fake".to_owned(),
         debounce_ms: 50,
         verbose: 0,
+        log_file: None,
     };
     let cfg = RuntimeConfig {
         runtime_dir: runtime_dir.clone(),
@@ -1254,6 +1257,7 @@ async fn dev_runtime_watcher_does_not_reload_on_idle_or_manifest_reads() {
         backend: "fake".to_owned(),
         debounce_ms: 40,
         verbose: 0,
+        log_file: None,
     };
     let cfg = RuntimeConfig {
         runtime_dir,
@@ -1311,4 +1315,109 @@ async fn dev_runtime_watcher_does_not_reload_on_idle_or_manifest_reads() {
     );
 
     handle.shutdown().await.expect("clean shutdown");
+}
+
+#[derive(Clone, Default)]
+struct SharedLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl SharedLogBuffer {
+    fn contents(&self) -> String {
+        let bytes = self.0.lock().unwrap().clone();
+        String::from_utf8(bytes).expect("log output should be valid UTF-8")
+    }
+}
+
+struct SharedLogGuard(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedLogGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogBuffer {
+    type Writer = SharedLogGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SharedLogGuard(std::sync::Arc::clone(&self.0))
+    }
+}
+
+#[test]
+fn dev_log_file_resolves_default_appends_and_tees_plain_text_alongside_stderr() {
+    let parse_log_file = |args: &[&str]| -> Option<PathBuf> {
+        let cli = Cli::try_parse_from(args).expect("dev CLI args should parse");
+        match cli.command {
+            CliCommand::Dev(dev) => dev.log_file,
+            other => panic!("expected Command::Dev, got {other:?}"),
+        }
+    };
+
+    assert_eq!(parse_log_file(&["micro-agents", "dev"]), None);
+    assert_eq!(
+        parse_log_file(&["micro-agents", "dev", "--log-file", "local/dev.log"]),
+        Some(PathBuf::from("local/dev.log"))
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    assert_eq!(
+        resolve_dev_log_path(None, &runtime_dir),
+        runtime_dir.join(DEFAULT_DEV_LOG_FILE_NAME)
+    );
+    let custom_log = tmp.path().join("nested").join("logs").join("custom.log");
+    assert_eq!(
+        resolve_dev_log_path(Some(&custom_log), &runtime_dir),
+        custom_log
+    );
+
+    // `open_dev_log_file` creates missing parent directories and appends instead of truncating.
+    let mut first = open_dev_log_file(&custom_log).expect("first open should create file");
+    std::io::Write::write_all(&mut first, b"previous run marker\n").unwrap();
+    drop(first);
+    let second = open_dev_log_file(&custom_log).expect("second open should append");
+
+    let stderr_buf = SharedLogBuffer::default();
+    let subscriber = build_dev_log_subscriber(
+        "info",
+        stderr_buf.clone(),
+        Some(std::sync::Mutex::new(second)),
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(backend = "firecracker", "dev tee smoke line");
+        tracing::debug!("filtered debug line");
+    });
+
+    let stderr_out = stderr_buf.contents();
+    assert!(
+        stderr_out.contains("dev tee smoke line"),
+        "stderr sink must receive info log: {stderr_out}"
+    );
+    assert!(
+        !stderr_out.contains("filtered debug line"),
+        "stderr sink must respect EnvFilter: {stderr_out}"
+    );
+
+    let file_out = fs::read_to_string(&custom_log).expect("log file should be readable");
+    assert!(
+        file_out.contains("previous run marker"),
+        "log file must preserve prior contents in append mode: {file_out}"
+    );
+    assert!(
+        file_out.contains("dev tee smoke line") && file_out.contains("firecracker"),
+        "file sink must receive structured log fields: {file_out}"
+    );
+    assert!(
+        !file_out.contains("filtered debug line"),
+        "file sink must respect EnvFilter: {file_out}"
+    );
+    assert!(
+        !file_out.contains('\u{1b}'),
+        "file sink must not include ANSI escape sequences: {file_out:?}"
+    );
 }

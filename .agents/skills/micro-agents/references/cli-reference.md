@@ -47,10 +47,11 @@ Global flags (valid before or after the subcommand):
 
 - **`micro-agents daemon`** `[--backend firecracker|vz|fake]`
   - Starts the foreground production Runtime (`SIGTERM`/`Ctrl-C` drains Sandboxes; `SIGHUP` on Unix live-reloads TLS certs and `secrets.enc`).
-- **`micro-agents dev`** `[--manifests <dir>] [--http-bind <addr:port>] [--backend fake|firecracker|vz] [--debounce-ms <ms>] [-v|--verbose]`
+- **`micro-agents dev`** `[--manifests <dir>] [--http-bind <addr:port>] [--backend fake|firecracker|vz] [--debounce-ms <ms>] [-v|--verbose] [--log-file <path>]`
   - Local dev Runtime with manifest hot-reload, relaxed `@sha256`, and auto-authenticated loopback Web Dashboard. Requires `--manifests` to contain `agents/` and `flows/` with at least one `.yaml`/`.yml` file each (exits `2` otherwise).
   - `-v`/`--verbose` is repeatable to increase log verbosity: default `warn` (or `RUST_LOG`), `-v` = `info`, `-vv` = `ma_*` `debug`, `-vvv` = `ma_*` `trace`, `-vvvv` = global `trace`.
-  - Defaults: `--manifests .`, `--http-bind 127.0.0.1:8080`, `--backend fake`, `--debounce-ms 150`.
+  - `--log-file <path>` tees plain-text (non-ANSI) logs alongside stderr in append mode (defaults to `<runtime_dir>/dev.log`).
+  - Defaults: `--manifests .`, `--http-bind 127.0.0.1:8080`, `--backend fake`, `--debounce-ms 150`, `--log-file <runtime_dir>/dev.log`.
 - **`micro-agents status`**
   - Queries daemon health, backend, `runtime_dir`, active bundle digest, and WAL size (works over local UDS or remote `--context`).
 

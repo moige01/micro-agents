@@ -1,12 +1,9 @@
 ---
 name: create-manifest-bundle
 description: >-
-  Interactively scaffold and validate a usable micro-agents manifest folder
-  (triggers/, agents/, flows/, runtime.toml) conforming to TriggerManifest,
-  AgentManifest, FlowManifest, and RuntimeConfig. Validates image availability
-  (proposing build-agent-rootfs if missing) and delivers the bundle to WSL2
-  ma-sandbox on Windows (proposing wsl2-sandbox-init if absent). Use when
-  creating a new micro-agents workflow, project, or manifest folder.
+  Scaffold and validate a micro-agents manifest bundle (triggers/, agents/,
+  flows/, runtime.toml), check agent images, and sync to WSL2 ma-sandbox on
+  Windows.
 ---
 
 # Create a Usable `micro-agents` Manifest Folder

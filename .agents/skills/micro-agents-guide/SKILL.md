@@ -1,13 +1,10 @@
 ---
 name: micro-agents-guide
 description: >-
-  Self-contained functional reference for using and operating micro-agents. Use
-  when the user asks how micro-agents works, how to configure runtime.toml, VMM
-  backends (firecracker, vz, fake), manifests (triggers, agents, flows),
-  consultations, workspaces, actions, secrets, credential proxy/egress,
-  scheduler, observability/API, CLI commands, or how to test and run flows
-  locally or in production (also in Spanish: "cómo funciona micro-agents",
-  "ayuda con runtime.toml/flows/agents/triggers", "pruebas locales", "secretos").
+  Functional and operator reference for micro-agents. Use for questions about
+  using or configuring runtime.toml, VMM backends, manifests, secrets, egress
+  proxy, scheduler, API, CLI, or running and testing flows locally or in
+  production (not source-code internals).
 ---
 
 # Micro Agents Functional Guide

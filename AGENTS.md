@@ -2,7 +2,7 @@
 
 ## Rules
 
-- Rust (`*.rs`, `Cargo.toml`): load `rust-code-writer` before writing code.
+- Rust (`*.rs`, `Cargo.toml`): write behavior changes and bug fixes test-first (TDD); coding guidelines are enforced by CI and `CODING_STANDARDS.md` at review time.
 - Functional changes (CLI, `runtime.toml`, manifests, VMM/Sandbox, security/secrets, HTTP API, observability): update `.agents/skills/micro-agents-guide/references/` (and `SKILL.md` if topics change) to stay in sync.
 
 ## Agent skills

@@ -1,6 +1,9 @@
 ---
 name: rust-code-writer
-description: Writes idiomatic, clean Rust from a description of what the code should do, test-first (TDD, red-green-refactor), following Microsoft's Pragmatic Rust Guidelines and the Rust API Guidelines. Use this skill whenever the user asks to write, implement, create, add or extend Rust code (a function, type, module, crate, CLI or library) or describes a behavior they want inside a Cargo project, even if they never mention tests, TDD or guidelines. Also use it for behavior changes and bug fixes in Rust, which start with a failing regression test. Triggers in Spanish too, e.g. "escribe/implementa/crea ... en Rust", "agrega una función al crate", "código Rust idiomático", "hazlo con TDD". Not for explaining Rust concepts, reviewing code without changing it, or build and CI configuration on its own.
+description: >-
+  Write or modify Rust code test-first (TDD) following Microsoft's Pragmatic
+  Rust Guidelines and Rust API Guidelines. Use when implementing features, bug
+  fixes, or refactors in a Cargo project.
 ---
 
 # Rust Code Writer
