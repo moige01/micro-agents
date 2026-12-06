@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -229,7 +229,7 @@ pub struct CliConfig {
 }
 
 /// Named CLI connection profile stored in `cli.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextProfile {
     /// Local Operator IPC socket path (`runtime.sock`).
@@ -250,6 +250,19 @@ pub struct ContextProfile {
     /// Optional custom root CA PEM path for private or self-signed TLS certificates.
     #[serde(default)]
     pub ca_cert: Option<PathBuf>,
+}
+
+impl Debug for ContextProfile {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextProfile")
+            .field("socket", &self.socket)
+            .field("url", &self.url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("token_env", &self.token_env)
+            .field("token_file", &self.token_file)
+            .field("ca_cert", &self.ca_cert)
+            .finish()
+    }
 }
 
 /// Resolves the path to `cli.toml` (`--cli-config` > `MICRO_AGENTS_CLI_CONFIG` > `~/.config/micro-agents/cli.toml`).
@@ -303,7 +316,7 @@ pub fn load_cli_config(path: &Path, must_exist: bool) -> Result<CliConfig, CliEr
 }
 
 /// Concrete transport resolved for an Operator API CLI invocation.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum OperatorClient {
     /// Local Unix domain socket (or Windows loopback rendezvous file).
     LocalUds(PathBuf),
@@ -316,6 +329,24 @@ pub enum OperatorClient {
         /// Optional custom root CA certificate PEM path.
         ca_cert: Option<PathBuf>,
     },
+}
+
+impl Debug for OperatorClient {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalUds(path) => f.debug_tuple("LocalUds").field(path).finish(),
+            Self::RemoteHttp {
+                base_url,
+                token,
+                ca_cert,
+            } => f
+                .debug_struct("RemoteHttp")
+                .field("base_url", base_url)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .field("ca_cert", ca_cert)
+                .finish(),
+        }
+    }
 }
 
 impl OperatorClient {

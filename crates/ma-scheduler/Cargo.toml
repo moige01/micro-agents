@@ -27,7 +27,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 ma-store.workspace = true
-ma-vmm.workspace = true
+ma-vmm = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [lints]

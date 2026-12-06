@@ -142,7 +142,7 @@ async fn graceful_sigterm_drain_marks_survivors_interrupted_and_restart_recovers
         },
         vmm_config: VmmConfig {
             teardown_grace: Duration::from_millis(50),
-            shutdown_drain_timeout: Duration::from_millis(120),
+            shutdown_drain_timeout: Duration::from_millis(500),
             ..VmmConfig::default()
         },
         backend,

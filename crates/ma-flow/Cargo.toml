@@ -14,6 +14,7 @@ ma-core.workspace = true
 ma-obs.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }
 ma-proxy.workspace = true
+ma-scheduler.workspace = true
 ma-secrets.workspace = true
 ma-workspace.workspace = true
 bytes.workspace = true
@@ -40,7 +41,7 @@ ulid.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 ma-store.workspace = true
-ma-vmm.workspace = true
+ma-vmm = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [lints]

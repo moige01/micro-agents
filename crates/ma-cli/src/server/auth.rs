@@ -471,11 +471,19 @@ fn is_role_authorized(role: OperatorRole, method: &Method, path: &str) -> bool {
 }
 
 /// Request payload for `POST /api/v1/auth/session`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     /// Optional raw bearer token (may alternatively be passed via `Authorization: Bearer`).
     #[serde(default)]
     pub token: Option<String>,
+}
+
+impl Debug for CreateSessionRequest {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateSessionRequest")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Response payload for `POST /api/v1/auth/session`.

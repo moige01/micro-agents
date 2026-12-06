@@ -2,8 +2,8 @@
 
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -16,13 +16,12 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use ma_core::domain::{AlertRecord, FailureClass, FailureCode};
+use ma_core::domain::{AlertRecord, FailureClass, FailureCode, find_sentinel_tokens};
 use ma_core::ids::{AlertId, FlowRunId, InvocationId};
 use ma_core::traits::{
     AsyncStream, AuditEntry, AuditStore, ObjectMeta, ObjectStore, SecretProvider, StateStore,
 };
 use parking_lot::Mutex;
-use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -83,6 +82,21 @@ impl Debug for CredentialProxyConfig {
     }
 }
 
+/// Point-in-time live egress counters exposed by a [`CredentialProxy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyCounters {
+    /// Currently open outbound proxy connections.
+    pub active_connections: u64,
+    /// Cumulative allowed outbound requests.
+    pub requests_allowed: u64,
+    /// Cumulative policy-denied outbound requests.
+    pub requests_denied: u64,
+    /// Cumulative outbound bytes sent.
+    pub bytes_sent: u64,
+    /// Cumulative inbound bytes received.
+    pub bytes_received: u64,
+}
+
 struct ProxyInner {
     flow_run_id: FlowRunId,
     invocation_id: InvocationId,
@@ -95,6 +109,10 @@ struct ProxyInner {
     upstream_tls: Arc<ClientConfig>,
     quotas: Arc<QuotaTracker>,
     llm_usage: Arc<LlmUsageAccumulator>,
+    requests_allowed: AtomicU64,
+    requests_denied: AtomicU64,
+    bytes_sent_total: AtomicU64,
+    bytes_received_total: AtomicU64,
     termination_token: CancellationToken,
     termination_reason: Mutex<Option<SandboxTermination>>,
 }
@@ -156,6 +174,10 @@ impl CredentialProxy {
                 upstream_tls,
                 quotas,
                 llm_usage: Arc::new(LlmUsageAccumulator::new()),
+                requests_allowed: AtomicU64::new(0),
+                requests_denied: AtomicU64::new(0),
+                bytes_sent_total: AtomicU64::new(0),
+                bytes_received_total: AtomicU64::new(0),
                 termination_token: CancellationToken::new(),
                 termination_reason: Mutex::new(None),
             }),
@@ -197,6 +219,42 @@ impl CredentialProxy {
     #[must_use]
     pub fn llm_usage(&self) -> LlmTokenUsage {
         self.inner.llm_usage.snapshot()
+    }
+
+    /// Returns a point-in-time snapshot of live proxy connection, request, and byte counters.
+    #[must_use]
+    pub fn counters_snapshot(&self) -> ProxyCounters {
+        ProxyCounters {
+            active_connections: self.inner.quotas.active_connections(),
+            requests_allowed: self.inner.requests_allowed.load(Ordering::Relaxed),
+            requests_denied: self.inner.requests_denied.load(Ordering::Relaxed),
+            bytes_sent: self.inner.bytes_sent_total.load(Ordering::Relaxed),
+            bytes_received: self.inner.bytes_received_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Registers a raw secret string to be scrubbed from this Invocation's audit records and JSONL artifact.
+    pub fn register_redacted_secret(&self, secret: impl AsRef<str>) {
+        self.inner.audit_log.register_secret(secret);
+    }
+
+    /// Returns recent denied egress reason lines recorded for this Sandbox (for Diagnostic Bundles).
+    #[must_use]
+    pub fn recent_egress_denials(&self) -> Vec<String> {
+        self.inner
+            .audit_log
+            .snapshot()
+            .into_iter()
+            .filter(|e| e.decision == "deny")
+            .map(|e| {
+                format!(
+                    "{}:{} ({})",
+                    e.host,
+                    e.port,
+                    e.reason.unwrap_or_else(|| "denied".to_owned())
+                )
+            })
+            .collect()
     }
 
     /// Handles a single incoming Guest-to-Host Port `5002` byte stream.
@@ -284,6 +342,15 @@ impl ProxyInner {
         bytes_sent: u64,
         bytes_received: u64,
     ) {
+        if decision == "allow" {
+            self.requests_allowed.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.requests_denied.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bytes_sent_total
+            .fetch_add(bytes_sent, Ordering::Relaxed);
+        self.bytes_received_total
+            .fetch_add(bytes_received, Ordering::Relaxed);
         self.audit_log
             .record(AuditEntry {
                 timestamp: Utc::now(),
@@ -1223,19 +1290,11 @@ fn collect_sentinels_from_headers(headers: &HeaderMap, out: &mut Vec<String>) {
 }
 
 fn collect_sentinels_from_str(text: &str, out: &mut Vec<String>) {
-    for mat in sentinel_regex().find_iter(text) {
-        let token = mat.as_str();
+    for token in find_sentinel_tokens(text) {
         if !out.iter().any(|existing| existing == token) {
             out.push(token.to_owned());
         }
     }
-}
-
-fn sentinel_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"ma_sec_[A-Za-z0-9_-]+").expect("static sentinel token regex must compile")
-    })
 }
 
 fn extract_connect_authority(uri: &Uri) -> Option<(String, u16)> {

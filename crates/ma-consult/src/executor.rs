@@ -294,11 +294,15 @@ impl SandboxCalleeExecutor {
                 Ok(plan) => {
                     sentinel_env = plan.sentinel_env;
                     for secret_name in &plan.bound_secret_names {
-                        if let Ok(Some(bytes)) = egress_rt.secrets.get_secret(secret_name).await
-                            && let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
-                            && !text.is_empty()
-                        {
-                            raw_secrets_to_redact.push(text.to_owned());
+                        if let Ok(Some(bytes)) = egress_rt.secrets.get_secret(secret_name).await {
+                            egress_rt
+                                .audit_store
+                                .register_redacted_secret(bytes.expose_bytes());
+                            if let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
+                                && !text.is_empty()
+                            {
+                                raw_secrets_to_redact.push(text.to_owned());
+                            }
                         }
                     }
                     let dialer: Arc<dyn Dialer> = egress_rt
@@ -315,7 +319,12 @@ impl SandboxCalleeExecutor {
                         state_store: Some(Arc::clone(&self.state)),
                         upstream_tls_config: egress_rt.upstream_tls_config.clone(),
                     }) {
-                        Ok(proxy) => proxy_opt = Some(proxy),
+                        Ok(proxy) => {
+                            for raw in &raw_secrets_to_redact {
+                                proxy.register_redacted_secret(raw);
+                            }
+                            proxy_opt = Some(proxy);
+                        }
                         Err(err) => {
                             let _ = fs::remove_dir_all(&sandbox_dir);
                             return AttemptOutcome::Failed {
@@ -1082,6 +1091,7 @@ impl CalleeExecutor for SandboxCalleeExecutor {
                             error_message: Some(err.clone()),
                             phase_timings: PhaseTimings::default(),
                             diagnostic_bundle_key: None,
+                            llm_usage: None,
                             created_at: now,
                             started_at: Some(now),
                             finished_at: Some(now),
@@ -1201,6 +1211,7 @@ fn initial_running_record(
         error_message: None,
         phase_timings: PhaseTimings::default(),
         diagnostic_bundle_key: None,
+        llm_usage: None,
         created_at: now,
         started_at: Some(now),
         finished_at: None,

@@ -86,6 +86,33 @@ pub async fn run_vm(
     }
 }
 
+/// Heap-allocated completion state shared between the Rust future and Objective-C completion blocks.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod completion_state {
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::oneshot;
+
+    /// Thread-safe oneshot sender slot kept on the heap so late `ObjC` callbacks after timeout
+    /// or future cancellation never dereference freed stack frames.
+    pub(crate) type CompletionTxSlot = Mutex<Option<oneshot::Sender<Result<(), String>>>>;
+
+    /// Allocates a heap-backed completion channel and its shared sender slot.
+    pub(crate) fn channel() -> (Arc<CompletionTxSlot>, oneshot::Receiver<Result<(), String>>) {
+        let (tx, rx) = oneshot::channel();
+        (Arc::new(Mutex::new(Some(tx))), rx)
+    }
+
+    /// Delivers `result` to the awaiting receiver if still present; silently no-ops if dropped.
+    pub(crate) fn complete(slot: &CompletionTxSlot, result: Result<(), String>) {
+        if let Ok(mut guard) = slot.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(result);
+        }
+    }
+}
+
 /// Native macOS `Virtualization.framework` Objective-C runtime bridge.
 ///
 /// Instantiates `VZLinuxBootLoader`, `VZVirtioBlockDeviceConfiguration` (`/dev/vda` RO, `/dev/vdb`
@@ -101,9 +128,9 @@ mod macos_vz {
     use std::sync::{Arc, OnceLock};
 
     use tokio::signal::unix::{SignalKind, signal};
-    use tokio::sync::oneshot;
 
     use super::VzMachinePlan;
+    use super::completion_state::{self, CompletionTxSlot};
     use crate::parent_watch::ParentWatchHandle;
     use crate::vsock_bridge::VsockBridgeRouter;
     use crate::{ALL_VSOCK_PORTS, VzHelperError, VzHelperSpec};
@@ -116,6 +143,15 @@ mod macos_vz {
 
     const YES: Bool = 1;
     const NO: Bool = 0;
+
+    /// Clang Block ABI flag indicating the descriptor includes `copy_helper` and `dispose_helper`.
+    const BLOCK_HAS_COPY_DISPOSE: libc::c_int = 1 << 25;
+
+    #[repr(C)]
+    struct ObjcSuper {
+        receiver: Id,
+        super_class: Class,
+    }
 
     #[link(name = "Foundation", kind = "framework")]
     #[link(name = "Virtualization", kind = "framework")]
@@ -149,6 +185,7 @@ mod macos_vz {
             out_value: *mut *mut c_void,
         ) -> *mut c_void;
         fn objc_msgSend();
+        fn objc_msgSendSuper(super_info: *mut ObjcSuper, op: Sel);
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
         fn dispatch_sync_f(
             queue: DispatchQueue,
@@ -159,9 +196,11 @@ mod macos_vz {
     }
 
     #[repr(C)]
-    struct BlockDescriptor {
+    struct BlockDescriptorWithCopyDispose {
         reserved: libc::c_ulong,
         size: libc::c_ulong,
+        copy_helper: extern "C" fn(*mut c_void, *const c_void),
+        dispose_helper: extern "C" fn(*mut c_void),
     }
 
     #[repr(C)]
@@ -170,32 +209,85 @@ mod macos_vz {
         flags: libc::c_int,
         reserved: libc::c_int,
         invoke: extern "C" fn(*mut CompletionBlock, Id),
-        descriptor: *const BlockDescriptor,
-        tx: *mut Option<oneshot::Sender<Result<(), String>>>,
+        descriptor: *const BlockDescriptorWithCopyDispose,
+        /// Raw `Arc<CompletionTxSlot>` pointer. On heap blocks created via `_Block_copy`, this
+        /// represents an owned strong reference released in `completion_dispose`.
+        state: *const CompletionTxSlot,
     }
 
     #[link(name = "System")]
     unsafe extern "C" {
         static _NSConcreteStackBlock: c_void;
+        fn _Block_copy(block: *const c_void) -> *mut c_void;
+        fn _Block_release(block: *const c_void);
     }
 
-    static COMPLETION_BLOCK_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
-        reserved: 0,
-        size: std::mem::size_of::<CompletionBlock>() as libc::c_ulong,
-    };
-
-    extern "C" fn completion_invoke(block: *mut CompletionBlock, ns_error: Id) {
-        // SAFETY: `block` was constructed by `run_macos_vm` and invoked once by Virtualization.framework.
-        let tx_opt = unsafe { (*(*block).tx).take() };
-        if let Some(tx) = tx_opt {
-            if ns_error.is_null() {
-                let _ = tx.send(Ok(()));
-            } else {
-                // SAFETY: `ns_error` is a valid non-null NSError* passed by Apple's framework.
-                let msg = unsafe { ns_error_description(ns_error) };
-                let _ = tx.send(Err(msg));
+    extern "C" fn completion_copy(dst: *mut c_void, src: *const c_void) {
+        // SAFETY: `_Block_copy` passes valid aligned `CompletionBlock` pointers for `dst` and `src`.
+        unsafe {
+            let src_blk = &*(src as *const CompletionBlock);
+            let dst_blk = &mut *(dst as *mut CompletionBlock);
+            if !src_blk.state.is_null() {
+                Arc::increment_strong_count(src_blk.state);
+                dst_blk.state = src_blk.state;
             }
         }
+    }
+
+    extern "C" fn completion_dispose(block: *mut c_void) {
+        // SAFETY: `_Block_release` invokes `dispose_helper` exactly once when the heap block's
+        // retain count reaches zero; `state` holds the strong `Arc` ref acquired in `completion_copy`.
+        unsafe {
+            let blk = &mut *(block as *mut CompletionBlock);
+            if !blk.state.is_null() {
+                let raw = blk.state;
+                blk.state = ptr::null();
+                drop(Arc::from_raw(raw));
+            }
+        }
+    }
+
+    static COMPLETION_BLOCK_DESCRIPTOR: BlockDescriptorWithCopyDispose =
+        BlockDescriptorWithCopyDispose {
+            reserved: 0,
+            size: std::mem::size_of::<CompletionBlock>() as libc::c_ulong,
+            copy_helper: completion_copy,
+            dispose_helper: completion_dispose,
+        };
+
+    extern "C" fn completion_invoke(block: *mut CompletionBlock, ns_error: Id) {
+        // SAFETY: `block` is a heap-copied Objective-C block owning a strong `Arc<CompletionTxSlot>`,
+        // so `state` remains valid even if the awaiting Rust future timed out or was dropped.
+        let state_ptr = unsafe { (*block).state };
+        if state_ptr.is_null() {
+            return;
+        }
+        // SAFETY: `state_ptr` points to a live `CompletionTxSlot` kept alive by the block's `Arc`.
+        let slot = unsafe { &*state_ptr };
+        let outcome = if ns_error.is_null() {
+            Ok(())
+        } else {
+            // SAFETY: `ns_error` is a valid non-null `NSError*` passed by Apple's framework.
+            Err(unsafe { ns_error_description(ns_error) })
+        };
+        completion_state::complete(slot, outcome);
+    }
+
+    /// Allocates an Objective-C heap block (`_NSConcreteMallocBlock`) owning its own strong `Arc`
+    /// clone of `slot`. Caller must release the returned block pointer with `_Block_release` once
+    /// passed to Objective-C.
+    unsafe fn alloc_heap_completion_block(slot: &Arc<CompletionTxSlot>) -> *mut c_void {
+        let stack_block = CompletionBlock {
+            isa: std::ptr::addr_of!(_NSConcreteStackBlock),
+            flags: BLOCK_HAS_COPY_DISPOSE,
+            reserved: 0,
+            invoke: completion_invoke,
+            descriptor: &COMPLETION_BLOCK_DESCRIPTOR,
+            state: Arc::as_ptr(slot),
+        };
+        // SAFETY: `_Block_copy` copies `stack_block` to the heap and invokes `completion_copy`,
+        // incrementing the `Arc` strong count so the heap block independently owns its state.
+        unsafe { _Block_copy(std::ptr::addr_of!(stack_block).cast()) }
     }
 
     struct VsockDelegateContext {
@@ -215,14 +307,15 @@ mod macos_vz {
             return NO;
         }
         let mut ctx_ptr: *mut c_void = ptr::null_mut();
-        // SAFETY: `maCtx` ivar is registered on `MaVsockListenerDelegate` and holds `*mut VsockDelegateContext`.
+        // SAFETY: `maCtx` ivar is registered on `MaVsockListenerDelegate` and holds an owned
+        // `*mut VsockDelegateContext` freed only in `delegate_dealloc`.
         unsafe {
             object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &mut ctx_ptr);
         }
         if ctx_ptr.is_null() {
             return NO;
         }
-        // SAFETY: `ctx_ptr` remains valid for the entire VM lifetime.
+        // SAFETY: `ctx_ptr` remains valid for the entire lifetime of `self_obj` until `dealloc`.
         let ctx = unsafe { &*(ctx_ptr as *const VsockDelegateContext) };
 
         // SAFETY: `fileDescriptor` returns the underlying POSIX socket fd on `VZVirtioSocketConnection`.
@@ -249,6 +342,26 @@ mod macos_vz {
         YES
     }
 
+    extern "C" fn delegate_dealloc(self_obj: Id, _cmd: Sel) {
+        let mut ctx_ptr: *mut c_void = ptr::null_mut();
+        // SAFETY: `dealloc` runs once after all Objective-C references to `self_obj` are gone.
+        // Clearing and dropping the owned `Box<VsockDelegateContext>` here guarantees `maCtx`
+        // can never outlive or be freed before the last callback on `self_obj`.
+        unsafe {
+            object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &mut ctx_ptr);
+            object_setInstanceVariable(self_obj, c"maCtx".as_ptr(), ptr::null_mut());
+            if !ctx_ptr.is_null() {
+                drop(Box::from_raw(ctx_ptr.cast::<VsockDelegateContext>()));
+            }
+            let ns_object = objc_getClass(c"NSObject".as_ptr());
+            let mut sup = ObjcSuper {
+                receiver: self_obj,
+                super_class: ns_object,
+            };
+            objc_msgSendSuper(&mut sup, sel(c"dealloc"));
+        }
+    }
+
     fn vsock_delegate_class() -> Class {
         static CLASS: OnceLock<usize> = OnceLock::new();
         let raw = *CLASS.get_or_init(|| {
@@ -264,6 +377,12 @@ mod macos_vz {
                     sel(c"listener:shouldAcceptNewConnection:fromSocketDevice:"),
                     delegate_should_accept as *const c_void,
                     c"c@:@@@".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"dealloc"),
+                    delegate_dealloc as *const c_void,
+                    c"v@:".as_ptr(),
                 );
                 objc_registerClassPair(cls);
                 cls as usize
@@ -287,6 +406,14 @@ mod macos_vz {
             )));
         }
         Ok(c)
+    }
+
+    unsafe fn msg_send_0_void(obj: Id, s: Sel) {
+        // SAFETY: Caller ensures `obj` responds to zero-arg selector returning `void`.
+        unsafe {
+            let f: extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s);
+        }
     }
 
     unsafe fn msg_send_0_id(obj: Id, s: Sel) -> Id {
@@ -362,6 +489,14 @@ mod macos_vz {
             let f: extern "C" fn(Id, Sel, Id, Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1, a2)
+        }
+    }
+
+    unsafe fn msg_send_1_void_u32(obj: Id, s: Sel, a1: u32) {
+        // SAFETY: Caller ensures `obj` responds to `(uint32_t) -> void`.
+        unsafe {
+            let f: extern "C" fn(Id, Sel, u32) = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s, a1);
         }
     }
 
@@ -451,20 +586,20 @@ mod macos_vz {
 
     struct DispatchStartCtx {
         vm: Id,
-        block: *mut CompletionBlock,
+        heap_block: *mut c_void,
     }
 
     extern "C" fn dispatch_start_vm(ctx: *mut c_void) {
         // SAFETY: `ctx` points to a valid `DispatchStartCtx` on the caller stack during `dispatch_sync_f`.
         unsafe {
             let c = &*(ctx as *const DispatchStartCtx);
-            msg_send_1_void_id(c.vm, sel(c"startWithCompletionHandler:"), c.block.cast());
+            msg_send_1_void_id(c.vm, sel(c"startWithCompletionHandler:"), c.heap_block);
         }
     }
 
     struct DispatchStopCtx {
         vm: Id,
-        block: *mut CompletionBlock,
+        heap_block: *mut c_void,
     }
 
     extern "C" fn dispatch_stop_vm(ctx: *mut c_void) {
@@ -473,7 +608,83 @@ mod macos_vz {
             let c = &*(ctx as *const DispatchStopCtx);
             let mut err: Id = ptr::null_mut();
             let _ = msg_send_1_bool_err(c.vm, sel(c"requestStopWithError:"), &mut err);
-            msg_send_1_void_id(c.vm, sel(c"stopWithCompletionHandler:"), c.block.cast());
+            msg_send_1_void_id(c.vm, sel(c"stopWithCompletionHandler:"), c.heap_block);
+        }
+    }
+
+    struct DispatchStateCtx {
+        vm: Id,
+        state: usize,
+    }
+
+    extern "C" fn dispatch_read_vm_state(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to a valid `DispatchStateCtx` on the caller stack during `dispatch_sync_f`.
+        // Reading `-[VZVirtualMachine state]` on the VM's serial dispatch queue satisfies Apple's
+        // Virtualization.framework thread-confinement contract.
+        unsafe {
+            let c = &mut *(ctx as *mut DispatchStateCtx);
+            c.state = msg_send_0_usize(c.vm, sel(c"state"));
+        }
+    }
+
+    struct DispatchCleanupCtx {
+        virtio_sock: Id,
+        vm: Id,
+    }
+
+    extern "C" fn dispatch_detach_and_release_vm(ctx: *mut c_void) {
+        // SAFETY: Runs on the VM's serial dispatch queue after stop has been requested, detaching
+        // every VZVirtioSocketListener before releasing our owning VM reference. Any delegate still
+        // retained by the framework owns its `VsockDelegateContext` until `delegate_dealloc`.
+        unsafe {
+            let c = &*(ctx as *const DispatchCleanupCtx);
+            if !c.virtio_sock.is_null() {
+                for port in ALL_VSOCK_PORTS {
+                    msg_send_1_void_u32(c.virtio_sock, sel(c"removeSocketListenerForPort:"), port);
+                }
+            }
+            if !c.vm.is_null() {
+                msg_send_0_void(c.vm, sel(c"release"));
+            }
+        }
+    }
+
+    /// Queries `VZVirtualMachine.state` synchronously on the VM's serial dispatch queue without
+    /// blocking Tokio worker threads.
+    async fn query_vm_state(vm: Id, queue: DispatchQueue) -> usize {
+        let vm_addr = vm as usize;
+        let queue_addr = queue as usize;
+        tokio::task::spawn_blocking(move || {
+            let mut ctx = DispatchStateCtx {
+                vm: vm_addr as Id,
+                state: 0,
+            };
+            // SAFETY: Both `vm` and `queue` outlive `poll_stopped` (awaited inside `run_macos_vm`
+            // before `dispatch_detach_and_release_vm` and `dispatch_release`).
+            unsafe {
+                dispatch_sync_f(
+                    queue_addr as DispatchQueue,
+                    std::ptr::addr_of_mut!(ctx).cast(),
+                    dispatch_read_vm_state,
+                );
+            }
+            ctx.state
+        })
+        .await
+        .unwrap_or(3)
+    }
+
+    fn detach_listeners_and_release(virtio_sock: Id, vm: Id, queue: DispatchQueue) {
+        let mut cleanup = DispatchCleanupCtx { virtio_sock, vm };
+        // SAFETY: Synchronously clears all socket listeners and releases `vm` on the VM serial queue,
+        // then releases our owned dispatch queue reference.
+        unsafe {
+            dispatch_sync_f(
+                queue,
+                std::ptr::addr_of_mut!(cleanup).cast(),
+                dispatch_detach_and_release_vm,
+            );
+            dispatch_release(queue);
         }
     }
 
@@ -498,12 +709,8 @@ mod macos_vz {
             None
         };
 
-        // Keep delegate contexts boxed and pinned for the lifetime of the VM.
-        let mut delegate_contexts: Vec<Box<VsockDelegateContext>> =
-            Vec::with_capacity(ALL_VSOCK_PORTS.len());
-
         // SAFETY: Constructs and validates Virtualization.framework Objective-C objects on macOS.
-        let (vm, queue) = unsafe {
+        let (vm, virtio_sock, queue) = unsafe {
             let boot_cls = cls(c"VZLinuxBootLoader")?;
             let kernel_url = ns_file_url(&plan.kernel_image_path)?;
             let boot_alloc = msg_send_0_id(boot_cls, sel(c"alloc"));
@@ -639,12 +846,14 @@ mod macos_vz {
             let del_cls = vsock_delegate_class();
 
             for port in ALL_VSOCK_PORTS {
-                let mut ctx = Box::new(VsockDelegateContext {
+                let ctx = Box::new(VsockDelegateContext {
                     port,
                     router: router.clone(),
                     runtime_handle: runtime_handle.clone(),
                 });
-                let ctx_ptr: *mut c_void = (&mut *ctx as *mut VsockDelegateContext).cast();
+                // Transfer Box ownership to the Objective-C `MaVsockListenerDelegate` instance;
+                // freed deterministically inside `delegate_dealloc` once all ObjC refs drop.
+                let ctx_ptr: *mut c_void = Box::into_raw(ctx).cast();
                 let delegate = msg_send_0_id(msg_send_0_id(del_cls, sel(c"alloc")), sel(c"init"));
                 object_setInstanceVariable(delegate, c"maCtx".as_ptr(), ctx_ptr);
                 let listener =
@@ -656,44 +865,35 @@ mod macos_vz {
                     listener,
                     port,
                 );
-                delegate_contexts.push(ctx);
+                // `listener` retains `delegate` and `virtio_sock` retains `listener`; release our
+                // `+1` alloc references so `delegate_dealloc` runs cleanly once detached.
+                msg_send_0_void(delegate, sel(c"release"));
+                msg_send_0_void(listener, sel(c"release"));
             }
 
-            (vm, queue)
+            (vm, virtio_sock, queue)
         };
 
-        // Start VM on its serial dispatch queue and await completion handler.
-        let (start_tx, start_rx) = oneshot::channel();
-        let mut start_tx_slot = Some(start_tx);
-        let mut start_block = CompletionBlock {
-            isa: std::ptr::addr_of!(_NSConcreteStackBlock),
-            flags: 0,
-            reserved: 0,
-            invoke: completion_invoke,
-            descriptor: &COMPLETION_BLOCK_DESCRIPTOR,
-            tx: &mut start_tx_slot,
-        };
-        let mut start_ctx = DispatchStartCtx {
-            vm,
-            block: &mut start_block,
-        };
-        // SAFETY: `dispatch_sync_f` executes `startWithCompletionHandler:` on the VM's serial queue.
+        // Start VM on its serial dispatch queue with a heap-copied completion block.
+        let (start_slot, start_rx) = completion_state::channel();
+        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `start_slot`,
+        // dispatches `startWithCompletionHandler:` on the VM serial queue, then releases our ref.
         unsafe {
+            let heap_block = alloc_heap_completion_block(&start_slot);
+            let mut start_ctx = DispatchStartCtx { vm, heap_block };
             dispatch_sync_f(
                 queue,
                 std::ptr::addr_of_mut!(start_ctx).cast(),
                 dispatch_start_vm,
             );
+            _Block_release(heap_block);
         }
 
         let start_result = start_rx
             .await
             .map_err(|_| VzHelperError::vm("VZVirtualMachine start completion dropped"))?;
         if let Err(err_msg) = start_result {
-            // SAFETY: Releases the serial dispatch queue we created.
-            unsafe {
-                dispatch_release(queue);
-            }
+            detach_listeners_and_release(virtio_sock, vm, queue);
             return Err(VzHelperError::vm(format!(
                 "VZVirtualMachine failed to start: {err_msg}"
             )));
@@ -712,8 +912,7 @@ mod macos_vz {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 // VZVirtualMachineState: 0=Stopped, 1=Running, 2=Paused, 3=Error, 4=Starting, 5=Pausing, 6=Resuming, 7=Stopping
-                // SAFETY: Reading `state` integer property on live `VZVirtualMachine`.
-                let state = unsafe { msg_send_0_usize(vm, sel(c"state")) };
+                let state = query_vm_state(vm, queue).await;
                 if state == 0 || state == 3 {
                     break;
                 }
@@ -735,36 +934,46 @@ mod macos_vz {
             }
         }
 
-        // Request clean stop + forced stop completion.
-        let (stop_tx, stop_rx) = oneshot::channel();
-        let mut stop_tx_slot = Some(stop_tx);
-        let mut stop_block = CompletionBlock {
-            isa: std::ptr::addr_of!(_NSConcreteStackBlock),
-            flags: 0,
-            reserved: 0,
-            invoke: completion_invoke,
-            descriptor: &COMPLETION_BLOCK_DESCRIPTOR,
-            tx: &mut stop_tx_slot,
-        };
-        let mut stop_ctx = DispatchStopCtx {
-            vm,
-            block: &mut stop_block,
-        };
-        // SAFETY: `dispatch_sync_f` requests VM stop on the VM's serial dispatch queue.
+        // Request clean stop + forced stop completion using a heap-copied completion block so
+        // returning after the 3s timeout can NEVER cause UAF if ObjC invokes the handler later.
+        let (stop_slot, stop_rx) = completion_state::channel();
+        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `stop_slot`,
+        // dispatches `stopWithCompletionHandler:` on the VM serial queue, then releases our ref.
         unsafe {
+            let heap_block = alloc_heap_completion_block(&stop_slot);
+            let mut stop_ctx = DispatchStopCtx { vm, heap_block };
             dispatch_sync_f(
                 queue,
                 std::ptr::addr_of_mut!(stop_ctx).cast(),
                 dispatch_stop_vm,
             );
+            _Block_release(heap_block);
         }
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stop_rx).await;
 
-        drop(delegate_contexts);
-        // SAFETY: Releases the serial dispatch queue we created.
-        unsafe {
-            dispatch_release(queue);
-        }
+        detach_listeners_and_release(virtio_sock, vm, queue);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion_state;
+
+    #[tokio::test]
+    async fn completion_state_late_callback_after_receiver_drop_is_safe() {
+        let (slot, rx) = completion_state::channel();
+        drop(rx);
+        // Simulate Objective-C invoking completion handler after a timeout or cancelled future.
+        completion_state::complete(&slot, Ok(()));
+        completion_state::complete(&slot, Err("late error".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn completion_state_delivers_once_and_ignores_duplicate() {
+        let (slot, rx) = completion_state::channel();
+        completion_state::complete(&slot, Ok(()));
+        completion_state::complete(&slot, Err("duplicate".to_owned()));
+        assert_eq!(rx.await.expect("receiver gets first result"), Ok(()));
     }
 }

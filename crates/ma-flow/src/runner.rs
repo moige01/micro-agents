@@ -17,7 +17,7 @@ use ma_consult::executor::{
 use ma_consult::mcp_config::build_mcp_runtime_config;
 use ma_consult::policy::EffectiveConsultationPolicy;
 use ma_consult::router::{CallerContext, ConsultationRouter};
-use ma_core::config::RuntimeConfig;
+use ma_core::config::{RuntimeConfig, VmmConfig};
 use ma_core::domain::{
     ActionRecord, ActionStatus, ArtifactRecord, FailureClass, FailureCode, FlowRunRecord,
     FlowRunStatus, InvocationRecord, InvocationStatus, ListFilter, PhaseTimings, TriggerEvent,
@@ -31,11 +31,15 @@ use ma_core::traits::{
     AuditStore, MetricSample, ObjectStore, ObjectStoreError, SandboxBackend, SecretProvider,
     StateStore, StoreError, VmmError,
 };
+use ma_obs::llm_usage::PriceTable;
+use ma_obs::otlp::{OtlpSpan, SpanId, SpanKind, SpanStatusCode, TraceId};
+use ma_obs::ring_buffer::{ActiveSandboxMeta, ProxyCountersSnapshot};
 use ma_obs::service::ObservabilityService;
 use ma_proto::{WorkspaceMode, validate_relative_wire_path};
 use ma_proxy::policy::build_invocation_egress_plan;
 use ma_proxy::proxy::{CredentialProxy, CredentialProxyConfig};
 use ma_proxy::ssrf::{Dialer, ProductionSsrfDialer};
+use ma_workspace::oci::OciImageCache;
 use ma_workspace::workspace::{
     GitWorkspaceRequest, LocalWorkspaceRequest, SubmodulePolicy, WorkspaceCache, WorkspaceLease,
     WorkspacePrepRequest,
@@ -49,9 +53,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cel::{CelContext, eval_bool, eval_json, eval_string};
 use crate::sandbox::{
-    InvocationFailure, MAX_STAGED_INPUT_FILES, MAX_STAGED_INPUT_TOTAL_BYTES,
-    MAX_STAGED_SINGLE_INPUT_BYTES, SandboxRunContext, persist_diagnostic_bundle, render_prompt,
-    run_sandbox_invocation, validate_json_against_schema,
+    ActiveSandboxHandle, CompletedProxyTotals, InvocationFailure, MAX_STAGED_INPUT_FILES,
+    MAX_STAGED_INPUT_TOTAL_BYTES, MAX_STAGED_SINGLE_INPUT_BYTES, SandboxRunContext,
+    SandboxTimeouts, persist_diagnostic_bundle, render_prompt, run_sandbox_invocation,
+    scrub_text_and_secrets, validate_json_against_schema,
 };
 
 const DEFAULT_RETRY_BACKOFF_BASE: Duration = Duration::from_secs(1);
@@ -284,12 +289,16 @@ pub struct FlowRunner {
     backend: Arc<dyn SandboxBackend>,
     sandboxes_dir: PathBuf,
     coordinator: Arc<ConcurrencyCoordinator>,
+    active_sandboxes: Arc<DashMap<SandboxId, ActiveSandboxHandle>>,
+    completed_proxy_totals: Arc<CompletedProxyTotals>,
     action_executor: Option<ActionExecutor>,
     workspaces: Option<WorkspaceCache>,
+    oci_cache: Option<OciImageCache>,
     runtime_config: Option<Arc<RuntimeConfig>>,
     secrets: Option<Arc<dyn SecretProvider>>,
     audit_store: Option<Arc<dyn AuditStore>>,
     observability: Option<ObservabilityService>,
+    price_table: Option<Arc<PriceTable>>,
     proxy_dialer: Option<Arc<dyn Dialer>>,
     proxy_upstream_tls: Option<Arc<ClientConfig>>,
     retry_backoff_base: Duration,
@@ -301,8 +310,10 @@ impl Debug for FlowRunner {
         f.debug_struct("FlowRunner")
             .field("backend", &self.backend.name())
             .field("sandboxes_dir", &self.sandboxes_dir)
+            .field("active_sandboxes", &self.active_sandboxes.len())
             .field("has_action_executor", &self.action_executor.is_some())
             .field("has_workspaces", &self.workspaces.is_some())
+            .field("has_oci_cache", &self.oci_cache.is_some())
             .field("has_observability", &self.observability.is_some())
             .field("retry_backoff_base", &self.retry_backoff_base)
             .field("retry_backoff_max", &self.retry_backoff_max)
@@ -325,12 +336,16 @@ impl FlowRunner {
             backend,
             sandboxes_dir,
             coordinator: Arc::new(ConcurrencyCoordinator::default()),
+            active_sandboxes: Arc::new(DashMap::new()),
+            completed_proxy_totals: Arc::new(CompletedProxyTotals::default()),
             action_executor: None,
             workspaces: None,
+            oci_cache: None,
             runtime_config: None,
             secrets: None,
             audit_store: None,
             observability: None,
+            price_table: None,
             proxy_dialer: None,
             proxy_upstream_tls: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
@@ -349,6 +364,13 @@ impl FlowRunner {
     #[must_use]
     pub fn with_workspaces(mut self, workspaces: WorkspaceCache) -> Self {
         self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Attaches a single-flight [`OciImageCache`] for pre-reservation OCI rootfs preparation.
+    #[must_use]
+    pub fn with_oci_cache(mut self, oci_cache: OciImageCache) -> Self {
+        self.oci_cache = Some(oci_cache);
         self
     }
 
@@ -378,6 +400,66 @@ impl FlowRunner {
     pub fn with_observability(mut self, observability: ObservabilityService) -> Self {
         self.observability = Some(observability);
         self
+    }
+
+    /// Attaches an optional LLM [`PriceTable`] for per-Invocation estimated USD cost calculation.
+    #[must_use]
+    pub fn with_price_table(mut self, price_table: PriceTable) -> Self {
+        self.price_table = Some(Arc::new(price_table));
+        self
+    }
+
+    /// Borrows the live registry of currently executing Sandboxes.
+    #[must_use]
+    pub fn active_sandboxes(&self) -> &Arc<DashMap<SandboxId, ActiveSandboxHandle>> {
+        &self.active_sandboxes
+    }
+
+    /// Captures active Sandbox metadata and aggregated host-wide Credential Proxy counters for
+    /// Tier 1 in-memory live fleet sampling (`ObservabilityService::sample_live_once`).
+    #[must_use]
+    pub fn live_telemetry_snapshot(&self) -> (Vec<ActiveSandboxMeta>, ProxyCountersSnapshot) {
+        let mut totals = self.completed_proxy_totals.snapshot();
+        let mut active = Vec::with_capacity(self.active_sandboxes.len());
+        for entry in self.active_sandboxes.iter() {
+            let h = entry.value();
+            let proxy_snap = h
+                .proxy
+                .as_ref()
+                .map_or_else(ProxyCountersSnapshot::default, |p| {
+                    let c = p.counters_snapshot();
+                    ProxyCountersSnapshot {
+                        active_connections: c.active_connections,
+                        requests_allowed: c.requests_allowed,
+                        requests_denied: c.requests_denied,
+                        bytes_sent: c.bytes_sent,
+                        bytes_received: c.bytes_received,
+                    }
+                });
+            totals.active_connections = totals
+                .active_connections
+                .saturating_add(proxy_snap.active_connections);
+            totals.requests_allowed = totals
+                .requests_allowed
+                .saturating_add(proxy_snap.requests_allowed);
+            totals.requests_denied = totals
+                .requests_denied
+                .saturating_add(proxy_snap.requests_denied);
+            totals.bytes_sent = totals.bytes_sent.saturating_add(proxy_snap.bytes_sent);
+            totals.bytes_received = totals
+                .bytes_received
+                .saturating_add(proxy_snap.bytes_received);
+
+            active.push(ActiveSandboxMeta {
+                sandbox_id: h.sandbox_id.clone(),
+                invocation_id: h.invocation_id.clone(),
+                agent_name: h.agent_name.clone(),
+                flow_name: h.flow_name.clone(),
+                pid: h.pid,
+                proxy: proxy_snap,
+            });
+        }
+        (active, totals)
     }
 
     /// Overrides the Credential Proxy outbound TCP [`Dialer`] and optional upstream TLS config
@@ -606,6 +688,7 @@ impl FlowRunner {
         run_cancel: &CancellationToken,
         cancel_reason: &Arc<Mutex<Option<CancelReason>>>,
     ) -> Result<FlowRunResult, FlowError> {
+        let queue_start = Instant::now();
         let mut _queue_guard = None;
 
         if let (Some(cfg), Some(key)) = (&flow.concurrency, &run.concurrency_key) {
@@ -643,12 +726,22 @@ impl FlowRunner {
                 .await;
         }
 
+        let queue_wait_ms = u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
         self.state
             .update_flow_run_status(&run.id, FlowRunStatus::Running, None, None, None, None)
             .await?;
 
-        self.execute_dag(bundle, flow, run, event, run_cancel, cancel_reason)
-            .await
+        self.execute_dag(
+            bundle,
+            flow,
+            run,
+            event,
+            queue_wait_ms,
+            run_cancel,
+            cancel_reason,
+        )
+        .await
     }
 
     async fn supersede_prior_runs_in_group(
@@ -708,6 +801,7 @@ impl FlowRunner {
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "DAG scheduling loop coordinates dependencies, parallel siblings, when guards, fail_fast, and finalization"
     )]
     async fn execute_dag(
@@ -716,6 +810,7 @@ impl FlowRunner {
         flow: &FlowManifest,
         run: &FlowRunRecord,
         event: Option<TriggerEvent>,
+        queue_wait_ms: u64,
         run_cancel: &CancellationToken,
         cancel_reason: &Arc<Mutex<Option<CancelReason>>>,
     ) -> Result<FlowRunResult, FlowError> {
@@ -868,6 +963,7 @@ impl FlowRunner {
                                     &cel_ctx,
                                     event.as_ref(),
                                     &states,
+                                    queue_wait_ms,
                                 )
                                 .await;
                             match prepared {
@@ -1085,7 +1181,7 @@ impl FlowRunner {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "prepares step inputs, rendered prompt, MCP consultation config, and optional Workspace lease"
+        reason = "prepares step inputs, rendered prompt, MCP consultation config, OCI image, and optional Workspace lease"
     )]
     async fn prepare_invocation_step(
         &self,
@@ -1096,6 +1192,7 @@ impl FlowRunner {
         cel_ctx: &CelContext,
         event: Option<&TriggerEvent>,
         states: &BTreeMap<String, StepState>,
+        queue_wait_ms: u64,
     ) -> Result<PreparedStepTask, InvocationFailure> {
         let agent_ref = step.agent.as_deref().ok_or_else(|| {
             InvocationFailure::new(
@@ -1143,6 +1240,20 @@ impl FlowRunner {
             extra_env.extend(mcp_cfg.cli_env);
         }
 
+        let img_prep_start = Instant::now();
+        let image_prep_ms = if let Some(oci) = &self.oci_cache {
+            let prepared = oci.prepare(&agent.image).await.map_err(|err| {
+                InvocationFailure::new(
+                    FailureClass::Infra,
+                    FailureCode::ImagePrepFailed,
+                    format!("OCI image prep for '{}' failed: {err}", agent.image),
+                )
+            })?;
+            prepared.image_prep_ms
+        } else {
+            u64::try_from(img_prep_start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        };
+
         let (workspace_lease, workspace_mode) =
             if let (Some(ws_spec), Some(cache)) = (&step.workspace, &self.workspaces) {
                 let (lease, ws_env) = self
@@ -1158,6 +1269,7 @@ impl FlowRunner {
         Ok(PreparedStepTask {
             flow_run_id: run.id.clone(),
             flow_name: flow.name.clone(),
+            trace_id: run.trace_id.clone(),
             step_id: step.id.clone(),
             agent,
             input: step_input,
@@ -1168,6 +1280,8 @@ impl FlowRunner {
             step_secrets: step.secrets.clone(),
             workspace_lease,
             workspace_mode,
+            queue_wait_ms,
+            image_prep_ms,
             consult_policy,
             bundle: Arc::clone(bundle),
             flow: Arc::clone(flow),
@@ -1520,8 +1634,8 @@ impl FlowRunner {
             failure_code: None,
             error_message: None,
             phase_timings: PhaseTimings {
-                queue_wait_ms: Some(0),
-                image_prep_ms: Some(0),
+                queue_wait_ms: Some(task.queue_wait_ms),
+                image_prep_ms: Some(task.image_prep_ms),
                 workspace_prep_ms: Some(
                     task.workspace_lease
                         .as_ref()
@@ -1533,6 +1647,7 @@ impl FlowRunner {
                 teardown_ms: None,
             },
             diagnostic_bundle_key: None,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: None,
@@ -1567,11 +1682,13 @@ impl FlowRunner {
                 Ok(plan) => {
                     extra_env.extend(plan.sentinel_env);
                     for secret_name in &plan.bound_secret_names {
-                        if let Ok(Some(bytes)) = secrets.get_secret(secret_name).await
-                            && let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
-                            && !text.is_empty()
-                        {
-                            raw_secrets_to_redact.push(text.to_owned());
+                        if let Ok(Some(bytes)) = secrets.get_secret(secret_name).await {
+                            audit.register_redacted_secret(bytes.expose_bytes());
+                            if let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
+                                && !text.is_empty()
+                            {
+                                raw_secrets_to_redact.push(text.to_owned());
+                            }
                         }
                     }
                     let dialer: Arc<dyn Dialer> = self
@@ -1588,7 +1705,12 @@ impl FlowRunner {
                         state_store: Some(Arc::clone(&self.state)),
                         upstream_tls_config: self.proxy_upstream_tls.clone(),
                     }) {
-                        Ok(proxy) => proxy_opt = Some(proxy),
+                        Ok(proxy) => {
+                            for raw in &raw_secrets_to_redact {
+                                proxy.register_redacted_secret(raw);
+                            }
+                            proxy_opt = Some(proxy);
+                        }
                         Err(err) => {
                             let fail = InvocationFailure::new(
                                 FailureClass::Infra,
@@ -1647,12 +1769,25 @@ impl FlowRunner {
             parent_cancel: step_cancel.clone(),
         };
 
+        let default_vmm = VmmConfig::default();
+        let vmm_cfg = self
+            .runtime_config
+            .as_ref()
+            .map_or(&default_vmm, |rt| &rt.vmm);
+        let timeouts = SandboxTimeouts {
+            boot_timeout: vmm_cfg.boot_timeout,
+            heartbeat_timeout: vmm_cfg.heartbeat_timeout,
+            execution_timeout: task.agent.timeout,
+            teardown_grace: vmm_cfg.teardown_grace,
+        };
+
         let cancel_code_fn = || resolve_cancel_code(run_cancel, cancel_reason);
         let sbx_ctx = SandboxRunContext {
             state: &self.state,
             objects: &self.objects,
             backend: &self.backend,
             sandboxes_dir: &self.sandboxes_dir,
+            flow_name: &task.flow_name,
             agent: &task.agent,
             input: &task.input,
             rendered_prompt: &task.rendered_prompt,
@@ -1665,6 +1800,10 @@ impl FlowRunner {
             consult_router: Some(consult_router),
             caller_context: Some(caller_context),
             observability: self.observability.as_ref(),
+            price_table: self.price_table.as_deref(),
+            active_sandboxes: Some(self.active_sandboxes.as_ref()),
+            completed_proxy_totals: Some(self.completed_proxy_totals.as_ref()),
+            timeouts,
             raw_secrets_to_redact: &raw_secrets_to_redact,
             sandbox_id: &sandbox_id,
             cancel: step_cancel,
@@ -1678,7 +1817,7 @@ impl FlowRunner {
                 inv.finished_at = Some(Utc::now());
                 let _ = self.state.upsert_invocation(inv.clone()).await;
                 if let Some(ref obs) = self.observability {
-                    record_invocation_observability(obs, &task.flow_name, &inv);
+                    record_invocation_observability(obs, &task.flow_name, &task.trace_id, &inv);
                 }
                 AttemptOutcome::Succeeded {
                     inv,
@@ -1686,12 +1825,26 @@ impl FlowRunner {
                     artifacts,
                 }
             }
-            Err(fail) => {
-                inv.diagnostic_bundle_key = persist_diagnostic_bundle(&self.objects, &inv, &fail)
-                    .await
-                    .ok();
+            Err(mut fail) => {
+                fail.detail = scrub_text_and_secrets(&fail.detail, &raw_secrets_to_redact);
+                fail.log_tail = scrub_text_and_secrets(&fail.log_tail, &raw_secrets_to_redact);
+                let recent_denials = proxy_opt
+                    .as_ref()
+                    .map(CredentialProxy::recent_egress_denials)
+                    .unwrap_or_default();
+                inv.diagnostic_bundle_key = persist_diagnostic_bundle(
+                    &self.objects,
+                    &inv,
+                    &fail,
+                    &raw_secrets_to_redact,
+                    recent_denials,
+                )
+                .await
+                .ok();
                 inv.status = if fail.failure_class == FailureClass::Cancelled {
                     InvocationStatus::Cancelled
+                } else if fail.failure_code == FailureCode::ExecutionTimeout {
+                    InvocationStatus::TimedOut
                 } else {
                     InvocationStatus::Failed
                 };
@@ -1703,7 +1856,7 @@ impl FlowRunner {
                 inv.finished_at = Some(Utc::now());
                 let _ = self.state.upsert_invocation(inv.clone()).await;
                 if let Some(ref obs) = self.observability {
-                    record_invocation_observability(obs, &task.flow_name, &inv);
+                    record_invocation_observability(obs, &task.flow_name, &task.trace_id, &inv);
                 }
                 AttemptOutcome::Failed {
                     inv: Some(inv),
@@ -1915,6 +2068,7 @@ enum ActionStepOutcome {
 struct PreparedStepTask {
     flow_run_id: FlowRunId,
     flow_name: String,
+    trace_id: String,
     step_id: String,
     agent: ma_core::manifest::AgentManifest,
     input: Value,
@@ -1925,6 +2079,8 @@ struct PreparedStepTask {
     step_secrets: BTreeMap<String, String>,
     workspace_lease: Option<WorkspaceLease>,
     workspace_mode: WorkspaceMode,
+    queue_wait_ms: u64,
+    image_prep_ms: u64,
     consult_policy: EffectiveConsultationPolicy,
     bundle: Arc<ManifestBundle>,
     flow: Arc<FlowManifest>,
@@ -1978,6 +2134,7 @@ fn eval_workspace_string(
 fn record_invocation_observability(
     obs: &ObservabilityService,
     flow_name: &str,
+    trace_id_hex: &str,
     inv: &InvocationRecord,
 ) {
     let mut labels = BTreeMap::new();
@@ -2018,6 +2175,62 @@ fn record_invocation_observability(
                 value: ms as f64,
             });
         }
+    }
+
+    if let Some(exporter) = obs.otlp_exporter().cloned() {
+        let trace_id = TraceId::from_hex(trace_id_hex).unwrap_or_else(|_| TraceId::generate());
+        let start_ns = inv
+            .started_at
+            .unwrap_or(inv.created_at)
+            .timestamp_nanos_opt()
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or(0);
+        let end_ns = inv
+            .finished_at
+            .unwrap_or(now)
+            .timestamp_nanos_opt()
+            .and_then(|n| u64::try_from(n).ok())
+            .unwrap_or(start_ns);
+        let mut attrs = BTreeMap::new();
+        attrs.insert("micro_agents.flow".to_owned(), flow_name.to_owned());
+        attrs.insert("micro_agents.agent".to_owned(), inv.agent_name.clone());
+        attrs.insert("micro_agents.step".to_owned(), inv.step_id.clone());
+        attrs.insert(
+            "micro_agents.status".to_owned(),
+            format!("{:?}", inv.status).to_ascii_lowercase(),
+        );
+        if let Some(ref llm) = inv.llm_usage {
+            attrs.insert(
+                "micro_agents.llm_usage_source".to_owned(),
+                llm.llm_usage_source.clone(),
+            );
+            attrs.insert(
+                "micro_agents.llm_total_tokens".to_owned(),
+                llm.total_tokens.to_string(),
+            );
+        }
+        let span = OtlpSpan {
+            trace_id,
+            span_id: SpanId::generate(),
+            parent_span_id: None,
+            name: format!("invocation:{}", inv.agent_name),
+            kind: SpanKind::Internal,
+            start_time_unix_nano: start_ns,
+            end_time_unix_nano: end_ns,
+            attributes: attrs,
+            links: Vec::new(),
+            status_code: if inv.status == InvocationStatus::Succeeded {
+                SpanStatusCode::Ok
+            } else {
+                SpanStatusCode::Error
+            },
+            status_message: inv.error_message.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(err) = exporter.export_spans(&[span]).await {
+                tracing::debug!(%err, "opt-in OTLP span export failed");
+            }
+        });
     }
 }
 

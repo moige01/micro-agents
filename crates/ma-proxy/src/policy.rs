@@ -625,6 +625,12 @@ impl QuotaTracker {
         }
     }
 
+    /// Returns the number of currently open outbound proxy connections.
+    #[must_use]
+    pub fn active_connections(&self) -> u64 {
+        u64::from(self.active_connections.load(Ordering::Acquire))
+    }
+
     /// Acquires a concurrent connection slot or returns a quota error.
     ///
     /// # Errors

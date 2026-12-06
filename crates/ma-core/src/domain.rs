@@ -275,6 +275,34 @@ pub struct FlowRunRecord {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// Reconciled per-Invocation dual-source LLM token telemetry summary (strictly numeric).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvocationLlmUsage {
+    /// Authoritative telemetry source (`"cli_profile"`, `"credential_proxy"`, or `"none"`).
+    pub llm_usage_source: String,
+    /// Optional model identifier associated with this usage summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Input / prompt tokens.
+    pub input_tokens: u64,
+    /// Output / completion tokens.
+    pub output_tokens: u64,
+    /// Cache-read input tokens.
+    pub cache_read_tokens: u64,
+    /// Cache-creation input tokens.
+    pub cache_creation_tokens: u64,
+    /// Sum of all token counters.
+    pub total_tokens: u64,
+    /// `true` when CLI and Credential Proxy totals diverged by more than `25%`.
+    pub discrepancy_detected: bool,
+    /// Relative discrepancy ratio when both sources reported counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrepancy_ratio: Option<f64>,
+    /// Optional estimated cost in USD when a matching model price is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_usd: Option<f64>,
+}
+
 /// Persisted Micro Agent Invocation record in `state/runtime.db`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InvocationRecord {
@@ -314,6 +342,9 @@ pub struct InvocationRecord {
     pub phase_timings: PhaseTimings,
     /// Object Store key of the Diagnostic Bundle when captured.
     pub diagnostic_bundle_key: Option<ObjectKey>,
+    /// Reconciled dual-source LLM token usage summary when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_usage: Option<InvocationLlmUsage>,
     /// Creation timestamp.
     pub created_at: DateTime<Utc>,
     /// Execution start timestamp.
@@ -503,6 +534,15 @@ pub fn scrub_sentinel_tokens(text: &str) -> String {
 #[must_use]
 pub fn contains_sentinel_token(text: &str) -> bool {
     sentinel_regex().is_match(text)
+}
+
+/// Returns all `ma_sec_*` Sentinel Token substrings found in `text` in order of appearance.
+#[must_use]
+pub fn find_sentinel_tokens(text: &str) -> Vec<&str> {
+    sentinel_regex()
+        .find_iter(text)
+        .map(|m| m.as_str())
+        .collect()
 }
 
 /// Recursively scrubs `ma_sec_*` Sentinel Tokens from all string values inside a JSON tree.

@@ -1,5 +1,8 @@
 //! Pre-reservation OCI image and Workspace preparation seam executed before VM budget admission.
 
+use std::backtrace::Backtrace;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -26,26 +29,22 @@ pub struct PreparedSandbox {
     pub workspace_prep_ms: u64,
 }
 
-/// Specific pre-reservation preparation failure phase.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PrepErrorKind {
-    /// OCI rootfs pull or conversion failed (`image_prep_failed`).
+#[derive(Debug)]
+enum PrepErrorKind {
     ImagePrep(String),
-    /// Host git mirror or ext4 workspace snapshot preparation failed (`workspace_prep_failed`).
     WorkspacePrep(String),
 }
 
 /// Failure returned when pre-reservation image or workspace preparation fails.
 ///
 /// Pre-reservation faults consume `max_infra_retries` without tripping VMM `spawn_breaker`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct PrepFailure {
-    /// Underlying prep failure phase and detail.
-    pub kind: PrepErrorKind,
-    /// Measured image prep duration before failure when available.
-    pub image_prep_ms: Option<u64>,
-    /// Measured workspace prep duration before failure when available.
-    pub workspace_prep_ms: Option<u64>,
+    kind: PrepErrorKind,
+    image_prep_ms: Option<u64>,
+    workspace_prep_ms: Option<u64>,
+    transient: bool,
+    backtrace: Backtrace,
 }
 
 impl PrepFailure {
@@ -56,6 +55,8 @@ impl PrepFailure {
             kind: PrepErrorKind::ImagePrep(detail.into()),
             image_prep_ms: Some(image_prep_ms),
             workspace_prep_ms: None,
+            transient: true,
+            backtrace: Backtrace::capture(),
         }
     }
 
@@ -70,7 +71,46 @@ impl PrepFailure {
             kind: PrepErrorKind::WorkspacePrep(detail.into()),
             image_prep_ms: Some(image_prep_ms),
             workspace_prep_ms: Some(workspace_prep_ms),
+            transient: true,
+            backtrace: Backtrace::capture(),
         }
+    }
+
+    /// Overrides whether this preparation failure is transient and eligible for infra retries.
+    #[must_use]
+    pub const fn with_transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
+        self
+    }
+
+    /// Returns `true` when OCI image preparation failed.
+    #[must_use]
+    pub const fn is_image_prep(&self) -> bool {
+        matches!(self.kind, PrepErrorKind::ImagePrep(_))
+    }
+
+    /// Returns `true` when host Workspace preparation failed.
+    #[must_use]
+    pub const fn is_workspace_prep(&self) -> bool {
+        matches!(self.kind, PrepErrorKind::WorkspacePrep(_))
+    }
+
+    /// Returns `true` when this failure is transient and eligible for pre-reservation retries.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        self.transient
+    }
+
+    /// Returns the measured image preparation duration before failure when available.
+    #[must_use]
+    pub const fn image_prep_ms(&self) -> Option<u64> {
+        self.image_prep_ms
+    }
+
+    /// Returns the measured workspace preparation duration before failure when available.
+    #[must_use]
+    pub const fn workspace_prep_ms(&self) -> Option<u64> {
+        self.workspace_prep_ms
     }
 
     /// Returns the canonical [`FailureClass`] for this preparation failure.
@@ -98,7 +138,24 @@ impl PrepFailure {
             PrepErrorKind::ImagePrep(msg) | PrepErrorKind::WorkspacePrep(msg) => msg,
         }
     }
+
+    /// Returns the captured backtrace for diagnostics.
+    #[must_use]
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
 }
+
+impl Display for PrepFailure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            PrepErrorKind::ImagePrep(msg) => write!(f, "image prep failed: {msg}"),
+            PrepErrorKind::WorkspacePrep(msg) => write!(f, "workspace prep failed: {msg}"),
+        }
+    }
+}
+
+impl Error for PrepFailure {}
 
 /// Pre-reservation preparer executed before reserving Sandbox RAM/vCPU/disk budgets (ADR-0005).
 #[async_trait]
