@@ -128,6 +128,8 @@ pub struct DaemonOptions {
     pub retry_backoff: Option<(Duration, Duration)>,
     /// Optional explicit [`OciImageCache`] wired directly into [`FlowRunner`] (used in OCI tests).
     pub oci_cache: Option<OciImageCache>,
+    /// Optional custom [`ResourceProbe`] (defaults to platform `MacosResourceProbe` / `CgroupResourceProbe`).
+    pub resource_probe: Option<Arc<dyn ResourceProbe>>,
 }
 
 impl Default for DaemonOptions {
@@ -139,6 +141,7 @@ impl Default for DaemonOptions {
             allow_insecure_http_git: false,
             retry_backoff: None,
             oci_cache: None,
+            resource_probe: None,
         }
     }
 }
@@ -149,6 +152,7 @@ impl Debug for DaemonOptions {
             .field("connectors", &self.connectors)
             .field("has_proxy_dialer", &self.proxy_dialer.is_some())
             .field("allow_insecure_http_git", &self.allow_insecure_http_git)
+            .field("has_resource_probe", &self.resource_probe.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -659,7 +663,9 @@ fn build_app_state(
         RollupStoreConfig::default(),
     )
     .context("failed opening time-partitioned SQLite telemetry rollup store")?;
-    let probe: Arc<dyn ResourceProbe> = if backend.name() == "vz" {
+    let probe: Arc<dyn ResourceProbe> = if let Some(custom_probe) = options.resource_probe {
+        custom_probe
+    } else if backend.name() == "vz" {
         Arc::new(MacosResourceProbe::new(&config.runtime_dir))
     } else {
         Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir))

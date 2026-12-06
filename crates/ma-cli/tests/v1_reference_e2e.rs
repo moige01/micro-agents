@@ -48,6 +48,7 @@ use ma_proxy::ca::SandboxCa;
 use ma_proxy::ssrf::OverrideDialer;
 use ma_vmm::fake::{FakeAsyncExecContext, FakeGuestScenario, FakeSandboxBackend};
 use ma_vmm::firecracker::{FirecrackerBackend, FirecrackerConfig};
+use ma_vmm::probe::FakeResourceProbe;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
@@ -734,6 +735,9 @@ impl ReferenceHarness {
                 proxy_upstream_tls: Some(upstream_tls),
                 allow_insecure_http_git: true,
                 retry_backoff: Some((Duration::from_millis(5), Duration::from_millis(10))),
+                resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                    16_384, 8, 100_000,
+                ))),
                 ..DaemonOptions::default()
             },
         )

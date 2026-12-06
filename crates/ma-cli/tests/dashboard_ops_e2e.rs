@@ -12,7 +12,7 @@ use ma_cli::server::dashboard::{
     embedded_dashboard_stats,
 };
 use ma_cli::server::runs::ARTIFACT_CSP;
-use ma_cli::server::start_daemon_with_env;
+use ma_cli::server::{DaemonOptions, start_daemon_with_options};
 use ma_core::config::{
     ListenersConfig, OperatorListenerConfig, OperatorRole, OperatorTokenConfig, RuntimeConfig,
 };
@@ -32,7 +32,7 @@ use ma_obs::service::{
 };
 use ma_proxy::audit::SqliteAuditStore;
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
-use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
+use ma_vmm::{FakeGuestScenario, FakeResourceProbe, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -257,9 +257,20 @@ async fn live_operator_http_verifies_cookie_auth_csrf_views_4_to_6_and_artifact_
         ..FakeGuestScenario::default()
     }));
 
-    let daemon = start_daemon_with_env(cfg, backend, false, &BTreeMap::new())
-        .await
-        .unwrap();
+    let daemon = start_daemon_with_options(
+        cfg,
+        backend,
+        false,
+        &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
     let op_base = format!("http://{}", daemon.operator_http_addr().unwrap());
     let client = reqwest::Client::new();
 
@@ -716,11 +727,17 @@ async fn historical_1m_and_1h_timeseries_rollups_persist_across_daemon_restart_w
     };
 
     // Boot #1: record lifecycle phase durations, failure-class counts, and LLM token/cost metrics
-    let daemon1 = start_daemon_with_env(
+    let daemon1 = start_daemon_with_options(
         make_cfg(),
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();
@@ -800,11 +817,17 @@ async fn historical_1m_and_1h_timeseries_rollups_persist_across_daemon_restart_w
     daemon1.shutdown().await.unwrap();
 
     // Boot #2: fresh daemon instance reading persisted weekly 1m & 1h SQLite shards
-    let daemon2 = start_daemon_with_env(
+    let daemon2 = start_daemon_with_options(
         make_cfg(),
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();

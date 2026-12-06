@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 concurrency:
@@ -22,8 +23,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1 # Keep in sync with rust-toolchain.toml
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
@@ -33,6 +35,24 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features
+
+  release-tag:
+    name: Verify Release Tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1 # Keep in sync with rust-toolchain.toml
+      - name: Verify tag matches workspace version and Cargo.lock
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSIONS="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)"
+          echo "Tag version: $TAG_VERSION"
+          echo "Workspace package versions: $PKG_VERSIONS"
+          test "$PKG_VERSIONS" = "$TAG_VERSION"
+          cargo metadata --locked --format-version 1 > /dev/null
 
   dashboard:
     name: Dashboard

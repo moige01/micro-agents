@@ -193,3 +193,69 @@ async fn invocation_audit_log_archives_redacted_jsonl_artifact_to_object_store()
     assert!(!text.contains("ma_sec_1234567890abcdef1234"));
     assert!(!text.contains("sk-ant-real-super-secret-value"));
 }
+
+#[tokio::test]
+async fn query_tolerates_uninitialized_shard_and_concurrent_first_flush() {
+    let tmp = TempDir::new().expect("tempdir");
+    let telemetry_dir = tmp.path().join("telemetry");
+    let store = Arc::new(SqliteAuditStore::open(&telemetry_dir).expect("open audit store"));
+
+    // Simulate a newly created empty shard file before DDL has committed.
+    let ts_empty = Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+    let empty_shard = telemetry_dir.join(weekly_shard_filename(ts_empty));
+    std::fs::File::create(&empty_shard).expect("create empty shard file");
+
+    let page = store
+        .query(AuditFilter::default())
+        .await
+        .expect("query must tolerate uninitialized shard without failing with no such table");
+    assert_eq!(page.items, Vec::<AuditEntry>::new());
+
+    // Now race concurrent queries against first-time creation and flush of multiple fresh shards.
+    let run_id = FlowRunId::new();
+    let inv_id = InvocationId::new();
+    let reader_store = Arc::clone(&store);
+    let reader_run = run_id.clone();
+    let reader = tokio::spawn(async move {
+        for _ in 0..50 {
+            reader_store
+                .query(AuditFilter {
+                    flow_run_id: Some(reader_run.clone()),
+                    limit: 50,
+                    ..AuditFilter::default()
+                })
+                .await
+                .expect("concurrent audit query must never fail during shard initialization");
+        }
+    });
+
+    for week_offset in 0_i64..4 {
+        let ts = Utc.with_ymd_and_hms(2026, 11, 1, 12, 0, 0).unwrap()
+            + chrono::Duration::weeks(week_offset);
+        store
+            .record(sample_entry(
+                ts,
+                &run_id,
+                &inv_id,
+                "api.anthropic.com",
+                "deny",
+                Some("sentinel_exfiltration"),
+            ))
+            .await
+            .expect("record entry");
+        store.flush().await.expect("flush shard");
+    }
+
+    reader.await.expect("reader task finished cleanly");
+    let final_page = store
+        .query(AuditFilter {
+            flow_run_id: Some(run_id),
+            decision: Some("deny".to_owned()),
+            limit: 50,
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("final query");
+    // Fan-out inspects the newest 2 shards: the empty 2026-W49 shard + 2026-W47 (1 row).
+    assert_eq!(final_page.items.len(), 1);
+}

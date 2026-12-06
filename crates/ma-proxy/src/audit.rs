@@ -442,7 +442,13 @@ fn flush_batch(
     Ok(())
 }
 
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
 fn open_shard_rw(path: &Path) -> Result<Connection, AuditError> {
+    if !path.exists() {
+        initialize_shard_atomically(path)?;
+    }
+
     let conn = Connection::open(path).map_err(|err| {
         AuditError::backend(format!(
             "failed opening audit shard '{}': {err}",
@@ -456,6 +462,45 @@ fn open_shard_rw(path: &Path) -> Result<Connection, AuditError> {
     conn.execute_batch(AUDIT_SCHEMA_SQL)
         .map_err(|err| AuditError::backend(format!("failed initializing audit schema: {err}")))?;
     Ok(conn)
+}
+
+/// Creates a brand-new weekly shard in a hidden temp file, applies DDL, and renames it into place
+/// so concurrent readers never observe an empty `audit_YYYY-Www.db` before `egress_audit` exists.
+fn initialize_shard_atomically(path: &Path) -> Result<(), AuditError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".tmp.{}.audit.db", Ulid::new()));
+
+    let init_res = (|| -> Result<(), AuditError> {
+        let conn = Connection::open(&tmp_path).map_err(|err| {
+            AuditError::backend(format!(
+                "failed creating temporary audit shard '{}': {err}",
+                tmp_path.display()
+            ))
+        })?;
+        conn.execute_batch(AUDIT_SCHEMA_SQL).map_err(|err| {
+            AuditError::backend(format!(
+                "failed initializing temporary audit shard schema: {err}"
+            ))
+        })?;
+        drop(conn);
+
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            if path.exists() {
+                let _ = fs::remove_file(&tmp_path);
+            } else {
+                return Err(AuditError::backend(format!(
+                    "failed publishing audit shard '{}': {err}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    })();
+
+    if init_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    init_res
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +644,12 @@ fn query_single_shard(
             path.display()
         ))
     })?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(|err| {
+        AuditError::backend(format!(
+            "failed configuring busy_timeout on audit shard '{}': {err}",
+            path.display()
+        ))
+    })?;
 
     let mut sql = String::from(
         "SELECT id, timestamp, flow_run_id, invocation_id, host, port, method, decision, reason, bytes_sent, bytes_received \
@@ -631,9 +682,15 @@ fn query_single_shard(
     sql.push_str(" ORDER BY timestamp DESC, id DESC LIMIT ?");
     params_vec.push(rusqlite::types::Value::Integer(per_shard_limit));
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|err| AuditError::backend(format!("failed preparing audit query: {err}")))?;
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(stmt) => stmt,
+        Err(err) if err.to_string().contains("no such table: egress_audit") => return Ok(()),
+        Err(err) => {
+            return Err(AuditError::backend(format!(
+                "failed preparing audit query: {err}"
+            )));
+        }
+    };
     let mapped = stmt
         .query_map(
             rusqlite::params_from_iter(params_vec.iter()),

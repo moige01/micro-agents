@@ -5,7 +5,7 @@ use chrono::Utc;
 use http::StatusCode;
 use ma_cli::cli::run_cli_with_exit;
 use ma_cli::server::auth::hash_bearer_token;
-use ma_cli::server::start_daemon_with_env;
+use ma_cli::server::{DaemonOptions, start_daemon_with_options};
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
     OperatorTokenConfig, RuntimeConfig,
@@ -16,7 +16,7 @@ use ma_obs::logs::{LogIngestOptions, ingest_port_5004_stream};
 use ma_obs::service::{ALERT_SENTINEL_EXFILTRATION, ALERT_SPAWN_BREAKER_OPEN};
 use ma_proto::{LogFrame, LogStreamKind, MAX_LOG_FRAME_LEN, write_frame_limited_async};
 use ma_store::LocalFsObjectStore;
-use ma_vmm::FakeSandboxBackend;
+use ma_vmm::{FakeResourceProbe, FakeSandboxBackend};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -54,11 +54,17 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_daemon_with_options(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();
@@ -294,11 +300,17 @@ async fn alerts_cli_reports_semantic_exit_codes_and_logs_cli_renders_sse_lag_not
         runtime_dir: tmp.path().join("runtime"),
         ..RuntimeConfig::default()
     };
-    let daemon = start_daemon_with_env(
+    let daemon = start_daemon_with_options(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();
