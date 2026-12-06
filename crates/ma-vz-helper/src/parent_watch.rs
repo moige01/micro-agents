@@ -199,7 +199,7 @@ pub mod macos {
                 libc::c_int::try_from(changes.len()).unwrap_or(2),
                 ptr::null_mut(),
                 0,
-                &zero_timeout,
+                &raw const zero_timeout,
             )
         };
         if reg < 0 {

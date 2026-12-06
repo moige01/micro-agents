@@ -207,6 +207,10 @@ mod macos_rusage {
 
     /// Exact ABI layout of macOS `struct rusage_info_v6` from `<sys/resource.h>`.
     #[repr(C)]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "matches Apple <sys/resource.h> struct rusage_info_v6 field names"
+    )]
     struct RusageInfoV6 {
         ri_uuid: [u8; 16],
         ri_user_time: u64,
@@ -273,7 +277,7 @@ mod macos_rusage {
         *TIMEBASE.get_or_init(|| {
             let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
             // SAFETY: `mach_timebase_info` populates a stack-allocated POD struct.
-            let rc = unsafe { mach_timebase_info(&mut info) };
+            let rc = unsafe { mach_timebase_info(&raw mut info) };
             if rc == 0 && info.denom > 0 {
                 (info.numer, info.denom)
             } else {

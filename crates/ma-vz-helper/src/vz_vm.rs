@@ -154,7 +154,11 @@ mod macos_vz {
     }
 
     #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
     #[link(name = "Virtualization", kind = "framework")]
+    unsafe extern "C" {}
+
     #[link(name = "objc")]
     unsafe extern "C" {
         fn objc_getClass(name: *const c_char) -> Class;
@@ -225,8 +229,8 @@ mod macos_vz {
     extern "C" fn completion_copy(dst: *mut c_void, src: *const c_void) {
         // SAFETY: `_Block_copy` passes valid aligned `CompletionBlock` pointers for `dst` and `src`.
         unsafe {
-            let src_blk = &*(src as *const CompletionBlock);
-            let dst_blk = &mut *(dst as *mut CompletionBlock);
+            let src_blk = &*src.cast::<CompletionBlock>();
+            let dst_blk = &mut *dst.cast::<CompletionBlock>();
             if !src_blk.state.is_null() {
                 Arc::increment_strong_count(src_blk.state);
                 dst_blk.state = src_blk.state;
@@ -238,7 +242,7 @@ mod macos_vz {
         // SAFETY: `_Block_release` invokes `dispose_helper` exactly once when the heap block's
         // retain count reaches zero; `state` holds the strong `Arc` ref acquired in `completion_copy`.
         unsafe {
-            let blk = &mut *(block as *mut CompletionBlock);
+            let blk = &mut *block.cast::<CompletionBlock>();
             if !blk.state.is_null() {
                 let raw = blk.state;
                 blk.state = ptr::null();
@@ -282,7 +286,7 @@ mod macos_vz {
             flags: BLOCK_HAS_COPY_DISPOSE,
             reserved: 0,
             invoke: completion_invoke,
-            descriptor: &COMPLETION_BLOCK_DESCRIPTOR,
+            descriptor: &raw const COMPLETION_BLOCK_DESCRIPTOR,
             state: Arc::as_ptr(slot),
         };
         // SAFETY: `_Block_copy` copies `stack_block` to the heap and invokes `completion_copy`,
@@ -309,9 +313,7 @@ mod macos_vz {
         let mut ctx_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: `maCtx` ivar is registered on `MaVsockListenerDelegate` and holds an owned
         // `*mut VsockDelegateContext` freed only in `delegate_dealloc`.
-        unsafe {
-            object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &mut ctx_ptr);
-        }
+        unsafe { object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &raw mut ctx_ptr) };
         if ctx_ptr.is_null() {
             return NO;
         }
@@ -348,7 +350,7 @@ mod macos_vz {
         // Clearing and dropping the owned `Box<VsockDelegateContext>` here guarantees `maCtx`
         // can never outlive or be freed before the last callback on `self_obj`.
         unsafe {
-            object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &mut ctx_ptr);
+            object_getInstanceVariable(self_obj, c"maCtx".as_ptr(), &raw mut ctx_ptr);
             object_setInstanceVariable(self_obj, c"maCtx".as_ptr(), ptr::null_mut());
             if !ctx_ptr.is_null() {
                 drop(Box::from_raw(ctx_ptr.cast::<VsockDelegateContext>()));
@@ -358,7 +360,7 @@ mod macos_vz {
                 receiver: self_obj,
                 super_class: ns_object,
             };
-            objc_msgSendSuper(&mut sup, sel(c"dealloc"));
+            objc_msgSendSuper(&raw mut sup, sel(c"dealloc"));
         }
     }
 
@@ -541,9 +543,9 @@ mod macos_vz {
     }
 
     unsafe fn ns_file_url(path: &Path) -> Result<Id, VzHelperError> {
-        let s = ns_string(&path.to_string_lossy())?;
-        // SAFETY: `NSURL fileURLWithPath:` accepts a valid `NSString*`.
+        // SAFETY: `ns_string` and `NSURL fileURLWithPath:` accept valid UTF-8 and `NSString*`.
         unsafe {
+            let s = ns_string(&path.to_string_lossy())?;
             let ns_url_cls = cls(c"NSURL")?;
             Ok(msg_send_1_id(ns_url_cls, sel(c"fileURLWithPath:"), s))
         }
@@ -607,7 +609,7 @@ mod macos_vz {
         unsafe {
             let c = &*(ctx as *const DispatchStopCtx);
             let mut err: Id = ptr::null_mut();
-            let _ = msg_send_1_bool_err(c.vm, sel(c"requestStopWithError:"), &mut err);
+            let _ = msg_send_1_bool_err(c.vm, sel(c"requestStopWithError:"), &raw mut err);
             msg_send_1_void_id(c.vm, sel(c"stopWithCompletionHandler:"), c.heap_block);
         }
     }
@@ -622,7 +624,7 @@ mod macos_vz {
         // Reading `-[VZVirtualMachine state]` on the VM's serial dispatch queue satisfies Apple's
         // Virtualization.framework thread-confinement contract.
         unsafe {
-            let c = &mut *(ctx as *mut DispatchStateCtx);
+            let c = &mut *ctx.cast::<DispatchStateCtx>();
             c.state = msg_send_0_usize(c.vm, sel(c"state"));
         }
     }
@@ -649,29 +651,60 @@ mod macos_vz {
         }
     }
 
+    fn read_vm_state_sync(vm: Id, queue: DispatchQueue) -> usize {
+        let mut ctx = DispatchStateCtx { vm, state: 0 };
+        // SAFETY: Both `vm` and `queue` outlive `poll_stopped` (awaited inside `run_macos_vm`
+        // before `dispatch_detach_and_release_vm` and `dispatch_release`).
+        unsafe {
+            dispatch_sync_f(
+                queue,
+                std::ptr::addr_of_mut!(ctx).cast(),
+                dispatch_read_vm_state,
+            );
+            ctx.state
+        }
+    }
+
     /// Queries `VZVirtualMachine.state` synchronously on the VM's serial dispatch queue without
     /// blocking Tokio worker threads.
     async fn query_vm_state(vm: Id, queue: DispatchQueue) -> usize {
         let vm_addr = vm as usize;
         let queue_addr = queue as usize;
         tokio::task::spawn_blocking(move || {
-            let mut ctx = DispatchStateCtx {
-                vm: vm_addr as Id,
-                state: 0,
-            };
-            // SAFETY: Both `vm` and `queue` outlive `poll_stopped` (awaited inside `run_macos_vm`
-            // before `dispatch_detach_and_release_vm` and `dispatch_release`).
-            unsafe {
-                dispatch_sync_f(
-                    queue_addr as DispatchQueue,
-                    std::ptr::addr_of_mut!(ctx).cast(),
-                    dispatch_read_vm_state,
-                );
-            }
-            ctx.state
+            read_vm_state_sync(vm_addr as Id, queue_addr as DispatchQueue)
         })
         .await
         .unwrap_or(3)
+    }
+
+    fn dispatch_start_with_slot(vm: Id, queue: DispatchQueue, slot: &Arc<CompletionTxSlot>) {
+        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `slot`,
+        // dispatches `startWithCompletionHandler:` on the VM serial queue, then releases our ref.
+        unsafe {
+            let heap_block = alloc_heap_completion_block(slot);
+            let mut start_ctx = DispatchStartCtx { vm, heap_block };
+            dispatch_sync_f(
+                queue,
+                std::ptr::addr_of_mut!(start_ctx).cast(),
+                dispatch_start_vm,
+            );
+            _Block_release(heap_block);
+        }
+    }
+
+    fn dispatch_stop_with_slot(vm: Id, queue: DispatchQueue, slot: &Arc<CompletionTxSlot>) {
+        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `slot`,
+        // dispatches `stopWithCompletionHandler:` on the VM serial queue, then releases our ref.
+        unsafe {
+            let heap_block = alloc_heap_completion_block(slot);
+            let mut stop_ctx = DispatchStopCtx { vm, heap_block };
+            dispatch_sync_f(
+                queue,
+                std::ptr::addr_of_mut!(stop_ctx).cast(),
+                dispatch_stop_vm,
+            );
+            _Block_release(heap_block);
+        }
     }
 
     fn detach_listeners_and_release(virtio_sock: Id, vm: Id, queue: DispatchQueue) {
@@ -688,29 +721,12 @@ mod macos_vz {
         }
     }
 
-    pub(super) async fn run_macos_vm(
-        plan: VzMachinePlan,
-        spec: VzHelperSpec,
-        parent_watch: Option<ParentWatchHandle>,
-    ) -> Result<(), VzHelperError> {
-        let router = VsockBridgeRouter::new(spec.vsock_ports)?;
-        let runtime_handle = tokio::runtime::Handle::current();
-
-        // Keep console log file open for the duration of the VM when configured.
-        let _console_file = if let Some(path) = &plan.console_log_path {
-            Some(
-                OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(path)?,
-            )
-        } else {
-            None
-        };
-
-        // SAFETY: Constructs and validates Virtualization.framework Objective-C objects on macOS.
-        let (vm, virtio_sock, queue) = unsafe {
+    unsafe fn build_vm_configuration(
+        plan: &VzMachinePlan,
+        console_file: Option<&std::fs::File>,
+    ) -> Result<Id, VzHelperError> {
+        // SAFETY: Constructs and validates Virtualization.framework Objective-C configuration objects.
+        unsafe {
             let boot_cls = cls(c"VZLinuxBootLoader")?;
             let kernel_url = ns_file_url(&plan.kernel_image_path)?;
             let boot_alloc = msg_send_0_id(boot_cls, sel(c"alloc"));
@@ -736,7 +752,7 @@ mod macos_vz {
                     sel(c"initWithURL:readOnly:error:"),
                     url,
                     if disk.read_only { YES } else { NO },
-                    &mut err,
+                    &raw mut err,
                 );
                 if attachment.is_null() {
                     return Err(VzHelperError::vm(format!(
@@ -780,35 +796,13 @@ mod macos_vz {
             msg_send_1_void_id(vm_cfg, sel(c"setEntropyDevices:"), entropy_array);
             msg_send_1_void_id(vm_cfg, sel(c"setNetworkDevices:"), empty_network_array);
 
-            // Optional virtio-console serial output to console.log
-            if let Some(ref console_file) = _console_file {
-                let ns_fh_cls = cls(c"NSFileHandle")?;
-                let fh_alloc = msg_send_0_id(ns_fh_cls, sel(c"alloc"));
-                let f: extern "C" fn(Id, Sel, libc::c_int, Bool) -> Id =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let write_fh = f(
-                    fh_alloc,
-                    sel(c"initWithFileDescriptor:closeOnDealloc:"),
-                    console_file.as_raw_fd(),
-                    NO,
-                );
-                let serial_attach_cls = cls(c"VZFileHandleSerialPortAttachment")?;
-                let serial_attach = msg_send_2_id_id(
-                    msg_send_0_id(serial_attach_cls, sel(c"alloc")),
-                    sel(c"initWithFileHandleForReading:fileHandleForWriting:"),
-                    ptr::null_mut(),
-                    write_fh,
-                );
-                let serial_port_cls = cls(c"VZVirtioConsoleDeviceSerialPortConfiguration")?;
-                let serial_port =
-                    msg_send_0_id(msg_send_0_id(serial_port_cls, sel(c"alloc")), sel(c"init"));
-                msg_send_1_void_id(serial_port, sel(c"setAttachment:"), serial_attach);
-                let serial_array = ns_array_from_slice(&[serial_port])?;
-                msg_send_1_void_id(vm_cfg, sel(c"setSerialPorts:"), serial_array);
+            if let Some(file) = console_file {
+                attach_serial_console(vm_cfg, file)?;
             }
 
             let mut validate_err: Id = ptr::null_mut();
-            let valid = msg_send_1_bool_err(vm_cfg, sel(c"validateWithError:"), &mut validate_err);
+            let valid =
+                msg_send_1_bool_err(vm_cfg, sel(c"validateWithError:"), &raw mut validate_err);
             if valid == NO {
                 return Err(VzHelperError::vm(format!(
                     "VZVirtualMachineConfiguration validation failed: {}",
@@ -816,6 +810,50 @@ mod macos_vz {
                 )));
             }
 
+            Ok(vm_cfg)
+        }
+    }
+
+    unsafe fn attach_serial_console(
+        vm_cfg: Id,
+        console_file: &std::fs::File,
+    ) -> Result<(), VzHelperError> {
+        // SAFETY: Attaches an `NSFileHandle` backed by `console_file` to `vm_cfg`'s serial ports.
+        unsafe {
+            let ns_fh_cls = cls(c"NSFileHandle")?;
+            let fh_alloc = msg_send_0_id(ns_fh_cls, sel(c"alloc"));
+            let f: extern "C" fn(Id, Sel, libc::c_int, Bool) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let write_fh = f(
+                fh_alloc,
+                sel(c"initWithFileDescriptor:closeOnDealloc:"),
+                console_file.as_raw_fd(),
+                NO,
+            );
+            let serial_attach_cls = cls(c"VZFileHandleSerialPortAttachment")?;
+            let serial_attach = msg_send_2_id_id(
+                msg_send_0_id(serial_attach_cls, sel(c"alloc")),
+                sel(c"initWithFileHandleForReading:fileHandleForWriting:"),
+                ptr::null_mut(),
+                write_fh,
+            );
+            let serial_port_cls = cls(c"VZVirtioConsoleDeviceSerialPortConfiguration")?;
+            let serial_port =
+                msg_send_0_id(msg_send_0_id(serial_port_cls, sel(c"alloc")), sel(c"init"));
+            msg_send_1_void_id(serial_port, sel(c"setAttachment:"), serial_attach);
+            let serial_array = ns_array_from_slice(&[serial_port])?;
+            msg_send_1_void_id(vm_cfg, sel(c"setSerialPorts:"), serial_array);
+            Ok(())
+        }
+    }
+
+    unsafe fn create_vm_with_vsock_listeners(
+        vm_cfg: Id,
+        router: &VsockBridgeRouter,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<(Id, Id, DispatchQueue), VzHelperError> {
+        // SAFETY: Instantiates `VZVirtualMachine` on a serial dispatch queue and registers vsock listeners.
+        unsafe {
             let queue = dispatch_queue_create(c"dev.micro-agents.vz-vm".as_ptr(), ptr::null());
             let vm_cls = cls(c"VZVirtualMachine")?;
             let vm_alloc = msg_send_0_id(vm_cls, sel(c"alloc"));
@@ -871,27 +909,44 @@ mod macos_vz {
                 msg_send_0_void(listener, sel(c"release"));
             }
 
-            (vm, virtio_sock, queue)
+            Ok((vm, virtio_sock, queue))
+        }
+    }
+
+    pub(super) async fn run_macos_vm(
+        plan: VzMachinePlan,
+        spec: VzHelperSpec,
+        parent_watch: Option<ParentWatchHandle>,
+    ) -> Result<(), VzHelperError> {
+        let router = VsockBridgeRouter::new(spec.vsock_ports)?;
+        let runtime_handle = tokio::runtime::Handle::current();
+
+        // Keep console log file open for the duration of the VM when configured.
+        let console_file = if let Some(path) = &plan.console_log_path {
+            Some(
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)?,
+            )
+        } else {
+            None
+        };
+
+        // SAFETY: Constructs and validates Virtualization.framework Objective-C objects on macOS.
+        let (vm, virtio_sock, queue) = unsafe {
+            let vm_cfg = build_vm_configuration(&plan, console_file.as_ref())?;
+            create_vm_with_vsock_listeners(vm_cfg, &router, &runtime_handle)?
         };
 
         // Start VM on its serial dispatch queue with a heap-copied completion block.
         let (start_slot, start_rx) = completion_state::channel();
-        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `start_slot`,
-        // dispatches `startWithCompletionHandler:` on the VM serial queue, then releases our ref.
-        unsafe {
-            let heap_block = alloc_heap_completion_block(&start_slot);
-            let mut start_ctx = DispatchStartCtx { vm, heap_block };
-            dispatch_sync_f(
-                queue,
-                std::ptr::addr_of_mut!(start_ctx).cast(),
-                dispatch_start_vm,
-            );
-            _Block_release(heap_block);
-        }
+        dispatch_start_with_slot(vm, queue, &start_slot);
 
         let start_result = start_rx
             .await
-            .map_err(|_| VzHelperError::vm("VZVirtualMachine start completion dropped"))?;
+            .map_err(|_closed| VzHelperError::vm("VZVirtualMachine start completion dropped"))?;
         if let Err(err_msg) = start_result {
             detach_listeners_and_release(virtio_sock, vm, queue);
             return Err(VzHelperError::vm(format!(
@@ -937,21 +992,11 @@ mod macos_vz {
         // Request clean stop + forced stop completion using a heap-copied completion block so
         // returning after the 3s timeout can NEVER cause UAF if ObjC invokes the handler later.
         let (stop_slot, stop_rx) = completion_state::channel();
-        // SAFETY: Allocates an Objective-C heap block owning an `Arc` clone of `stop_slot`,
-        // dispatches `stopWithCompletionHandler:` on the VM serial queue, then releases our ref.
-        unsafe {
-            let heap_block = alloc_heap_completion_block(&stop_slot);
-            let mut stop_ctx = DispatchStopCtx { vm, heap_block };
-            dispatch_sync_f(
-                queue,
-                std::ptr::addr_of_mut!(stop_ctx).cast(),
-                dispatch_stop_vm,
-            );
-            _Block_release(heap_block);
-        }
+        dispatch_stop_with_slot(vm, queue, &stop_slot);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stop_rx).await;
 
         detach_listeners_and_release(virtio_sock, vm, queue);
+        drop(console_file);
         Ok(())
     }
 }

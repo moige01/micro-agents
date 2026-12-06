@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ma_vz_helper::vz_vm::{VzMachinePlan, run_vm};
+use ma_vz_helper::vz_vm::VzMachinePlan;
 use ma_vz_helper::{ALL_VSOCK_PORTS, DEFAULT_VZ_BOOT_ARGS, DiskSlot, VsockEndpoint, VzHelperSpec};
 
 fn valid_spec(workspace: Option<PathBuf>) -> VzHelperSpec {
@@ -59,7 +59,7 @@ async fn vz_machine_plan_configures_block_only_zero_virtio_net_vm_and_rejects_no
 
     #[cfg(not(target_os = "macos"))]
     {
-        let err = run_vm(spec, None).await.unwrap_err();
+        let err = ma_vz_helper::vz_vm::run_vm(spec, None).await.unwrap_err();
         assert!(err.is_unsupported());
     }
 }

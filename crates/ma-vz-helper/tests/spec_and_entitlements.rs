@@ -112,4 +112,12 @@ fn generates_and_validates_apple_virtualization_entitlements_plist() {
             .unwrap_err();
         assert!(err.is_unsupported());
     }
+    #[cfg(target_os = "macos")]
+    {
+        let err = verify_codesign_entitlements(Path::new(
+            "/nonexistent/micro-agents-vz-helper-test-binary",
+        ))
+        .unwrap_err();
+        assert!(err.is_entitlement());
+    }
 }
