@@ -165,12 +165,9 @@ impl SandboxBackend for FirecrackerBackend {
     async fn reap_orphans(&self, runtime_dir: &Path) -> Result<u32, VmmError> {
         let mut reaped: u32 = 0;
 
-        #[cfg(target_os = "linux")]
-        {
-            reaped = reaped.saturating_add(linux_backend::reap_stale_cgroups(
-                self.config.cgroup_root.as_deref(),
-            ));
-        }
+        reaped = reaped.saturating_add(reap_stale_cgroups_platform(
+            self.config.cgroup_root.as_deref(),
+        ));
 
         let sandboxes_dir = runtime_dir.join("sandboxes");
         let Ok(entries) = fs::read_dir(&sandboxes_dir) else {
@@ -194,11 +191,23 @@ impl SandboxBackend for FirecrackerBackend {
     }
 }
 
+fn reap_stale_cgroups_platform(cgroup_root: Option<&Path>) -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        linux_backend::reap_stale_cgroups(cgroup_root)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cgroup_root;
+        0
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_backend {
     use std::collections::BTreeMap;
     use std::fs::{self, File, OpenOptions};
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::Arc;
@@ -237,6 +246,10 @@ mod linux_backend {
         cgroup: Option<CgroupLeaf>,
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates Firecracker scratch creation, 5-port vsock pre-bind, cgroup leaf enrollment, spawn, and API boot plan"
+    )]
     pub(super) async fn spawn_firecracker(
         config: &FirecrackerConfig,
         spec: SandboxSpec,
@@ -251,6 +264,17 @@ mod linux_backend {
         if let Some(ws) = &spec.workspace_block_path {
             ensure_file_exists(ws, "Workspace ext4 block image")?;
         }
+
+        tracing::info!(
+            sandbox_id = %spec.sandbox_id,
+            invocation_id = %spec.invocation_id,
+            agent = %spec.agent_name,
+            vcpus = spec.vcpus,
+            memory_mib = spec.memory_mib,
+            scratch_disk_mib = spec.scratch_disk_mib,
+            cgroup_root = ?config.cgroup_root,
+            "spawning Firecracker sandbox"
+        );
 
         fs::create_dir_all(&spec.sandbox_dir).map_err(|err| {
             VmmError::backend(format!(
@@ -298,7 +322,15 @@ mod linux_backend {
             let mem_max =
                 compute_cgroup_memory_max_bytes(spec.memory_mib, config.vmm_memory_overhead_mib);
             match CgroupLeaf::create(cg_root, &spec.sandbox_id, mem_max) {
-                Ok(leaf) => Some(leaf),
+                Ok(leaf) => {
+                    tracing::debug!(
+                        sandbox_id = %spec.sandbox_id,
+                        cgroup_leaf = %leaf.path().display(),
+                        memory_max_bytes = mem_max,
+                        "created delegated cgroup v2 leaf for sandbox"
+                    );
+                    Some(leaf)
+                }
                 Err(err) => {
                     tracing::warn!(
                         sandbox_id = %spec.sandbox_id,
@@ -333,9 +365,7 @@ mod linux_backend {
             .kill_on_drop(true);
 
         // SAFETY: `pre_exec_set_pdeathsig_sigkill` invokes only async-signal-safe `prctl`/`getppid`/`_exit`.
-        unsafe {
-            cmd.pre_exec(move || pre_exec_set_pdeathsig_sigkill(parent_pid));
-        }
+        unsafe { cmd.pre_exec(move || pre_exec_set_pdeathsig_sigkill(parent_pid)) };
 
         let mut child = cmd.spawn().map_err(|err| {
             VmmError::backend(format!(
@@ -344,13 +374,27 @@ mod linux_backend {
             ))
         })?;
         let pid = child.id();
+        tracing::debug!(
+            sandbox_id = %spec.sandbox_id,
+            program = %launch.program.display(),
+            args = ?launch.args,
+            pid = ?pid,
+            "launched Firecracker process"
+        );
 
         if let Some(raw_pid) = pid {
             let _ = fs::write(spec.sandbox_dir.join(PID_FILE_NAME), raw_pid.to_string());
-            if let Some(leaf) = &cgroup
-                && let Err(err) = leaf.add_pid(raw_pid)
-            {
-                tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
+            if let Some(leaf) = &cgroup {
+                if let Err(err) = leaf.add_pid(raw_pid) {
+                    tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
+                } else {
+                    tracing::debug!(
+                        sandbox_id = %spec.sandbox_id,
+                        pid = raw_pid,
+                        cgroup_leaf = %leaf.path().display(),
+                        "enrolled Firecracker PID into cgroup v2 leaf"
+                    );
+                }
             }
         }
 
@@ -360,6 +404,11 @@ mod linux_backend {
             config.api_socket_timeout,
         )
         .await?;
+        tracing::debug!(
+            sandbox_id = %spec.sandbox_id,
+            api_sock = %launch.effective_api_sock.display(),
+            "Firecracker API socket ready"
+        );
 
         let plan = build_vm_boot_plan(&VmPlanInput {
             vcpus: spec.vcpus,
@@ -384,8 +433,19 @@ mod linux_backend {
             })?;
 
         for call in &plan {
+            tracing::trace!(
+                sandbox_id = %spec.sandbox_id,
+                api_path = %call.path,
+                body = %call.body_json,
+                "sending Firecracker configuration PUT"
+            );
             send_put_json_async(&mut api_stream, &call.path, &call.body_json).await?;
         }
+        tracing::debug!(
+            sandbox_id = %spec.sandbox_id,
+            api_calls = plan.len(),
+            "Firecracker microVM boot plan applied"
+        );
 
         Ok(Box::new(FirecrackerSandboxHandle {
             id: spec.sandbox_id,
@@ -419,6 +479,7 @@ mod linux_backend {
                     "failed accepting Guest-to-Host stream on port {port}: {err}"
                 ))
             })?;
+            tracing::trace!(sandbox_id = %self.id, port, "accepted Guest-to-Host vsock connection");
             Ok(Box::new(stream))
         }
 
@@ -512,6 +573,11 @@ mod linux_backend {
                     ))
                 })?;
             }
+            tracing::debug!(
+                sandbox_id = %self.id,
+                sandbox_dir = %self.sandbox_dir.display(),
+                "destroyed Firecracker sandbox resources"
+            );
             Ok(())
         }
     }

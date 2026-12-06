@@ -493,6 +493,7 @@ impl SandboxScheduler {
 
         match enqueue_res {
             EnqueueOutcome::RejectedCapacity { queued_depth } => {
+                tracing::warn!(invocation_id = %req.execution.invocation_id, flow = %req.flow_name, queued_depth, "scheduler rejected invocation at capacity");
                 let _ = self
                     .inner
                     .state_store
@@ -540,6 +541,7 @@ impl SandboxScheduler {
         }
 
         let inv_id = req.execution.invocation_id.clone();
+        tracing::debug!(invocation_id = %inv_id, flow = %req.flow_name, priority = ?req.priority, "scheduler enqueued invocation");
         let cancel = CancelSignal::new();
         let (tx, rx) = oneshot::channel();
 

@@ -4,19 +4,17 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let default_level = if std::env::args().any(|arg| arg == "dev") {
-        "info"
-    } else {
-        "warn"
-    };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level)),
-        )
-        .compact()
-        .with_writer(std::io::stderr)
-        .try_init();
+    let is_dev_subcommand = std::env::args().skip(1).any(|arg| arg == "dev");
+    if !is_dev_subcommand {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .compact()
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
 
     match ma_cli::cli::run_cli_with_exit(std::env::args_os()).await {
         Ok(output) => {

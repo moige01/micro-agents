@@ -129,7 +129,8 @@ impl Read for LinuxVsockStream {
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
-            usize::try_from(n).map_err(|_| io::Error::other("negative read length"))
+            usize::try_from(n)
+                .map_err(|err| io::Error::other(format!("negative read length: {err}")))
         }
     }
 }
@@ -150,7 +151,8 @@ impl Write for LinuxVsockStream {
         if n < 0 {
             Err(io::Error::last_os_error())
         } else {
-            usize::try_from(n).map_err(|_| io::Error::other("negative write length"))
+            usize::try_from(n)
+                .map_err(|err| io::Error::other(format!("negative write length: {err}")))
         }
     }
 
@@ -181,7 +183,7 @@ impl HostStream for LinuxVsockStream {
 #[cfg(target_os = "linux")]
 impl HostTransport for LinuxVsockTransport {
     fn connect_port(&self, port: u32) -> Result<Box<dyn HostStream>, SupervisorError> {
-        use std::mem::{size_of, zeroed};
+        use std::mem::zeroed;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::thread;
         use std::time::Duration;

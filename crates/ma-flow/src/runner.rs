@@ -581,6 +581,13 @@ impl FlowRunner {
             finished_at: None,
         };
         self.state.insert_flow_run(run.clone()).await?;
+        tracing::info!(
+            flow_run_id = %run.id,
+            flow = %run.flow_name,
+            bundle_digest = %run.bundle_digest,
+            trigger_event_id = ?run.trigger_event_id,
+            "started flow run"
+        );
 
         self.execute_persisted_run(bundle, run, event).await
     }
@@ -621,6 +628,27 @@ impl FlowRunner {
         }
 
         self.coordinator.unregister_run(&run_id);
+        match &result {
+            Ok(outcome) => {
+                tracing::info!(
+                    flow_run_id = %outcome.flow_run.id,
+                    flow = %outcome.flow_run.flow_name,
+                    status = ?outcome.flow_run.status,
+                    invocations = outcome.invocations.len(),
+                    artifacts = outcome.artifacts.len(),
+                    failure_code = ?outcome.flow_run.failure_code,
+                    "completed flow run"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    flow_run_id = %run_id,
+                    flow = %flow.name,
+                    %err,
+                    "flow run exited with error"
+                );
+            }
+        }
         result
     }
 
@@ -638,6 +666,12 @@ impl FlowRunner {
         };
 
         self.coordinator.cancel_run(id, CancelReason::UserCancelled);
+        tracing::info!(
+            flow_run_id = %id,
+            flow = %existing.flow_name,
+            prior_status = ?existing.status,
+            "cancelling flow run"
+        );
 
         if existing.status == FlowRunStatus::Cancelled {
             return Ok(existing);

@@ -3,20 +3,28 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ma_core::config::RuntimeConfig;
-use ma_core::ids::{InvocationId, SandboxId};
-use ma_core::traits::{SandboxBackend, SandboxSpec};
+#[cfg(not(target_os = "linux"))]
+use ma_core::ids::InvocationId;
+use ma_core::ids::SandboxId;
+use ma_core::traits::SandboxBackend;
+#[cfg(not(target_os = "linux"))]
+use ma_core::traits::SandboxSpec;
+#[cfg(not(target_os = "linux"))]
 use ma_proto::WorkspaceMode;
 use ma_vmm::firecracker::backend::{
     ALL_VSOCK_PORTS, FirecrackerBackend, FirecrackerConfig, resolve_rootfs_image_path,
     vsock_port_socket_path,
 };
 use ma_vmm::firecracker::isolation::{
-    IsolationMode, JailerConfig, build_direct_launch_spec, build_jailer_launch_spec,
-    format_kvm_error_message, sanitize_jailer_id,
+    IsolationMode, JailerConfig, PINNED_FIRECRACKER_VERSION, build_direct_launch_spec,
+    build_jailer_launch_spec, format_kvm_error_message, sanitize_jailer_id,
 };
 
 #[test]
-fn builds_direct_and_jailer_launch_specs_with_seccomp_level_2_and_valid_id() {
+fn builds_direct_and_jailer_launch_specs_for_pinned_firecracker_v1_10_1_without_removed_seccomp_level_flag()
+ {
+    assert_eq!(PINNED_FIRECRACKER_VERSION, "v1.10.1");
+
     let sbx = SandboxId::new();
     let fc_bin = Path::new("/var/lib/micro-agents/assets/firecracker");
     let api_sock = Path::new("/var/lib/micro-agents/sandboxes/sbx/firecracker.sock");
@@ -24,10 +32,14 @@ fn builds_direct_and_jailer_launch_specs_with_seccomp_level_2_and_valid_id() {
     let direct = build_direct_launch_spec(fc_bin, &sbx, api_sock);
     assert_eq!(direct.program, fc_bin);
     assert!(
-        direct
-            .args
-            .windows(2)
-            .any(|w| w == ["--seccomp-level", "2"])
+        !direct.args.iter().any(|arg| arg == "--seccomp-level"),
+        "Firecracker v1.10.1 rejects removed --seccomp-level flag: {:?}",
+        direct.args
+    );
+    assert!(
+        !direct.args.iter().any(|arg| arg == "--no-seccomp"),
+        "default strict seccomp must remain enabled: {:?}",
+        direct.args
     );
     assert!(
         direct
@@ -72,10 +84,12 @@ fn builds_direct_and_jailer_launch_specs_with_seccomp_level_2_and_valid_id() {
     );
     assert!(jailed.args.windows(2).any(|w| w == ["--numa-node", "0"]));
     assert!(
-        jailed
+        !jailed
             .args
-            .windows(2)
-            .any(|w| w == ["--seccomp-level", "2"])
+            .iter()
+            .any(|arg| arg == "--seccomp-level" || arg == "--no-seccomp" || arg == "--"),
+        "Firecracker v1.10.1 jailer launch must not forward removed --seccomp-level: {:?}",
+        jailed.args
     );
     assert!(jailed.chroot_root.is_some());
 }

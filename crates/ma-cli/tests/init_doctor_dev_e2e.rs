@@ -5,10 +5,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::get;
-use ma_cli::cli::context::OutputStyle;
+use clap::Parser;
+use ma_cli::cli::Cli;
+use ma_cli::cli::Command as CliCommand;
+use ma_cli::cli::context::{CliExitCode, OutputStyle};
 use ma_cli::cli::dev::{
     DevArgs, DevManifestReloader, EphemeralDevToken, ReloadOutcome, cleanup_local_workspaces,
-    stage_local_workspaces_for_flow, start_dev_runtime,
+    dev_log_filter_directive, stage_local_workspaces_for_flow, start_dev_runtime,
+    validate_dev_manifests_dir,
 };
 use ma_cli::cli::doctor::{
     CheckStatus, DoctorEnvironment, DoctorReport, KvmProbeResult, format_doctor_report, run_doctor,
@@ -325,6 +329,7 @@ async fn init_service_generates_hardened_systemd_unit_and_macos_launchd_plist() 
         "Group=micro-agents",
         "SupplementaryGroups=kvm",
         "Delegate=yes",
+        "DelegateSubgroup=daemon",
         "LoadCredential=master.key:",
         "ProtectSystem=strict",
         "ReadWritePaths=",
@@ -517,6 +522,14 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
 
     let drvfs_check = broken_report.check("runtime_dir_drvfs").unwrap();
     assert_eq!(drvfs_check.status, CheckStatus::Fail);
+    let cgroup_check = broken_report.check("cgroup_v2").unwrap();
+    assert_eq!(cgroup_check.status, CheckStatus::Warn);
+    let cgroup_remediation = cgroup_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        cgroup_remediation.contains("DelegateSubgroup=daemon")
+            && cgroup_remediation.contains("systemd-run --user --scope"),
+        "expected systemd service and user-scope cgroup remediation: {cgroup_remediation}"
+    );
     assert_eq!(
         broken_report.check("tools.git").unwrap().status,
         CheckStatus::Fail
@@ -865,6 +878,7 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
         http_bind: "127.0.0.1:0".to_owned(),
         backend: "fake".to_owned(),
         debounce_ms: 50,
+        verbose: 0,
     };
     let cfg = RuntimeConfig {
         runtime_dir: runtime_dir.clone(),
@@ -1033,4 +1047,268 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
     );
 
     handle.shutdown().await.expect("dev runtime shutdown");
+}
+
+#[tokio::test]
+async fn dev_rejects_unusable_manifest_directories_before_starting_runtime() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Non-existent directory.
+    let missing = tmp.path().join("does-not-exist");
+    let err = validate_dev_manifests_dir(&missing).unwrap_err();
+    assert!(err.is_not_found());
+
+    // 2. Empty workspace directory (missing both agents/ and flows/).
+    let workspace_like = tmp.path().join("workspaces-dummy");
+    fs::create_dir_all(&workspace_like).unwrap();
+    fs::write(workspace_like.join("README.md"), "# workspace\n").unwrap();
+    let err = validate_dev_manifests_dir(&workspace_like).unwrap_err();
+    assert!(err.is_missing_agents());
+    assert!(err.is_missing_flows());
+
+    // 3. Subdirectories exist but contain only non-YAML files.
+    let no_yaml = tmp.path().join("no-yaml");
+    fs::create_dir_all(no_yaml.join("agents")).unwrap();
+    fs::create_dir_all(no_yaml.join("flows")).unwrap();
+    fs::write(no_yaml.join("agents/README.md"), "no yaml").unwrap();
+    fs::write(no_yaml.join("flows/notes.txt"), "no yaml").unwrap();
+    let err = validate_dev_manifests_dir(&no_yaml).unwrap_err();
+    assert!(err.is_missing_agents());
+    assert!(err.is_missing_flows());
+
+    // 4. Only agents/ populated -> missing flows/.
+    let agents_only = tmp.path().join("agents-only");
+    fs::create_dir_all(agents_only.join("agents")).unwrap();
+    fs::write(
+        agents_only.join("agents/dummy.yaml"),
+        "schema_version: v1\n",
+    )
+    .unwrap();
+    let err = validate_dev_manifests_dir(&agents_only).unwrap_err();
+    assert!(!err.is_missing_agents());
+    assert!(err.is_missing_flows());
+
+    // 5. Only flows/ populated -> missing agents/.
+    let flows_only = tmp.path().join("flows-only");
+    fs::create_dir_all(flows_only.join("flows")).unwrap();
+    fs::write(flows_only.join("flows/echo.yml"), "schema_version: v1\n").unwrap();
+    let err = validate_dev_manifests_dir(&flows_only).unwrap_err();
+    assert!(err.is_missing_agents());
+    assert!(!err.is_missing_flows());
+
+    // 6. Both agents/ and flows/ contain at least one .yaml/.yml file (triggers/ optional) -> Ok.
+    let minimal_ok = tmp.path().join("minimal-ok");
+    fs::create_dir_all(minimal_ok.join("agents")).unwrap();
+    fs::create_dir_all(minimal_ok.join("flows")).unwrap();
+    fs::write(minimal_ok.join("agents/dummy.yml"), "schema_version: v1\n").unwrap();
+    fs::write(minimal_ok.join("flows/echo.yaml"), "schema_version: v1\n").unwrap();
+    validate_dev_manifests_dir(&minimal_ok).expect("agents/*.yml + flows/*.yaml must be accepted");
+
+    // 7. `start_dev_runtime` fails fast BEFORE creating runtime.sock.
+    let runtime_dir = tmp.path().join("runtime");
+    let args = DevArgs {
+        manifests: workspace_like.clone(),
+        http_bind: "127.0.0.1:0".to_owned(),
+        backend: "fake".to_owned(),
+        debounce_ms: 50,
+        verbose: 0,
+    };
+    let cfg = RuntimeConfig {
+        runtime_dir: runtime_dir.clone(),
+        ..RuntimeConfig::default()
+    };
+    let start_err = start_dev_runtime(&args, cfg, Duration::from_millis(50))
+        .await
+        .expect_err("dev runtime must reject unusable manifests directory");
+    assert!(start_err.to_string().contains("agents/"));
+    assert!(start_err.to_string().contains("flows/"));
+    assert!(
+        !runtime_dir.join("run/runtime.sock").exists(),
+        "runtime.sock must not be created when manifest directory preflight fails"
+    );
+
+    // 8. CLI invocation returns semantic exit code 2 (Validation).
+    let cli_err = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "dev",
+        "--manifests",
+        workspace_like.to_str().unwrap(),
+    ])
+    .await
+    .expect_err("CLI dev should fail with validation error");
+    assert_eq!(cli_err.exit_code(), CliExitCode::Validation);
+}
+
+#[tokio::test]
+async fn dev_reloader_rejects_emptied_manifests_and_preserves_last_good_bundle() {
+    let tmp = TempDir::new().unwrap();
+    let manifests_dir = tmp.path().join("manifests");
+    let objects_dir = tmp.path().join("objects");
+    write_dev_manifest_bundle(&manifests_dir, "ghcr.io/acme/reviewer:dev", "Prompt", None);
+
+    let store = BundleStore::new(LocalFsObjectStore::new(&objects_dir).unwrap());
+    let reloader = DevManifestReloader::new(&manifests_dir, store.clone(), None);
+
+    let first_digest = match reloader.reload_once().await.unwrap() {
+        ReloadOutcome::Published { digest } => digest,
+        ReloadOutcome::Unchanged { .. } => panic!("expected first publish"),
+    };
+
+    // Removing all flows YAML files must fail reload and retain the last-known-good bundle.
+    fs::remove_dir_all(manifests_dir.join("flows")).unwrap();
+    let err = reloader
+        .reload_once()
+        .await
+        .expect_err("emptying flows/ must fail dev reload");
+    assert_eq!(err.retained_digest, Some(first_digest.clone()));
+    assert_eq!(store.active_digest().await.unwrap(), Some(first_digest));
+}
+
+#[test]
+fn dev_verbose_flag_counts_repetitions_and_maps_to_progressive_log_filters() {
+    let parse_verbose = |args: &[&str]| -> u8 {
+        let cli = Cli::try_parse_from(args).expect("dev CLI args should parse");
+        match cli.command {
+            CliCommand::Dev(dev) => dev.verbose,
+            other => panic!("expected Command::Dev, got {other:?}"),
+        }
+    };
+
+    assert_eq!(parse_verbose(&["micro-agents", "dev"]), 0);
+    assert_eq!(parse_verbose(&["micro-agents", "dev", "-v"]), 1);
+    assert_eq!(parse_verbose(&["micro-agents", "dev", "--verbose"]), 1);
+    assert_eq!(parse_verbose(&["micro-agents", "dev", "-vv"]), 2);
+    assert_eq!(parse_verbose(&["micro-agents", "dev", "-vvv"]), 3);
+    assert_eq!(parse_verbose(&["micro-agents", "dev", "-vvvv"]), 4);
+    assert_eq!(
+        parse_verbose(&["micro-agents", "dev", "-v", "--verbose", "-v"]),
+        3
+    );
+
+    assert_eq!(dev_log_filter_directive(0, None), "warn");
+    assert_eq!(dev_log_filter_directive(0, Some("  ")), "warn");
+    assert_eq!(
+        dev_log_filter_directive(0, Some("ma_vmm=debug")),
+        "ma_vmm=debug"
+    );
+    assert_eq!(dev_log_filter_directive(1, Some("error")), "info");
+
+    let vv = dev_log_filter_directive(2, None);
+    assert!(vv.starts_with("warn,"), "unexpected -vv filter: {vv}");
+    for crate_name in [
+        "ma_cli",
+        "ma_vmm",
+        "ma_flow",
+        "ma_scheduler",
+        "ma_workspace",
+    ] {
+        assert!(
+            vv.contains(&format!("{crate_name}=debug")),
+            "-vv filter missing {crate_name}=debug: {vv}"
+        );
+    }
+
+    let vvv = dev_log_filter_directive(3, None);
+    assert!(vvv.starts_with("info,"), "unexpected -vvv filter: {vvv}");
+    for crate_name in [
+        "ma_cli",
+        "ma_vmm",
+        "ma_flow",
+        "ma_scheduler",
+        "ma_workspace",
+    ] {
+        assert!(
+            vvv.contains(&format!("{crate_name}=trace")),
+            "-vvv filter missing {crate_name}=trace: {vvv}"
+        );
+    }
+
+    assert_eq!(dev_log_filter_directive(4, None), "trace");
+    assert_eq!(dev_log_filter_directive(7, None), "trace");
+
+    for level in 0..=5 {
+        let directive = dev_log_filter_directive(level, None);
+        tracing_subscriber::EnvFilter::try_new(&directive)
+            .unwrap_or_else(|e| panic!("invalid EnvFilter for level {level} ('{directive}'): {e}"));
+    }
+}
+
+#[tokio::test]
+async fn dev_runtime_watcher_does_not_reload_on_idle_or_manifest_reads() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let manifests_dir = tmp.path().join("manifests");
+
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:dev",
+        "Idle watch prompt",
+        None,
+    );
+
+    let args = DevArgs {
+        manifests: manifests_dir.clone(),
+        http_bind: "127.0.0.1:0".to_owned(),
+        backend: "fake".to_owned(),
+        debounce_ms: 40,
+        verbose: 0,
+    };
+    let cfg = RuntimeConfig {
+        runtime_dir,
+        ..RuntimeConfig::default()
+    };
+
+    let handle = start_dev_runtime(&args, cfg, Duration::from_millis(40))
+        .await
+        .expect("dev runtime should start");
+    assert_eq!(
+        handle.reloader().reload_count(),
+        1,
+        "initial startup should load manifests exactly once"
+    );
+
+    // Reading directories and YAML files must not trigger a watcher feedback loop (especially
+    // under Linux inotify, which emits OPEN / CLOSE_NOWRITE events on reads).
+    let _ = fs::read_dir(&manifests_dir).unwrap().count();
+    let _ = fs::read_to_string(manifests_dir.join("agents").join("reviewer.yaml")).unwrap();
+    let _ = fs::read_to_string(manifests_dir.join("flows").join("dev-flow.yaml")).unwrap();
+
+    // Wait across several debounce intervals and confirm zero spurious reloads occurred.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        handle.reloader().reload_count(),
+        1,
+        "watcher must not reload without manifest mutations"
+    );
+
+    // Confirm real edits still trigger hot-reload.
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:dev-v2",
+        "Updated watch prompt",
+        None,
+    );
+    for _ in 0..40 {
+        if handle.reloader().reload_count() > 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let count_after_edit = handle.reloader().reload_count();
+    assert!(
+        count_after_edit >= 2,
+        "watcher should still reload after a genuine YAML edit"
+    );
+
+    // Wait again after the genuine reload to verify it does not re-trigger itself.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        handle.reloader().reload_count(),
+        count_after_edit,
+        "watcher must settle after a real reload instead of looping"
+    );
+
+    handle.shutdown().await.expect("clean shutdown");
 }

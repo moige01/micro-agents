@@ -5,7 +5,9 @@ use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+#[cfg(windows)]
+use anyhow::anyhow;
+use anyhow::{Context, Result};
 use axum::Router;
 use axum::body::Body;
 use bytes::Bytes;
@@ -14,6 +16,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1 as client_http1;
 use hyper::server::conn::http1 as server_http1;
 use hyper_util::rt::TokioIo;
+#[cfg(windows)]
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tower::Service;

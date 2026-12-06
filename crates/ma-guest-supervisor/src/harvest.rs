@@ -366,7 +366,7 @@ mod linux_walker {
                 )?;
                 return Ok(());
             }
-            walk_dir_fd(artifacts_fd, "artifacts", 1, expected_dev, state)?;
+            walk_dir_fd(&artifacts_fd, "artifacts", 1, expected_dev, state)?;
         }
 
         Ok(())
@@ -429,7 +429,7 @@ mod linux_walker {
     }
 
     fn walk_dir_fd<W: io::Write>(
-        dir_fd: OwnedFd,
+        dir_fd: &OwnedFd,
         rel_prefix: &str,
         dir_depth: usize,
         expected_dev: u64,
@@ -483,7 +483,7 @@ mod linux_walker {
                             )?;
                             continue;
                         }
-                        walk_dir_fd(sub_fd, &wire_path, entry_depth, expected_dev, state)?;
+                        walk_dir_fd(&sub_fd, &wire_path, entry_depth, expected_dev, state)?;
                     }
                     Err(err) => {
                         state.emit_error(
@@ -508,8 +508,12 @@ mod linux_walker {
     }
 
     fn open_dir_nofollow(base_fd: libc::c_int, path: &Path) -> io::Result<OwnedFd> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path contains NUL: {err}"),
+            )
+        })?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `c_path` is a valid NUL-terminated path string.
         let fd = unsafe { libc::openat(base_fd, c_path.as_ptr(), flags) };
@@ -521,8 +525,12 @@ mod linux_walker {
     }
 
     fn open_dir_nofollow_name(base_fd: libc::c_int, name: &str) -> io::Result<OwnedFd> {
-        let c_name = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+        let c_name = CString::new(name).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("name contains NUL: {err}"),
+            )
+        })?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `base_fd` is a valid directory fd and `c_name` is a valid NUL-terminated name.
         let fd = unsafe { libc::openat(base_fd, c_name.as_ptr(), flags) };
@@ -544,8 +552,12 @@ mod linux_walker {
     }
 
     fn lstat_at(dir_fd: libc::c_int, name: &str) -> io::Result<libc::stat> {
-        let c_name = CString::new(name)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+        let c_name = CString::new(name).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("name contains NUL: {err}"),
+            )
+        })?;
         // SAFETY: `libc::stat` is POD and valid when zero-initialized.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: `dir_fd` is open, `c_name` is NUL-terminated, and `&mut st` is valid.
@@ -575,9 +587,7 @@ mod linux_walker {
         if dir_ptr.is_null() {
             let err = io::Error::last_os_error();
             // SAFETY: `fdopendir` failed so we still own `dup_fd`.
-            unsafe {
-                libc::close(dup_fd);
-            }
+            unsafe { libc::close(dup_fd) };
             return Err(SupervisorError::from(err));
         }
 
@@ -598,9 +608,7 @@ mod linux_walker {
         }
 
         // SAFETY: `dir_ptr` is closed exactly once.
-        unsafe {
-            libc::closedir(dir_ptr);
-        }
+        unsafe { libc::closedir(dir_ptr) };
         names.sort();
         Ok(names)
     }

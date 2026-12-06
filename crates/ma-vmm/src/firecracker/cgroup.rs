@@ -1,9 +1,10 @@
 //! Linux `cgroup v2` leaf lifecycle (`memory.max`, `memory.oom.group=1`, `cgroup.kill`),
 //! cross-platform metric/OOM parsers, and [`CgroupResourceProbe`].
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ma_core::ids::SandboxId;
 use ma_core::traits::{HostResourceSnapshot, ResourceProbe, SandboxResourceSnapshot, VmmError};
@@ -413,23 +414,131 @@ impl ResourceProbe for CgroupResourceProbe {
     }
 }
 
-/// Discovers the current process's delegated `cgroup v2` directory on Linux by reading `/proc/self/cgroup`.
+/// Resolves the nearest writable delegated `cgroup v2` ancestor for a process at `self_rel_path`
+/// under `cgroup_v2_mount` that exposes the `memory` controller to child leaves.
+///
+/// Walks upward from `self_rel_path` toward `cgroup_v2_mount`, verifying both leaf directory
+/// creation and `cgroup.procs` write access (required by the Linux `cgroup v2` common-ancestor
+/// migration rule) and enabling `+memory` on empty delegated parents when available.
+#[must_use]
+pub fn resolve_delegated_cgroup_root(
+    cgroup_v2_mount: &Path,
+    self_rel_path: &str,
+) -> Option<PathBuf> {
+    let trimmed = self_rel_path.trim().trim_start_matches('/');
+    let start = if trimmed.is_empty() {
+        cgroup_v2_mount.to_path_buf()
+    } else {
+        cgroup_v2_mount.join(trimmed)
+    };
+
+    let mut cursor = Some(start.as_path());
+    while let Some(candidate) = cursor {
+        if !candidate.starts_with(cgroup_v2_mount) {
+            break;
+        }
+        if candidate.is_dir()
+            && cgroup_dir_is_delegated_writable(candidate)
+            && ensure_memory_subtree_controller(candidate, candidate == cgroup_v2_mount)
+        {
+            tracing::debug!(
+                self_cgroup = %self_rel_path,
+                delegated_root = %candidate.display(),
+                "resolved writable delegated cgroup v2 root"
+            );
+            return Some(candidate.to_path_buf());
+        }
+        if candidate == cgroup_v2_mount {
+            break;
+        }
+        cursor = candidate.parent();
+    }
+    tracing::debug!(
+        self_cgroup = %self_rel_path,
+        mount = %cgroup_v2_mount.display(),
+        "no writable delegated cgroup v2 ancestor with memory controller detected"
+    );
+    None
+}
+
+/// Discovers the nearest writable delegated `cgroup v2` directory for the current process on Linux
+/// by reading `/proc/self/cgroup` and walking up to a writable ancestor with `memory` enabled.
 #[must_use]
 pub fn detect_delegated_cgroup_root() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let content = fs::read_to_string("/proc/self/cgroup").ok()?;
         let rel = parse_proc_self_cgroup(&content)?;
-        let trimmed = rel.trim_start_matches('/');
-        let path = if trimmed.is_empty() {
-            PathBuf::from(CGROUP_V2_ROOT)
-        } else {
-            Path::new(CGROUP_V2_ROOT).join(trimmed)
-        };
-        path.is_dir().then_some(path)
+        resolve_delegated_cgroup_root(Path::new(CGROUP_V2_ROOT), &rel)
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+fn cgroup_dir_is_delegated_writable(dir: &Path) -> bool {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Common-ancestor rule: unprivileged PID migration requires write permission on `cgroup.procs`.
+    if OpenOptions::new()
+        .write(true)
+        .open(dir.join("cgroup.procs"))
+        .is_err()
+    {
+        return false;
+    }
+
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_dir = dir.join(format!(".ma-cg-probe-{}-{seq}", std::process::id()));
+    if fs::create_dir(&probe_dir).is_err() {
+        return false;
+    }
+    let _ = fs::remove_dir(&probe_dir);
+    true
+}
+
+fn ensure_memory_subtree_controller(dir: &Path, is_root_cgroup: bool) -> bool {
+    let subtree_path = dir.join("cgroup.subtree_control");
+    if let Ok(subtree) = fs::read_to_string(&subtree_path)
+        && has_controller(&subtree, "memory")
+    {
+        return true;
+    }
+
+    let Ok(controllers) = fs::read_to_string(dir.join("cgroup.controllers")) else {
+        return false;
+    };
+    if !has_controller(&controllers, "memory") {
+        return false;
+    }
+
+    // Non-root cgroups cannot enable subtree controllers while holding internal processes.
+    if !is_root_cgroup {
+        let Ok(procs) = fs::read_to_string(dir.join("cgroup.procs")) else {
+            return false;
+        };
+        if !procs.trim().is_empty() {
+            return false;
+        }
+    }
+
+    if fs::write(&subtree_path, "+memory").is_err() {
+        return false;
+    }
+    let enabled =
+        fs::read_to_string(&subtree_path).is_ok_and(|subtree| has_controller(&subtree, "memory"));
+    if enabled {
+        tracing::debug!(
+            cgroup_dir = %dir.display(),
+            "enabled +memory controller on delegated cgroup v2 parent"
+        );
+    }
+    enabled
+}
+
+fn has_controller(content: &str, name: &str) -> bool {
+    content
+        .split_whitespace()
+        .any(|token| token.trim_start_matches('+') == name)
 }

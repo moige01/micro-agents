@@ -196,7 +196,11 @@ where
         Command::Daemon(d_args) => daemon::execute(d_args, config)
             .await
             .map_err(CliError::from),
-        Command::Dev(d_args) => dev::execute(d_args, config).await.map_err(CliError::from),
+        Command::Dev(d_args) => {
+            dev::validate_dev_manifests_dir(&d_args.manifests)
+                .map_err(|err| CliError::validation(err.to_string()))?;
+            dev::execute(d_args, config).await.map_err(CliError::from)
+        }
         Command::Status => execute_status(&client, cli.json, style).await,
         Command::Secrets(s_args) => {
             secrets::execute(s_args, &config, &client, cli.json, style).await

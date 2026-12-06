@@ -1,0 +1,140 @@
+# `ma-cli` (`micro-agents`) CLI Reference & Capability Boundaries
+
+Authoritative CLI surface for the `micro-agents` binary (crate `ma-cli`).
+
+## Binary & Global Flags
+
+Binary name: `micro-agents`
+
+Global flags (valid before or after the subcommand):
+
+| Flag | Env Var | Purpose |
+| --- | --- | --- |
+| `--config <path>` | — | Path to host `runtime.toml`. |
+| `--runtime-dir <dir>` | — | Override `<runtime_dir>` root directory. |
+| `--socket <path>` | — | Override local Operator IPC socket (`runtime.sock`). |
+| `--context <name>` | `MICRO_AGENTS_CONTEXT` | Named profile from `~/.config/micro-agents/cli.toml`. |
+| `--cli-config <path>` | `MICRO_AGENTS_CLI_CONFIG` | Override path to `cli.toml`. |
+| `--json` | — | Structured JSON output (disables ANSI colors; also respects `NO_COLOR`). |
+| `-h`, `--help` / `-V`, `--version` | — | Print help or version. |
+
+---
+
+## Supported Subcommands (19)
+
+### Setup, Diagnostics & Validation
+
+- **`micro-agents init`** `[--service] [--platform linux|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]`
+  - Initializes `<runtime_dir>`, starter `runtime.toml`, SHA-256-verified guest/VMM assets, and optional OS service unit (`systemd` on Linux, `launchd` on macOS).
+- **`micro-agents doctor`** `[--platform linux|macos] [--kvm-device <path>]`
+  - Pre-flight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset SHA-256 checksums, and `runtime.toml` security guards.
+- **`micro-agents validate`** `[dir]` `[--dev] [--export-schemas <out_dir>]`
+  - Validates `triggers/`, `agents/`, `flows/` YAML manifests (default `dir`: `.`) and optional `--config runtime.toml`.
+  - `--dev` relaxes `@sha256` OCI image digest pinning.
+  - `--export-schemas <out_dir>` writes JSON Schemas for `trigger`, `agent`, `flow`, and `runtime-config`.
+  - Passing `--config <runtime.toml>` in a directory without manifest subdirectories validates `runtime.toml` alone.
+
+### Manifest Bundles (Local `<runtime_dir>` Object Store)
+
+- **`micro-agents publish`** `[dir]` `[--dev]`
+  - Validates and atomically publishes + activates an immutable manifest bundle in local `<runtime_dir>` (default `dir`: `.`).
+- **`micro-agents bundles list`**
+  - Lists published immutable bundle digests in local `<runtime_dir>` and marks the active bundle.
+- **`micro-agents bundles activate <sha256:<64hex>>`**
+  - Atomically switches/rolls back the active bundle in local `<runtime_dir>`.
+
+### Runtime Daemons & Status
+
+- **`micro-agents daemon`** `[--backend firecracker|vz|fake]`
+  - Starts the foreground production Runtime (`SIGTERM`/`Ctrl-C` drains Sandboxes; `SIGHUP` on Unix live-reloads TLS certs and `secrets.enc`).
+- **`micro-agents dev`** `[--manifests <dir>] [--http-bind <addr:port>] [--backend fake|firecracker|vz] [--debounce-ms <ms>] [-v|--verbose]`
+  - Local dev Runtime with manifest hot-reload, relaxed `@sha256`, and auto-authenticated loopback Web Dashboard. Requires `--manifests` to contain `agents/` and `flows/` with at least one `.yaml`/`.yml` file each (exits `2` otherwise).
+  - `-v`/`--verbose` is repeatable to increase log verbosity: default `warn` (or `RUST_LOG`), `-v` = `info`, `-vv` = `ma_*` `debug`, `-vvv` = `ma_*` `trace`, `-vvvv` = global `trace`.
+  - Defaults: `--manifests .`, `--http-bind 127.0.0.1:8080`, `--backend fake`, `--debounce-ms 150`.
+- **`micro-agents status`**
+  - Queries daemon health, backend, `runtime_dir`, active bundle digest, and WAL size (works over local UDS or remote `--context`).
+
+### Encrypted Secrets
+
+- **`micro-agents secrets list`**
+  - Lists configured secret names and update timestamps only (never displays raw values; works locally and over remote `--context`).
+- **`micro-agents secrets set <name>`** `[--value <str> | --value-file <path> | --from-env <ENV_VAR>]`
+  - **Local-only** (CLI/UDS; refused over remote HTTP `--context` with exit code `4`). Requires `secrets.provider = "encrypted_file"`.
+  - Input flags are mutually exclusive; omitting all three reads the secret from `stdin`. Automatically notifies local daemon reload. Prefer `--from-env`, `--value-file`, or `stdin` over inline `--value`.
+- **`micro-agents secrets delete <name>`**
+  - **Local-only**. Removes secret from `secrets.enc` and notifies local daemon reload.
+- **`micro-agents secrets rotate-key`** `[--new-key-file <path>] [--new-key-hex <64hex>]`
+  - **Local-only**. Re-encrypts `secrets.enc` with a generated (or explicit `--new-key-hex`) 256-bit master key and notifies local daemon reload.
+
+### Flow Runs, Triggers, Inspection & Logs
+
+- **`micro-agents run <flow>`** `[--input '<json>'|@<file>] [--follow] [--idempotency-key <key>]`
+  - Starts a Flow Run manually from the active bundle. (`--follow` has no `-f` short alias.)
+- **`micro-agents inspect <id>`**
+  - Inspects a single entity as pretty JSON. Accepts **only** prefixes `run_`, `inv_`, or `art_` (other prefixes fail with exit code `2`).
+- **`micro-agents trigger <name> --event '<json>'|@<file>`** `[--idempotency-key <key>]`
+  - Injects a Trigger Event into Trigger `<name>` (`--event` is required).
+- **`micro-agents cancel <run_...>`**
+  - Cancels an active or queued Flow Run (`run_` prefix required) and cascades cancellation to its Sandboxes and pending Actions.
+- **`micro-agents logs <inv_...>`** `[-f|--follow]`
+  - Prints archived redacted logs or streams live SSE logs for an Invocation (`inv_` prefix).
+
+### Dead-Letter Queue (DLQ)
+
+- **`micro-agents dlq list`** `[--limit <N>] [--cursor <C>]`
+  - Lists persisted dead-lettered trigger events with cursor pagination.
+- **`micro-agents dlq replay <dlq_...>`** `[--payload '<json>'|@<file>]`
+  - Replays a dead-letter entry against the active bundle, optionally overriding its stored JSON payload.
+
+### Host-Only Actions & Approvals
+
+- **`micro-agents actions list`** `[--status <status>] [--flow-run <run_...>] [--limit <N>] [--cursor <C>]`
+  - Lists persisted Actions. Valid `--status` values: `waiting_approval`, `succeeded`, `rejected`, `timed_out`, `cancelled`.
+- **`micro-agents approve <act_...>`**
+  - Approves a single pending Action by explicit ID. Explicitly rejects `--all` (exit code `2`).
+- **`micro-agents reject <act_...>`** `[--reason "<text>"]`
+  - Rejects a single pending Action by explicit ID. Explicitly rejects `--all` (exit code `2`).
+- **`micro-agents actions resubmit <act_...>`**
+  - Resubmits a `rejected`, `timed_out`, or `failed` Action back into `waiting_approval`.
+
+### Runtime Alerts
+
+- **`micro-agents alerts list`** `[--limit <N>] [--cursor <C>]`
+  - Lists persisted Runtime alerts with cursor pagination.
+- **`micro-agents alerts ack <alt_...>`**
+  - Acknowledges a Runtime alert by ID.
+
+---
+
+## Semantic Exit Codes
+
+| Code | Meaning |
+| ---: | --- |
+| `0` | Success. |
+| `1` | Operational, I/O, or server error (`5xx`). |
+| `2` | Usage, argument, syntax, ID-prefix, or validation error (`400`, `422`), including `--all` on `approve`/`reject`. |
+| `3` | Daemon unreachable, missing socket, or not ready (`503`). |
+| `4` | Auth, authorization, conflict, or policy rejection (`401`, `403`, `409`, or remote `secrets set | delete | rotate-key`). |
+
+---
+
+## Non-Translatable Queries & Capability Boundaries
+
+When a user asks for any of the following, do **not** invent a CLI command. State the exact reason `ma-cli` cannot translate it and suggest the real alternative:
+
+| Requested Operation | Why `ma-cli` Cannot Translate It | Closest Real Alternative |
+| --- | --- | --- |
+| Approve or reject all pending Actions in bulk | `approve` and `reject` explicitly forbid `--all` (exit code `2`) so every side-effecting Action requires an explicit `<act_...>` ID. | Run `micro-agents actions list --status waiting_approval`, then `approve`/`reject` each `<act_...>` individually. |
+| Read, print, or export decrypted secret values | `secrets list` returns metadata only (names + timestamps); `ma-cli` intentionally never prints plaintext secrets. | None via CLI/API by design; rotate/overwrite with `micro-agents secrets set` if lost. |
+| Set, delete, or rotate secrets on a remote `--context` (or when `secrets.provider = "env_file"`) | Secret mutations are strictly local CLI/UDS operations (exit code `4` over remote HTTP) and require `secrets.provider = "encrypted_file"`. | Run `micro-agents secrets ...` locally on the daemon host (e.g., via SSH), or edit the configured `env_file` directly. |
+| Publish, list, or activate bundles on a remote `--context` | `publish` and `bundles list\|activate` operate directly on the local `<runtime_dir>` Object Store rather than the remote Operator HTTP client. | Run locally on the daemon host, or call `GET`/`POST /api/v1/bundles` and `POST /api/v1/bundles/{digest}/activate` on the Operator HTTP API. |
+| List Flow Runs, Flows, Agents, Triggers, or Invocations | `ma-cli` has no `list` subcommand for runs, flows, agents, triggers, or invocations. | Call Operator HTTP API (`GET /api/v1/flow-runs`, `/api/v1/flows`, `/api/v1/agents`, `/api/v1/triggers`) or open the Web Dashboard. |
+| Inspect an Action (`act_`), Alert (`alt_`), DLQ entry (`dlq_`), Event (`evt_`), or Sandbox (`sbx_`) | `micro-agents inspect` only accepts `run_`, `inv_`, and `art_` ID prefixes (exit code `2` for others). | Use `actions list`, `alerts list`, `dlq list`, or `GET /api/v1/actions/{id}`. |
+| Download raw Artifact bytes, Artifact previews, or Invocation Diagnostic Bundles | `micro-agents inspect <art_...>` / `<inv_...>` returns JSON metadata only; no CLI subcommand downloads raw bytes or diagnostic bundles. | Call `GET /api/v1/artifacts/{id}/content`, `GET /api/v1/artifacts/{id}/preview`, or `GET /api/v1/invocations/{id}/diagnostic-bundle`. |
+| Stream logs directly from a Flow Run ID (`run_...`) | `micro-agents logs` requires an Invocation ID (`inv_...`), not a Flow Run ID. | Two-step workaround: `micro-agents inspect <run_...>` to get the step's `inv_...` ID, then `micro-agents logs <inv_...> [-f]`. |
+| Cancel a single Invocation (`inv_...`) or Sandbox (`sbx_...`) | `micro-agents cancel` only cancels at Flow Run granularity (`run_...` required). | Cancel the owning Flow Run with `micro-agents cancel <run_...>`. |
+| Stop, restart, or reload a running daemon via CLI | `ma-cli` has no `stop`, `restart`, or `reload` subcommand. | Send `SIGTERM` (`Ctrl-C`) to drain/stop, `SIGHUP` on Unix to live-reload TLS/secrets (or `POST /_local/reload` over local UDS), or use `systemctl`/`launchctl`. |
+| Query live telemetry, timeseries metrics, Prometheus `/metrics`, SSE event stream, or egress audit logs | No observability or audit subcommands exist in `ma-cli`. | Query `GET /api/v1/observability/live`, `/api/v1/observability/timeseries`, `/api/v1/events/stream`, `/api/v1/audit/egress`, or `/metrics`/`/healthz`/`/readyz` on the Observability listener, or use the Web Dashboard. |
+| Manage CLI contexts (`cli.toml`) or login/issue operator tokens via CLI | `ma-cli` has no `context` or `auth`/`login` subcommands. | Edit `~/.config/micro-agents/cli.toml` manually and pass `--context <name>` (or set `MICRO_AGENTS_CONTEXT`). |
+| Filter `alerts list` / `dlq list` by severity, state, or trigger, or delete alerts/DLQ entries | Both commands only accept `--limit` and `--cursor`; no server-side filter flags or delete subcommands exist. | Pipe `--json` output to `jq` for client-side filtering. |
+| Scaffold YAML manifests, build `.ext4` rootfs images, or run guest consultations | `ma-cli` validates/publishes existing manifests and runs the Runtime; it does not generate manifests, build OCI rootfs images, or invoke guest consultations (`ma-consult` is a separate in-guest binary). | Author manifests manually (or use the `create-manifest-bundle` / `build-agent-rootfs` skills); guest agents call `ma-consult` inside Sandboxes. |

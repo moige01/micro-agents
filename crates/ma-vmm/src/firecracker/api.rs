@@ -461,6 +461,10 @@ fn parse_header_block(raw: &[u8]) -> io::Result<(u16, BTreeMap<String, String>, 
 }
 
 /// Sends a single Firecracker `PUT` request over a Linux Unix domain socket.
+///
+/// # Errors
+///
+/// Returns [`VmmError`] if connecting to `api_sock` fails or Firecracker rejects the request.
 #[cfg(target_os = "linux")]
 pub async fn firecracker_put_uds(
     api_sock: &std::path::Path,

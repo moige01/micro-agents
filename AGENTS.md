@@ -3,6 +3,7 @@
 ## Rules
 
 - Rust (`*.rs`, `Cargo.toml`): load `rust-code-writer` before writing code.
+- Functional changes (CLI, `runtime.toml`, manifests, VMM/Sandbox, security/secrets, HTTP API, observability): update `.agents/skills/micro-agents-guide/references/` (and `SKILL.md` if topics change) to stay in sync.
 
 ## Agent skills
 

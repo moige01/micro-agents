@@ -5,13 +5,15 @@
 //! loopback Operator HTTP and embedded Web Dashboard listener.
 
 use std::fmt::{self, Debug, Display, Formatter};
+use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::Args;
+use clap::{ArgAction, Args};
 use ma_core::config::{OperatorRole, OperatorTokenConfig, RuntimeConfig};
 use ma_core::ids::{BundleDigest, FlowRunId};
 use ma_core::manifest::{FlowManifest, WorkspaceSource, load_bundle_from_dir};
@@ -24,7 +26,8 @@ use ma_vmm::vz::VzBackend;
 use ma_workspace::workspace::{
     LocalWorkspaceRequest, WorkspaceCache, WorkspaceLease, WorkspacePrepRequest,
 };
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind, RemoveKind};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
 use rand::RngCore;
 use tokio::sync::mpsc;
@@ -55,6 +58,141 @@ pub struct DevArgs {
     /// File-watcher debounce interval in milliseconds.
     #[arg(long, default_value_t = DEFAULT_WATCH_DEBOUNCE_MS)]
     pub debounce_ms: u64,
+    /// Increase log verbosity (`-v` = info, `-vv` = debug, `-vvv` = trace on `ma_*`, `-vvvv` = full trace; default: warn).
+    #[arg(short = 'v', long = "verbose", action = ArgAction::Count)]
+    pub verbose: u8,
+}
+
+/// Error returned when a `micro-agents dev` manifests directory lacks the minimum usable layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestDirError {
+    path: PathBuf,
+    kind: ManifestDirErrorKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestDirErrorKind {
+    NotADirectory,
+    MissingRequiredManifests {
+        missing_agents: bool,
+        missing_flows: bool,
+    },
+}
+
+impl ManifestDirError {
+    /// Returns `true` when the target path does not exist or is not a directory.
+    #[must_use]
+    pub const fn is_not_found(&self) -> bool {
+        matches!(self.kind, ManifestDirErrorKind::NotADirectory)
+    }
+
+    /// Returns `true` when `agents/` is missing or contains no `.yaml`/`.yml` files.
+    #[must_use]
+    pub const fn is_missing_agents(&self) -> bool {
+        matches!(
+            self.kind,
+            ManifestDirErrorKind::MissingRequiredManifests {
+                missing_agents: true,
+                ..
+            }
+        )
+    }
+
+    /// Returns `true` when `flows/` is missing or contains no `.yaml`/`.yml` files.
+    #[must_use]
+    pub const fn is_missing_flows(&self) -> bool {
+        matches!(
+            self.kind,
+            ManifestDirErrorKind::MissingRequiredManifests {
+                missing_flows: true,
+                ..
+            }
+        )
+    }
+}
+
+impl Display for ManifestDirError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            ManifestDirErrorKind::NotADirectory => write!(
+                f,
+                "manifests directory '{}' does not exist or is not a directory",
+                self.path.display()
+            ),
+            ManifestDirErrorKind::MissingRequiredManifests {
+                missing_agents,
+                missing_flows,
+            } => {
+                let detail = match (missing_agents, missing_flows) {
+                    (true, true) => {
+                        "missing agents/ and flows/ directories with at least one .yaml/.yml file each"
+                    }
+                    (true, false) => "missing agents/ with at least one .yaml/.yml file",
+                    (false, true) => "missing flows/ with at least one .yaml/.yml file",
+                    (false, false) => "missing required manifests",
+                };
+                write!(
+                    f,
+                    "manifests directory '{}' is not a usable micro-agents bundle: {detail} \
+                     (pass --manifests <bundle_dir> containing agents/ and flows/)",
+                    self.path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ManifestDirError {}
+
+/// Verifies that `manifests_dir` contains the minimum usable manifest layout for `micro-agents dev`.
+///
+/// Requires an existing directory with both `agents/` and `flows/` subdirectories containing at
+/// least one `.yaml` or `.yml` file each (`triggers/` is optional for manually started Flow Runs).
+///
+/// # Errors
+///
+/// Returns [`ManifestDirError`] if `manifests_dir` does not exist, is not a directory, or lacks
+/// YAML manifests under `agents/` or `flows/`.
+pub fn validate_dev_manifests_dir(
+    manifests_dir: impl AsRef<Path>,
+) -> std::result::Result<(), ManifestDirError> {
+    let dir = manifests_dir.as_ref();
+    if !dir.is_dir() {
+        return Err(ManifestDirError {
+            path: dir.to_path_buf(),
+            kind: ManifestDirErrorKind::NotADirectory,
+        });
+    }
+
+    let missing_agents = !dir_has_yaml_files(&dir.join("agents"));
+    let missing_flows = !dir_has_yaml_files(&dir.join("flows"));
+    if missing_agents || missing_flows {
+        return Err(ManifestDirError {
+            path: dir.to_path_buf(),
+            kind: ManifestDirErrorKind::MissingRequiredManifests {
+                missing_agents,
+                missing_flows,
+            },
+        });
+    }
+
+    Ok(())
+}
+
+fn dir_has_yaml_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+                })
+    })
 }
 
 /// Outcome of a single [`DevManifestReloader::reload_once`] cycle.
@@ -107,6 +245,7 @@ pub struct DevManifestReloader {
     bundles: BundleStore<LocalFsObjectStore>,
     runtime_config: Option<RuntimeConfig>,
     last_good: Arc<RwLock<Option<BundleDigest>>>,
+    reload_count: Arc<AtomicU64>,
 }
 
 impl Debug for DevManifestReloader {
@@ -114,6 +253,7 @@ impl Debug for DevManifestReloader {
         f.debug_struct("DevManifestReloader")
             .field("manifests_dir", &self.manifests_dir)
             .field("last_good", &*self.last_good.read())
+            .field("reload_count", &self.reload_count())
             .finish_non_exhaustive()
     }
 }
@@ -131,6 +271,7 @@ impl DevManifestReloader {
             bundles,
             runtime_config,
             last_good: Arc::new(RwLock::new(None)),
+            reload_count: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -146,6 +287,12 @@ impl DevManifestReloader {
         self.last_good.read().clone()
     }
 
+    /// Returns the total number of reload attempts executed by this reloader.
+    #[must_use]
+    pub fn reload_count(&self) -> u64 {
+        self.reload_count.load(Ordering::Relaxed)
+    }
+
     /// Loads, validates (in `ValidationMode::Dev`), and atomically publishes `manifests_dir`.
     ///
     /// On any YAML parse or static validation failure, logs an actionable error and preserves
@@ -155,6 +302,22 @@ impl DevManifestReloader {
     ///
     /// Returns [`DevReloadError`] carrying the failure details and any retained bundle digest.
     pub async fn reload_once(&self) -> std::result::Result<ReloadOutcome, DevReloadError> {
+        self.reload_count.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = validate_dev_manifests_dir(&self.manifests_dir) {
+            let retained = self.retained_digest().await;
+            let reason = err.to_string();
+            tracing::error!(
+                manifests_dir = %self.manifests_dir.display(),
+                %reason,
+                retained_digest = ?retained,
+                "dev manifest reload failed; preserving last-known-good bundle"
+            );
+            return Err(DevReloadError {
+                reason,
+                retained_digest: retained,
+            });
+        }
+
         let bundle = match load_bundle_from_dir(&self.manifests_dir) {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -253,13 +416,69 @@ impl EphemeralDevToken {
     }
 }
 
+const WORKSPACE_LOG_CRATES: [&str; 13] = [
+    "ma_cli",
+    "ma_core",
+    "ma_vmm",
+    "ma_flow",
+    "ma_scheduler",
+    "ma_workspace",
+    "ma_proxy",
+    "ma_store",
+    "ma_connectors",
+    "ma_consult",
+    "ma_obs",
+    "ma_secrets",
+    "ma_proto",
+];
+
+/// Builds the `tracing_subscriber` filter directive string for `micro-agents dev` verbosity.
+///
+/// Maps `-v` count to progressively noisier levels:
+/// - `0`: `warn` (defers to `RUST_LOG` when `env_rust_log` is non-empty)
+/// - `1` (`-v`): `info`
+/// - `2` (`-vv`): `ma_*` workspace crates at `debug`, external dependencies at `warn`
+/// - `3` (`-vvv`): `ma_*` workspace crates at `trace`, external dependencies at `info`
+/// - `4+` (`-vvvv`): global `trace` across all crates
+#[must_use]
+pub fn dev_log_filter_directive(verbose: u8, env_rust_log: Option<&str>) -> String {
+    match verbose {
+        0 => env_rust_log
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .unwrap_or("warn")
+            .to_owned(),
+        1 => "info".to_owned(),
+        2 => {
+            let mut directive = String::from("warn");
+            for krate in WORKSPACE_LOG_CRATES {
+                directive.push(',');
+                directive.push_str(krate);
+                directive.push_str("=debug");
+            }
+            directive
+        }
+        3 => {
+            let mut directive = String::from("info");
+            for krate in WORKSPACE_LOG_CRATES {
+                directive.push(',');
+                directive.push_str(krate);
+                directive.push_str("=trace");
+            }
+            directive
+        }
+        _ => "trace".to_owned(),
+    }
+}
+
 /// Configures human-formatted structured logging via `tracing-subscriber` for local dev mode.
-pub fn init_dev_logging() {
+pub fn init_dev_logging(verbose: u8) {
+    let env_rust_log = std::env::var("RUST_LOG").ok();
+    let directive = dev_log_filter_directive(verbose, env_rust_log.as_deref());
+    let filter = tracing_subscriber::EnvFilter::try_new(&directive)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
         .with_target(true)
         .compact()
         .with_writer(std::io::stderr)
@@ -413,12 +632,7 @@ pub async fn start_dev_runtime(
     mut config: RuntimeConfig,
     debounce: Duration,
 ) -> Result<DevRuntimeHandle> {
-    if !args.manifests.is_dir() {
-        bail!(
-            "manifests directory '{}' does not exist or is not a directory",
-            args.manifests.display()
-        );
-    }
+    validate_dev_manifests_dir(&args.manifests)?;
 
     config.vmm.backend.clone_from(&args.backend);
     let backend: Arc<dyn ma_core::traits::SandboxBackend> = match args.backend.as_str() {
@@ -498,6 +712,46 @@ pub async fn start_dev_runtime(
     })
 }
 
+/// Returns `true` when `event` represents a filesystem mutation that can affect manifest YAML
+/// files under the watched directory.
+///
+/// Ignores read-only access notifications (such as Linux `inotify` `OPEN` / `CLOSE_NOWRITE`) and
+/// metadata-only updates so that reading manifests during a reload cannot re-trigger the watcher
+/// in an infinite loop.
+fn is_manifest_change_event(event: &Event) -> bool {
+    let is_mutation = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(
+                ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any | ModifyKind::Other
+            )
+            | EventKind::Access(AccessKind::Close(AccessMode::Write))
+            | EventKind::Any
+    ) || event.need_rescan();
+
+    if !is_mutation {
+        return false;
+    }
+
+    if event.need_rescan()
+        || event.paths.is_empty()
+        || matches!(
+            event.kind,
+            EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+        )
+    {
+        return true;
+    }
+
+    event.paths.iter().any(|p| {
+        p.is_dir()
+            || p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+            })
+    })
+}
+
 fn spawn_manifest_watcher(
     reloader: DevManifestReloader,
     debounce: Duration,
@@ -508,18 +762,10 @@ fn spawn_manifest_watcher(
 
     let mut watcher: RecommendedWatcher =
         notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                let touches_yaml = event.paths.is_empty()
-                    || event.paths.iter().any(|p| {
-                        p.is_dir()
-                            || matches!(
-                                p.extension().and_then(|e| e.to_str()),
-                                Some("yaml" | "yml")
-                            )
-                    });
-                if touches_yaml {
-                    let _ = tx.try_send(());
-                }
+            if let Ok(event) = res
+                && is_manifest_change_event(&event)
+            {
+                let _ = tx.try_send(());
             }
         })
         .context("failed initializing filesystem manifest watcher")?;
@@ -546,11 +792,17 @@ fn spawn_manifest_watcher(
                     // Debounce bursty editor write/rename sequences before reloading once.
                     tokio::time::sleep(debounce).await;
                     while rx.try_recv().is_ok() {}
+                    tracing::debug!(
+                        manifests_dir = %reloader.manifests_dir().display(),
+                        "manifest change detected; reloading dev bundle"
+                    );
                     match reloader.reload_once().await {
                         Ok(ReloadOutcome::Published { digest }) => {
                             tracing::info!(%digest, "hot-reloaded manifest bundle");
                         }
-                        Ok(ReloadOutcome::Unchanged { .. }) => {}
+                        Ok(ReloadOutcome::Unchanged { digest }) => {
+                            tracing::debug!(%digest, "manifest reload produced unchanged bundle digest");
+                        }
                         Err(err) => {
                             tracing::error!(%err, "manifest hot-reload rejected; previous bundle stays active");
                         }
@@ -596,7 +848,14 @@ fn format_dev_startup_banner(
 ///
 /// Propagates startup, manifest watcher, or daemon shutdown errors.
 pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
-    init_dev_logging();
+    init_dev_logging(args.verbose);
+    tracing::info!(
+        manifests_dir = %args.manifests.display(),
+        backend = %args.backend,
+        http_bind = %args.http_bind,
+        verbose = args.verbose,
+        "starting micro-agents dev runtime"
+    );
     let handle = start_dev_runtime(args, config, Duration::from_millis(args.debounce_ms)).await?;
     println!("{}", handle.startup_banner());
 
@@ -614,4 +873,87 @@ pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
 
     handle.shutdown().await?;
     Ok("Dev runtime stopped cleanly.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::{DataChange, Flag, MetadataKind, RenameMode};
+    use tempfile::TempDir;
+
+    #[test]
+    fn manifest_watcher_ignores_read_access_and_metadata_events() {
+        let tmp = TempDir::new().unwrap();
+        let agents_dir = tmp.path().join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let yaml_path = agents_dir.join("dummy.yaml");
+        fs::write(&yaml_path, "name: dummy\n").unwrap();
+
+        let ignored = [
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(agents_dir.clone()),
+            Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Access(AccessKind::Read)).add_path(yaml_path.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read))).add_path(agents_dir),
+            Event::new(EventKind::Modify(ModifyKind::Metadata(
+                MetadataKind::AccessTime,
+            )))
+            .add_path(yaml_path.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Other).add_path(yaml_path),
+        ];
+
+        for event in ignored {
+            assert!(
+                !is_manifest_change_event(&event),
+                "read-only/non-mutating event must not trigger reload: {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_watcher_triggers_on_yaml_and_folder_mutations_and_rescan() {
+        let tmp = TempDir::new().unwrap();
+        let agents_dir = tmp.path().join("agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        let yaml_path = agents_dir.join("dummy.yaml");
+        let uppercase_yml = agents_dir.join("DUMMY.YML");
+        let missing_folder = tmp.path().join("triggers");
+        let txt_path = agents_dir.join("notes.txt");
+
+        let triggering = [
+            Event::new(EventKind::Create(CreateKind::File)).add_path(yaml_path.clone()),
+            Event::new(EventKind::Create(CreateKind::File)).add_path(uppercase_yml),
+            Event::new(EventKind::Create(CreateKind::Folder)).add_path(agents_dir),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(yaml_path.clone()),
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(yaml_path.clone()),
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(missing_folder),
+            Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+                .add_path(yaml_path.clone()),
+            Event::new(EventKind::Any).add_path(yaml_path),
+            Event::new(EventKind::Other).set_flag(Flag::Rescan),
+        ];
+
+        for event in triggering {
+            assert!(
+                is_manifest_change_event(&event),
+                "mutating manifest event must trigger reload: {event:?}"
+            );
+        }
+
+        let non_yaml_write =
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path(txt_path);
+        assert!(
+            !is_manifest_change_event(&non_yaml_write),
+            "non-YAML file write must not trigger reload"
+        );
+    }
 }

@@ -1903,7 +1903,6 @@ dependencies = [
  "tokio",
  "toml",
  "ulid",
- "walkdir",
  "zeroize",
 ]
 
@@ -2003,7 +2002,6 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
- "futures",
  "globset",
  "http",
  "http-body-util",
@@ -2136,7 +2134,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

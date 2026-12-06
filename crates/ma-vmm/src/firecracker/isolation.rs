@@ -1,4 +1,4 @@
-//! Firecracker child isolation modes (`direct` rootless default with seccomp Level 2 and
+//! Firecracker child isolation modes (`direct` rootless default with built-in strict seccomp and
 //! `PR_SET_PDEATHSIG(SIGKILL)`, plus opt-in `jailer`) and `/dev/kvm` preflight checks.
 
 use std::io;
@@ -9,15 +9,19 @@ use ma_core::traits::VmmError;
 
 /// Canonical Linux KVM device path.
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
-/// Firecracker seccomp Level 2 (strict system call filtering enabled by default).
-pub const SECCOMP_LEVEL_STRICT: &str = "2";
+/// Pinned Firecracker release version targeted by launch flags and API calls.
+///
+/// Firecracker `v1.10.1` enables strict seccomp filtering by default and removed the legacy
+/// `--seccomp-level` CLI flag. Upgrades must be performed manually after reviewing Firecracker
+/// CLI deprecations and behavior changes.
+pub const PINNED_FIRECRACKER_VERSION: &str = "v1.10.1";
 /// Maximum Firecracker jailer `--id` length enforced by Firecracker upstream.
 pub const MAX_JAILER_ID_LEN: usize = 64;
 
 /// Isolation strategy for launching each Firecracker child process.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum IsolationMode {
-    /// Rootless default: spawns `firecracker` directly with `--seccomp-level 2` and
+    /// Rootless default: spawns `firecracker` directly with default strict seccomp filtering and
     /// `PR_SET_PDEATHSIG(SIGKILL)` inside a delegated `cgroup v2` leaf.
     #[default]
     Direct,
@@ -102,7 +106,10 @@ pub fn sanitize_jailer_id(sandbox_id: &SandboxId) -> Result<String, VmmError> {
     Ok(normalized)
 }
 
-/// Builds the rootless `direct` Firecracker launch specification with `--seccomp-level 2`.
+/// Builds the rootless `direct` Firecracker launch specification for [`PINNED_FIRECRACKER_VERSION`].
+///
+/// Strict seccomp filtering is enabled by default in Firecracker `v1.10.1`, so neither
+/// `--no-seccomp` nor the removed `--seccomp-level` flag is passed.
 #[must_use]
 pub fn build_direct_launch_spec(
     firecracker_binary: &Path,
@@ -115,8 +122,6 @@ pub fn build_direct_launch_spec(
         api_sock.to_string_lossy().into_owned(),
         "--id".to_owned(),
         id,
-        "--seccomp-level".to_owned(),
-        SECCOMP_LEVEL_STRICT.to_owned(),
     ];
     LaunchSpec {
         program: firecracker_binary.to_path_buf(),
@@ -126,7 +131,7 @@ pub fn build_direct_launch_spec(
     }
 }
 
-/// Builds the opt-in `jailer` launch specification targeting `cgroup v2` and seccomp Level 2.
+/// Builds the opt-in `jailer` launch specification targeting `cgroup v2` and [`PINNED_FIRECRACKER_VERSION`].
 ///
 /// # Errors
 ///
@@ -177,11 +182,6 @@ pub fn build_jailer_launch_spec(
         args.push("--parent-cgroup".to_owned());
         args.push(parent_cg.clone());
     }
-
-    // Forward strict seccomp Level 2 to the jailed Firecracker process.
-    args.push("--".to_owned());
-    args.push("--seccomp-level".to_owned());
-    args.push(SECCOMP_LEVEL_STRICT.to_owned());
 
     Ok(LaunchSpec {
         program: jailer.jailer_binary.clone(),
@@ -252,6 +252,10 @@ pub fn check_kvm_device(kvm_path: &Path) -> Result<(), VmmError> {
 
 /// Registers `PR_SET_PDEATHSIG(SIGKILL)` on a newly forked Firecracker child process so any
 /// abrupt termination of the Runtime daemon immediately kills all Sandbox VMM children.
+///
+/// # Errors
+///
+/// Returns an I/O error if `prctl(PR_SET_PDEATHSIG, SIGKILL)` fails.
 ///
 /// # Safety
 ///

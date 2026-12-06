@@ -602,7 +602,7 @@ fn hash_file(path: &Path) -> Result<(u64, String), WorkspaceError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut total = 0_u64;
-    let mut buf = [0_u8; 64 * 1024];
+    let mut buf = vec![0_u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {

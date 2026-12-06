@@ -5,7 +5,7 @@ use ma_core::traits::ResourceProbe;
 use ma_vmm::firecracker::cgroup::{
     CgroupLeaf, CgroupResourceProbe, cgroup_leaf_name, compute_cgroup_memory_max_bytes,
     parse_cpu_stat, parse_memory_bytes, parse_memory_events, parse_proc_memory,
-    parse_proc_self_cgroup,
+    parse_proc_self_cgroup, resolve_delegated_cgroup_root,
 };
 
 #[test]
@@ -119,4 +119,110 @@ fn cgroup_resource_probe_reports_leaf_oom_and_scratch_bytes() {
     assert_eq!(snap.cpu_time_ms, 50);
     assert!(snap.oom_killed);
     assert_eq!(snap.scratch_bytes, 8192);
+}
+
+#[test]
+fn resolves_nearest_writable_delegated_cgroup_ancestor_with_memory_controller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mount = tmp.path();
+
+    // Simulate systemd user@1000.service -> app.slice -> run-123.scope hierarchy.
+    let user_svc = mount.join("user.slice/user-1000.slice/user@1000.service");
+    let app_slice = user_svc.join("app.slice");
+    let scope = app_slice.join("run-123.scope");
+    fs::create_dir_all(&scope).unwrap();
+
+    fs::write(user_svc.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(user_svc.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    fs::write(user_svc.join("cgroup.procs"), "").unwrap();
+
+    fs::write(app_slice.join("cgroup.controllers"), "cpu pids\n").unwrap();
+    fs::write(app_slice.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(app_slice.join("cgroup.procs"), "").unwrap();
+
+    fs::write(scope.join("cgroup.controllers"), "cpu pids\n").unwrap();
+    fs::write(scope.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(scope.join("cgroup.procs"), "4242\n").unwrap();
+
+    let resolved = resolve_delegated_cgroup_root(
+        mount,
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/run-123.scope",
+    );
+    assert_eq!(resolved.as_deref(), Some(user_svc.as_path()));
+}
+
+#[test]
+fn enables_memory_controller_on_empty_delegated_service_parent_above_subgroup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mount = tmp.path();
+
+    // Simulate micro-agents.service (Delegate=yes, DelegateSubgroup=daemon).
+    let service_dir = mount.join("system.slice/micro-agents.service");
+    let daemon_leaf = service_dir.join("daemon");
+    fs::create_dir_all(&daemon_leaf).unwrap();
+
+    fs::write(service_dir.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(service_dir.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(service_dir.join("cgroup.procs"), "").unwrap();
+
+    fs::write(daemon_leaf.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(daemon_leaf.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(daemon_leaf.join("cgroup.procs"), "9001\n").unwrap();
+
+    let resolved =
+        resolve_delegated_cgroup_root(mount, "/system.slice/micro-agents.service/daemon");
+    assert_eq!(resolved.as_deref(), Some(service_dir.as_path()));
+    let subtree = fs::read_to_string(service_dir.join("cgroup.subtree_control")).unwrap();
+    assert!(subtree.contains("memory"));
+}
+
+#[test]
+fn rejects_unwritable_root_cgroup_and_accepts_writable_root_cgroup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mount = tmp.path();
+    fs::write(mount.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+    fs::write(mount.join("cgroup.subtree_control"), "cpu memory pids\n").unwrap();
+    let procs = mount.join("cgroup.procs");
+    fs::write(&procs, "1\n").unwrap();
+
+    // Writable root cgroup (e.g. root user in `/`) resolves to mount root.
+    assert_eq!(
+        resolve_delegated_cgroup_root(mount, "/").as_deref(),
+        Some(mount)
+    );
+
+    // Read-only cgroup.procs (e.g. unprivileged user in `/`) must be rejected.
+    let mut perms = fs::metadata(&procs).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&procs, perms).unwrap();
+
+    assert_eq!(resolve_delegated_cgroup_root(mount, "/"), None);
+
+    // Restore write bit so tempdir cleanup succeeds on Windows.
+    let mut rw_perms = fs::metadata(&procs).unwrap().permissions();
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "test cleanup restores write permission on a private tempdir file"
+    )]
+    rw_perms.set_readonly(false);
+    fs::set_permissions(&procs, rw_perms).unwrap();
+}
+
+#[test]
+fn returns_none_when_no_ancestor_exposes_memory_controller() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mount = tmp.path();
+    let leaf = mount.join("user.slice/session");
+    fs::create_dir_all(&leaf).unwrap();
+    fs::write(mount.join("cgroup.controllers"), "cpu pids\n").unwrap();
+    fs::write(mount.join("cgroup.subtree_control"), "cpu pids\n").unwrap();
+    fs::write(mount.join("cgroup.procs"), "").unwrap();
+    fs::write(leaf.join("cgroup.controllers"), "cpu pids\n").unwrap();
+    fs::write(leaf.join("cgroup.subtree_control"), "").unwrap();
+    fs::write(leaf.join("cgroup.procs"), "123\n").unwrap();
+
+    assert_eq!(
+        resolve_delegated_cgroup_root(mount, "/user.slice/session"),
+        None
+    );
 }

@@ -129,10 +129,6 @@ async fn env_file_provider_parses_quotes_comments_and_reloads_live() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end encrypted_file lifecycle: encrypt, reload, delete, and key rotation"
-)]
 async fn encrypted_file_provider_encrypts_reloads_deletes_and_rotates_key() {
     let tmp = TempDir::new().unwrap();
     let enc_path = tmp.path().join("secrets.enc");
@@ -167,12 +163,7 @@ async fn encrypted_file_provider_encrypts_reloads_deletes_and_rotates_key() {
     assert!(!raw_disk.contains("sk-ant-super-secret-value"));
     assert!(!raw_disk.contains("anthropic_api_key"));
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&enc_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert_owner_only_mode(&enc_path);
 
     // Debug output must never leak raw secret values
     let dbg = format!("{writer:?}");
@@ -256,4 +247,15 @@ async fn encrypted_file_provider_encrypts_reloads_deletes_and_rotates_key() {
             .expose_bytes(),
         b"sk-ant-super-secret-value"
     );
+}
+
+fn assert_owner_only_mode(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }

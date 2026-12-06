@@ -1,0 +1,67 @@
+# Schema-valid V1 Micro Agent manifest template (crates/ma-core/src/manifest.rs).
+# All fields follow `#[serde(deny_unknown_fields)]` — omit unused optional fields cleanly.
+schema_version: "v1"
+name: "<agent-name>"
+version: "1.0.0"
+description: "Test Micro Agent powered by <agent-cli>."
+image: "local/<agent-name>@sha256:<64-char-lowercase-hex-digest>"
+
+resources:
+  vcpus: 2
+  memory_mib: 1024
+  scratch_disk_mib: 1024
+timeout: "5m"
+
+cli:
+  # Supported profiles: claude | codex | opencode | custom
+  profile: custom
+  # Supported output modes: file (/run/output.json) | stdout_json
+  output_mode: file
+  # Optional command & args matching the smoke-tested invocation
+  command: "/usr/local/bin/<agent-wrapper>"
+  args: []
+  # Optional working directory (defaults to /workspace)
+  # workdir: "/workspace"
+
+secrets:
+  llm_api_key:
+    env: ANTHROPIC_API_KEY
+
+# Optional static env vars (manifest precedence: Runtime > manifest > OCI)
+# env:
+#   FOO: "bar"
+
+egress:
+  # Empty allowlist permits only hosts bound via host-side Credential Profiles in runtime.toml
+  allow: []
+
+# Optional downstream consultations:
+# consults:
+#   - agent: "sheriff@^1.0"
+#     modes: [sync]
+
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [task]
+  properties:
+    task:
+      type: string
+      minLength: 1
+
+output_schema:
+  type: object
+  additionalProperties: false
+  required: [status, summary]
+  properties:
+    status:
+      enum: [ok, error]
+    summary:
+      type: string
+      minLength: 1
+
+prompt_template: |
+  Complete the following task in `/workspace`:
+  {{ input.task }}
+
+  Write your final JSON result matching the required output schema to `/run/output.json`.

@@ -253,6 +253,17 @@ pub(crate) async fn run_sandbox_invocation(
     };
 
     let boot_start = Instant::now();
+    tracing::info!(
+        sandbox_id = %ctx.sandbox_id,
+        invocation_id = %inv.id,
+        flow = %ctx.flow_name,
+        step_id = %inv.step_id,
+        agent = %ctx.agent.name,
+        backend = %ctx.backend.name(),
+        egress_enabled,
+        workspace_mode = ?workspace_mode,
+        "starting sandbox invocation"
+    );
     let spec = SandboxSpec {
         sandbox_id: ctx.sandbox_id.clone(),
         invocation_id: inv.id.clone(),
@@ -427,6 +438,37 @@ pub(crate) async fn run_sandbox_invocation(
         "sandbox terminated by cgroup OOM killer".clone_into(&mut fail.detail);
     }
 
+    match &result {
+        Ok((_out, artifacts)) => {
+            tracing::info!(
+                sandbox_id = %ctx.sandbox_id,
+                invocation_id = %inv.id,
+                agent = %ctx.agent.name,
+                artifacts = artifacts.len(),
+                boot_ms = ?inv.phase_timings.boot_ms,
+                exec_ms = ?inv.phase_timings.exec_ms,
+                harvest_ms = ?inv.phase_timings.harvest_ms,
+                teardown_ms = ?inv.phase_timings.teardown_ms,
+                "sandbox invocation succeeded"
+            );
+        }
+        Err(fail) => {
+            tracing::warn!(
+                sandbox_id = %ctx.sandbox_id,
+                invocation_id = %inv.id,
+                agent = %ctx.agent.name,
+                failure_class = ?fail.failure_class,
+                failure_code = ?fail.failure_code,
+                exit_code = ?fail.exit_code,
+                detail = %fail.detail,
+                boot_ms = ?inv.phase_timings.boot_ms,
+                exec_ms = ?inv.phase_timings.exec_ms,
+                teardown_ms = ?inv.phase_timings.teardown_ms,
+                "sandbox invocation failed"
+            );
+        }
+    }
+
     result
 }
 
@@ -478,6 +520,13 @@ async fn boot_and_stage(
         }
         res = handshake_ready_and_prepare(handle, workspace_mode, egress_enabled, proxy_ca_pem) => res?,
     };
+    tracing::debug!(
+        sandbox_id = %ctx.sandbox_id,
+        agent = %ctx.agent.name,
+        workspace_mode = ?workspace_mode,
+        egress_enabled,
+        "guest supervisor Ready/Prepare handshake completed"
+    );
 
     tokio::select! {
         biased;
@@ -496,6 +545,12 @@ async fn boot_and_stage(
             ctx.extra_staged_files,
         ) => res?,
     }
+    tracing::debug!(
+        sandbox_id = %ctx.sandbox_id,
+        agent = %ctx.agent.name,
+        extra_files = ctx.extra_staged_files.len(),
+        "staged /run files into sandbox"
+    );
     Ok(ctrl)
 }
 

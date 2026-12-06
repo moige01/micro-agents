@@ -100,6 +100,10 @@ async fn daemon_vz_backend_arm_runs_macos_preflight_guard() {
 #[tokio::test]
 async fn dev_vz_backend_arm_runs_macos_preflight_guard() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("agents")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("flows")).unwrap();
+    std::fs::write(tmp.path().join("agents/a.yaml"), "schema_version: v1\n").unwrap();
+    std::fs::write(tmp.path().join("flows/f.yaml"), "schema_version: v1\n").unwrap();
     let cfg = RuntimeConfig {
         runtime_dir: tmp.path().to_path_buf(),
         ..RuntimeConfig::default()
@@ -109,6 +113,7 @@ async fn dev_vz_backend_arm_runs_macos_preflight_guard() {
         http_bind: "127.0.0.1:0".to_owned(),
         backend: "vz".to_owned(),
         debounce_ms: 50,
+        verbose: 0,
     };
 
     #[cfg(not(target_os = "macos"))]

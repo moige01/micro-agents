@@ -596,6 +596,7 @@ pub fn render_systemd_unit(
          Group=micro-agents\n\
          SupplementaryGroups=kvm\n\
          Delegate=yes\n\
+         DelegateSubgroup=daemon\n\
          LoadCredential=master.key:/etc/micro-agents/master.key\n\
          ProtectSystem=strict\n\
          ProtectHome=yes\n\

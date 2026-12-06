@@ -483,10 +483,31 @@ impl WorkspaceCache {
         &self,
         req: &WorkspacePrepRequest,
     ) -> Result<WorkspaceLease, WorkspaceError> {
-        match req {
-            WorkspacePrepRequest::Git(git_req) => self.prepare_git(git_req).await,
-            WorkspacePrepRequest::LocalPath(local_req) => self.prepare_local(local_req).await,
-        }
+        let lease = match req {
+            WorkspacePrepRequest::Git(git_req) => {
+                tracing::debug!(
+                    repo = %git_req.repo,
+                    head_sha = %git_req.head_sha,
+                    mode = ?git_req.mode,
+                    "preparing git workspace snapshot"
+                );
+                self.prepare_git(git_req).await?
+            }
+            WorkspacePrepRequest::LocalPath(local_req) => {
+                tracing::debug!(
+                    path = %local_req.path.display(),
+                    flow_run_id = %local_req.flow_run_id,
+                    mode = ?local_req.mode,
+                    "preparing ephemeral local_path workspace snapshot"
+                );
+                self.prepare_local(local_req).await?
+            }
+        };
+        tracing::debug!(
+            image_path = %lease.image_path().display(),
+            "workspace snapshot ready"
+        );
+        Ok(lease)
     }
 
     /// Evicts unmounted snapshots exceeding `snapshot_idle_ttl` or `max_snapshot_cache_bytes`.

@@ -85,7 +85,7 @@ impl VsockStreamFactory for LinuxVsockStreamFactory {
     fn connect(&self) -> Result<Box<dyn ConsultStream>, ClientError> {
         use std::fs::File;
         use std::io;
-        use std::mem::{size_of, zeroed};
+        use std::mem::zeroed;
         use std::os::unix::io::{FromRawFd, OwnedFd};
 
         // SAFETY: `libc::socket` creates a new file descriptor with `SOCK_CLOEXEC` and no pointers.
@@ -99,7 +99,8 @@ impl VsockStreamFactory for LinuxVsockStreamFactory {
 
         // SAFETY: `sockaddr_vm` is a plain C POD struct where all-zeros is valid initialization.
         let mut addr: libc::sockaddr_vm = unsafe { zeroed() };
-        addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+        addr.svm_family =
+            libc::sa_family_t::try_from(libc::AF_VSOCK).expect("AF_VSOCK fits in sa_family_t");
         addr.svm_port = self.port;
         addr.svm_cid = self.cid;
 

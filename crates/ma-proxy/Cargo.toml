@@ -19,7 +19,6 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
-futures.workspace = true
 globset.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -30,7 +29,6 @@ parking_lot.workspace = true
 rcgen.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
@@ -44,6 +42,7 @@ webpki-roots.workspace = true
 
 [dev-dependencies]
 ma-store.workspace = true
+rustls-pemfile.workspace = true
 tempfile.workspace = true
 
 [lints]

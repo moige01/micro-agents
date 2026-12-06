@@ -117,6 +117,13 @@ async fn start_flow_run(
         .await
         .map_err(|err| ProblemDetails::internal(err.to_string()))?;
 
+    tracing::debug!(
+        flow = %flow_name,
+        bundle_digest = %digest,
+        available_flows = bundle.flows.len(),
+        "received operator request to start flow run"
+    );
+
     let input = if req.input.is_null() {
         serde_json::json!({})
     } else {
@@ -139,6 +146,7 @@ async fn start_flow_run(
         Vec::new()
     };
 
+    let bundle_digest_for_log = digest.clone();
     let flow_result = state
         .flow_runner
         .execute_flow(&bundle, digest, &flow_name, input, None)
@@ -153,10 +161,18 @@ async fn start_flow_run(
     let result = flow_result.map_err(|err| {
         let instance = format!("/api/v1/flows/{flow_name}/runs");
         if err.is_not_found() {
+            tracing::warn!(
+                flow = %flow_name,
+                bundle_digest = %bundle_digest_for_log,
+                available_flows = bundle.flows.len(),
+                "flow not found in active manifest bundle"
+            );
             ProblemDetails::not_found(err.to_string()).with_instance(instance)
         } else if err.is_invalid_input() {
+            tracing::warn!(flow = %flow_name, %err, "flow run input rejected");
             ProblemDetails::unprocessable(err.to_string(), Vec::new()).with_instance(instance)
         } else {
+            tracing::error!(flow = %flow_name, %err, "flow run execution failed");
             ProblemDetails::internal(err.to_string()).with_instance(instance)
         }
     })?;

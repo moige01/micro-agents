@@ -161,7 +161,7 @@ pub trait GuestRuntime: Send + Sync {
 }
 
 /// Real Linux PID 1 [`GuestRuntime`] executing kernel `mount`, `chroot`, `setsid`, `setuid`,
-/// `openat`/`O_NOFOLLOW`, `umount2`, and `reboot` syscalls inside a Firecracker MicroVM.
+/// `openat`/`O_NOFOLLOW`, `umount2`, and `reboot` syscalls inside a Firecracker `MicroVM`.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct LinuxGuestRuntime {
@@ -419,6 +419,10 @@ mod linux_impl {
             Ok(PROXY_CA_GUEST_PATH.to_owned())
         }
 
+        #[expect(
+            clippy::similar_names,
+            reason = "trait signature pairs POSIX agent_uid and agent_gid"
+        )]
         fn write_staged_file(
             &self,
             rel_path: &str,
@@ -440,7 +444,7 @@ mod linux_impl {
                 fs::create_dir_all(parent)?;
             }
             if !target_path.exists() {
-                fs::write(&target_path, &[])?;
+                fs::write(&target_path, [])?;
             }
 
             if read_only {
@@ -470,6 +474,10 @@ mod linux_impl {
             Ok(())
         }
 
+        #[expect(
+            clippy::similar_names,
+            reason = "trait signature pairs POSIX agent_uid and agent_gid"
+        )]
         fn prepare_writable_run_dirs(
             &self,
             agent_uid: u32,
@@ -516,15 +524,17 @@ mod linux_impl {
         }
 
         fn spawn_cli(&self, req: ExecRequest) -> Result<Box<dyn ManagedChild>, SupervisorError> {
-            let merged_c = CString::new(MERGED_DIR)
-                .map_err(|_| SupervisorError::exec_failed("invalid MERGED_DIR"))?;
+            let merged_c = CString::new(MERGED_DIR).map_err(|err| {
+                SupervisorError::exec_failed(format!("invalid MERGED_DIR: {err}"))
+            })?;
             let workdir = if req.workdir.is_empty() {
                 "/".to_owned()
             } else {
                 req.workdir
             };
-            let workdir_c = CString::new(workdir)
-                .map_err(|_| SupervisorError::exec_failed("workdir contains NUL"))?;
+            let workdir_c = CString::new(workdir).map_err(|err| {
+                SupervisorError::exec_failed(format!("workdir contains NUL: {err}"))
+            })?;
             let root_c = CString::new("/").expect("static '/' contains no NUL");
 
             let mut cmd = Command::new(&req.command);
@@ -561,14 +571,15 @@ mod linux_impl {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())
-                });
-            }
+                })
+            };
 
             let child = cmd.spawn().map_err(|err| {
                 SupervisorError::exec_failed(format!("failed spawning '{}': {err}", req.command))
             })?;
-            let pgid = libc::pid_t::try_from(child.id())
-                .map_err(|_| SupervisorError::exec_failed("child PID out of pid_t range"))?;
+            let pgid = libc::pid_t::try_from(child.id()).map_err(|err| {
+                SupervisorError::exec_failed(format!("child PID out of pid_t range: {err}"))
+            })?;
 
             Ok(Box::new(LinuxManagedChild { child, pgid }))
         }
@@ -607,9 +618,7 @@ mod linux_impl {
 
         fn shutdown_vm(&self) -> Result<(), SupervisorError> {
             // SAFETY: `sync` has no preconditions.
-            unsafe {
-                libc::sync();
-            }
+            unsafe { libc::sync() };
             for target in [
                 format!("{MERGED_DIR}/workspace"),
                 format!("{MERGED_DIR}/run"),
@@ -623,17 +632,15 @@ mod linux_impl {
             ] {
                 if let Ok(c_target) = CString::new(target) {
                     // SAFETY: `c_target` is a valid NUL-terminated path string.
-                    unsafe {
-                        libc::umount2(c_target.as_ptr(), libc::MNT_DETACH);
-                    }
+                    unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
                 }
             }
             // SAFETY: Issuing `LINUX_REBOOT_CMD_RESTART` from PID 1 triggers Firecracker's
             // clean i8042 reset controller so the VMM exits with `exit_code = 0`.
             unsafe {
                 libc::sync();
-                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-            }
+                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART)
+            };
             Ok(())
         }
     }
@@ -691,25 +698,37 @@ mod linux_impl {
         flags: libc::c_ulong,
         data: Option<&str>,
     ) -> io::Result<()> {
-        let c_source = CString::new(source)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
-        let c_target = CString::new(target)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target contains NUL"))?;
-        let c_fstype =
-            if fstype.is_empty() {
-                None
-            } else {
-                Some(CString::new(fstype).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "fstype contains NUL")
-                })?)
-            };
-        let c_data =
-            match data {
-                Some(d) => Some(CString::new(d).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "data contains NUL")
-                })?),
-                None => None,
-            };
+        let c_source = CString::new(source).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("source contains NUL: {err}"),
+            )
+        })?;
+        let c_target = CString::new(target).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("target contains NUL: {err}"),
+            )
+        })?;
+        let c_fstype = if fstype.is_empty() {
+            None
+        } else {
+            Some(CString::new(fstype).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("fstype contains NUL: {err}"),
+                )
+            })?)
+        };
+        let c_data = match data {
+            Some(d) => Some(CString::new(d).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("data contains NUL: {err}"),
+                )
+            })?),
+            None => None,
+        };
 
         let fstype_ptr = c_fstype.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         let data_ptr = c_data
@@ -733,8 +752,12 @@ mod linux_impl {
     }
 
     fn chown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path contains NUL: {err}"),
+            )
+        })?;
         // SAFETY: `c_path` is a valid NUL-terminated path string.
         if unsafe { libc::chown(c_path.as_ptr(), uid, gid) } != 0 {
             return Err(io::Error::last_os_error());

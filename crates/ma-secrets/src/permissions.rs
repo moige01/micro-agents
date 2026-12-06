@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rand::RngCore;
@@ -16,10 +18,7 @@ use rand::RngCore;
 /// Returns an I/O error if setting filesystem permissions fails on Unix.
 pub fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     #[cfg(not(unix))]
     tracing::debug!(
         path = %path.display(),
@@ -75,9 +74,6 @@ fn open_temp_file(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    opts.mode(0o600);
     opts.open(path)
 }
