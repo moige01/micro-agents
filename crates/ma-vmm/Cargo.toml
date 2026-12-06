@@ -1,0 +1,38 @@
+[package]
+name = "ma-vmm"
+description = "SandboxBackend implementations including FakeSandboxBackend, Linux/WSL 2 FirecrackerBackend, and macOS VzBackend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+test-util = []
+
+[dependencies]
+ma-core.workspace = true
+ma-proto = { workspace = true, features = ["tokio"] }
+ma-vz-helper.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sysinfo.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

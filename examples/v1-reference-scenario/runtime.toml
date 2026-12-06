@@ -1,0 +1,95 @@
+schema_version = "v1"
+runtime_dir = "/var/lib/micro-agents"
+
+[vmm]
+backend = "firecracker"                 # "firecracker" (Linux/WSL 2) | "vz" (macOS)
+isolation_mode = "direct"               # "direct" (rootless default) | "jailer" (hardened Linux VPS)
+boot_timeout = "10s"
+heartbeat_interval = "5s"
+heartbeat_timeout = "15s"
+teardown_grace = "5s"
+shutdown_drain_timeout = "30s"
+
+[listeners.operator]
+uds_path = "/run/micro-agents/runtime.sock"
+http_bind = "127.0.0.1:8080"            # Opt-in; auth required in daemon mode (token -> HttpOnly session cookie)
+
+[listeners.webhooks]
+http_bind = "0.0.0.0:8081"              # Serves ONLY HMAC/token-verified /webhooks/v1/{trigger}
+
+[listeners.observability]
+http_bind = "127.0.0.1:9090"            # Serves ONLY /metrics, /healthz, /readyz
+
+[object_store]
+url = "file:///var/lib/micro-agents/objects"
+
+[secrets]
+provider = "encrypted_file"             # "env_file" | "encrypted_file"
+file = "/var/lib/micro-agents/secrets.enc"
+master_key_file = "/run/credentials/micro-agents.service/master.key"
+
+[scheduler]
+vcpu_oversubscription = 2.0
+reserved_consult_ratio = 0.20
+reserved_consult_min_memory_mib = 512
+reserved_consult_min_vcpus = 1
+max_sandboxes = 16
+max_queue_depth = 200
+max_queue_wait = "10m"
+starvation_threshold = "30s"
+max_concurrent_image_pulls = 4
+max_infra_retries = 1
+spawn_breaker_threshold = 5
+
+[workspaces]
+max_concurrent_workspace_preps = 4
+workspace_prep_timeout = "120s"
+max_workspace_size_mib = 2048
+max_mirror_cache_gib = 10
+max_snapshot_cache_gib = 10
+snapshot_idle_ttl = "24h"
+
+[egress.ceiling]
+deny_domains = ["*.internal", "metadata.google.internal"]
+sentinel_exfiltration_mode = "block_and_flag"  # or "terminate_sandbox"
+
+# --- Typed Host-Side Credential Profiles ---
+
+[credentials.anthropic-prod]
+type = "static_header"
+secret = "anthropic_api_key"
+hosts = ["api.anthropic.com"]
+header = "x-api-key"
+
+[credentials.github-webhook]
+type = "hmac_secret"
+algorithm = "sha256"
+secret = "github_pr_webhook_hmac"
+
+[credentials.github-read]
+type = "github_app"
+app_id = 123456
+installation_id = 98765432
+private_key_secret = "github_app_private_key"
+permissions = { contents = "read", pull_requests = "read" }
+
+[credentials.github-write]
+type = "github_app"
+app_id = 123456
+installation_id = 98765432
+private_key_secret = "github_app_private_key"
+permissions = { pull_requests = "write" }
+
+[credentials.gitlab-webhook]
+type = "static_token"
+secret = "gitlab_mr_webhook_token"
+
+[credentials.gitlab-read]
+type = "gitlab_token"
+secret = "gitlab_read_pat"
+host = "gitlab.com"
+
+[credentials.gitlab-write]
+type = "gitlab_token"
+secret = "gitlab_write_pat"
+host = "gitlab.com"

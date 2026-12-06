@@ -1,0 +1,176 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ma-proto",
+    "crates/ma-core",
+    "crates/ma-store",
+    "crates/ma-secrets",
+    "crates/ma-vmm",
+    "crates/ma-scheduler",
+    "crates/ma-workspace",
+    "crates/ma-connectors",
+    "crates/ma-flow",
+    "crates/ma-proxy",
+    "crates/ma-obs",
+    "crates/ma-consult",
+    "crates/ma-consult-bin",
+    "crates/ma-guest-supervisor",
+    "crates/ma-vz-helper",
+    "crates/ma-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Workspace crates
+ma-proto = { path = "crates/ma-proto" }
+ma-core = { path = "crates/ma-core" }
+ma-store = { path = "crates/ma-store" }
+ma-secrets = { path = "crates/ma-secrets" }
+ma-vmm = { path = "crates/ma-vmm" }
+ma-scheduler = { path = "crates/ma-scheduler" }
+ma-workspace = { path = "crates/ma-workspace" }
+ma-connectors = { path = "crates/ma-connectors" }
+ma-flow = { path = "crates/ma-flow" }
+ma-proxy = { path = "crates/ma-proxy" }
+ma-obs = { path = "crates/ma-obs" }
+ma-consult = { path = "crates/ma-consult" }
+ma-vz-helper = { path = "crates/ma-vz-helper" }
+
+# Async / Concurrency
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tokio-stream = "0.1"
+async-stream = "0.3"
+futures = "0.3"
+async-trait = "0.1"
+parking_lot = "0.12"
+dashmap = "6"
+arc-swap = "1"
+lru = "0.18"
+bytes = "1"
+
+# Wire / Serialization / Schemas
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+schemars = "0.8"
+jsonschema = "0.29"
+semver = { version = "1", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+ulid = "1"
+humantime = "2"
+humantime-serde = "1"
+hex = "0.4"
+base64 = "0.22"
+
+# Expression & Template Engines
+cel-interpreter = "0.9"
+minijinja = "2"
+
+# SQLite (single crate workspace-wide)
+rusqlite = { version = "0.40", features = ["bundled"] }
+
+# HTTP / Server / Client
+axum = { version = "0.8", features = ["macros", "ws"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "set-header", "timeout"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http = "1"
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+url = "2.5"
+mime_guess = "2"
+rust-embed = "8"
+ipnet = "2"
+socket2 = "0.6"
+webpki-roots = "1"
+globset = "0.4"
+
+# Crypto / Security
+aes-gcm = "0.10"
+hmac = "0.12"
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2.2"
+sha2 = "0.10"
+subtle = "2.6"
+tokio-rustls = "0.26"
+zeroize = { version = "1.9", features = ["derive"] }
+rand = "0.9"
+regex = "1"
+
+# CLI / Utilities
+clap = { version = "4", features = ["derive", "env"] }
+croner = "3"
+dirs = "5"
+notify = "8"
+sysinfo = "0.31"
+tempfile = "3"
+walkdir = "2.5"
+tar = "0.4"
+flate2 = "1.1"
+which = "7"
+libc = "0.2"
+
+# Errors / Tracing
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "warn"
+missing_debug_implementations = "warn"
+redundant_imports = "warn"
+redundant_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_lifetimes = "warn"
+
+[workspace.lints.clippy]
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+
+# Selected restriction and nursery lints from M-STATIC-VERIFICATION.
+allow_attributes_without_reason = "warn"
+as_pointer_underscore = "warn"
+assertions_on_result_states = "warn"
+clone_on_ref_ptr = "warn"
+deref_by_slicing = "warn"
+disallowed_script_idents = "warn"
+empty_drop = "warn"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets = "warn"
+fn_to_numeric_cast_any = "warn"
+if_then_some_else_none = "warn"
+map_err_ignore = "warn"
+redundant_type_annotations = "warn"
+renamed_function_params = "warn"
+semicolon_outside_block = "warn"
+undocumented_unsafe_blocks = "warn"
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+unneeded_field_pattern = "warn"
+unused_result_ok = "warn"
+too_long_first_doc_paragraph = "warn"
+
+# May cause issues with structured logging otherwise.
+literal_string_with_formatting_args = "allow"
+# Transitive third-party crates commonly pull multiple versions of utility crates.
+multiple_crate_versions = "allow"

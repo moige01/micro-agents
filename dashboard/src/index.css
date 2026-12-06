@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  --surface-base: #0c1117;
+  --surface-panel: #131a24;
+  --surface-inset: #192230;
+  --border-hairline: #243041;
+  --ink-primary: #e6edf5;
+  --ink-secondary: #8ea0b5;
+  --signal-active: #38bdf8;
+  --signal-ok: #34d399;
+  --signal-warn: #f59e0b;
+  --signal-danger: #f87171;
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--surface-base);
+    color: var(--ink-primary);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+
+  code,
+  pre,
+  kbd,
+  samp,
+  .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--signal-active);
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

@@ -1,0 +1,35 @@
+[package]
+name = "ma-connectors"
+description = "Compiled-in GitHub and GitLab Connectors (push webhooks, ETag pull polling) and host-only approval-gated Actions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ma-core.workspace = true
+ma-secrets.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+globset.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+ma-store.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

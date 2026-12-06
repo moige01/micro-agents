@@ -1,0 +1,23 @@
+[package]
+name = "ma-proto"
+description = "Five-port Guest-to-Host virtio-vsock CBOR wire protocol for Micro Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+ciborium.workspace = true
+serde.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util"] }
+
+[lints]
+workspace = true

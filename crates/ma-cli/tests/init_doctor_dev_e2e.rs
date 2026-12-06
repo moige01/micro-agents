@@ -1,0 +1,1036 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::get;
+use ma_cli::cli::context::OutputStyle;
+use ma_cli::cli::dev::{
+    DevArgs, DevManifestReloader, EphemeralDevToken, ReloadOutcome, cleanup_local_workspaces,
+    stage_local_workspaces_for_flow, start_dev_runtime,
+};
+use ma_cli::cli::doctor::{
+    CheckStatus, DoctorEnvironment, DoctorReport, KvmProbeResult, format_doctor_report, run_doctor,
+};
+use ma_cli::cli::init::{
+    ASSET_CHECKSUMS_FILENAME, AssetChecksumsFile, AssetManifest, AssetSpec,
+    CANONICAL_RUNTIME_SUBDIRS, InitReport, RecordedAssetChecksum, TargetPlatform,
+};
+use ma_cli::cli::run_cli_with_exit;
+use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
+use ma_core::ids::FlowRunId;
+use ma_core::manifest::load_bundle_from_dir;
+use ma_core::validate::{ValidationMode, validate_bundle};
+use ma_store::{BundleStore, LocalFsObjectStore};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use url::Url;
+
+const MICRO_AGENTS_BIN: &str = env!("CARGO_BIN_EXE_micro-agents");
+
+#[tokio::test]
+async fn init_creates_canonical_runtime_layout_and_starter_config_without_overwriting_existing() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+
+    let out = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "--json",
+        "init",
+    ])
+    .await
+    .expect("first init should succeed");
+
+    let report: InitReport =
+        serde_json::from_str(&out).expect("init --json must return InitReport");
+    assert_eq!(report.runtime_dir, runtime_dir);
+    assert!(report.runtime_toml_written);
+    for sub in CANONICAL_RUNTIME_SUBDIRS {
+        assert!(
+            runtime_dir.join(sub).is_dir(),
+            "expected canonical subdir '{sub}' to exist"
+        );
+    }
+
+    // Starter runtime.toml must strictly validate against RuntimeConfig (deny_unknown_fields).
+    let starter_toml = fs::read_to_string(&report.runtime_toml_path).unwrap();
+    let parsed = load_runtime_config(
+        Some(&starter_toml),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .expect("starter runtime.toml must parse cleanly");
+    assert_eq!(parsed.runtime_dir, runtime_dir);
+
+    // Custom edit must NOT be overwritten on a subsequent `init` without `--force`.
+    let custom_toml = format!(
+        "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nbackend = \"fake\"\n",
+        runtime_dir.display().to_string()
+    );
+    fs::write(&report.runtime_toml_path, &custom_toml).unwrap();
+
+    let out_second = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "--json",
+        "init",
+    ])
+    .await
+    .expect("second init should succeed");
+    let report_second: InitReport = serde_json::from_str(&out_second).unwrap();
+    assert!(!report_second.runtime_toml_written);
+    assert_eq!(
+        fs::read_to_string(&report.runtime_toml_path).unwrap(),
+        custom_toml
+    );
+
+    // `--force` overwrites existing runtime.toml.
+    let out_force = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "--json",
+        "init",
+        "--force",
+    ])
+    .await
+    .expect("init --force should succeed");
+    let report_force: InitReport = serde_json::from_str(&out_force).unwrap();
+    assert!(report_force.runtime_toml_written);
+    assert_ne!(
+        fs::read_to_string(&report.runtime_toml_path).unwrap(),
+        custom_toml
+    );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end verification of local file://, HTTP asset installs, platform filtering, checksums.json, and SHA-256 tamper rejection"
+)]
+async fn init_installs_checksum_verified_assets_from_local_and_http_and_rejects_tampered_sha256() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let src_dir = tmp.path().join("asset-sources");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let vmlinux_bytes = b"fake-vmlinux-kernel-image-v1";
+    let initramfs_bytes = b"fake-initramfs-with-guest-supervisor-and-ma-consult";
+    let firecracker_bytes = b"#!/bin/sh\necho firecracker\n";
+    let vz_helper_bytes = b"macos-vz-helper-binary";
+
+    let vmlinux_src = src_dir.join("vmlinux");
+    fs::write(&vmlinux_src, vmlinux_bytes).unwrap();
+    let vmlinux_url = Url::from_file_path(&vmlinux_src).unwrap().to_string();
+
+    // Serve initramfs and firecracker over a local HTTP server to test HTTP asset download.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route("/initramfs", get(|| async { initramfs_bytes.as_slice() }))
+        .route(
+            "/firecracker",
+            get(|| async { firecracker_bytes.as_slice() }),
+        )
+        .route(
+            "/tampered",
+            get(|| async { b"corrupted-payload-bytes".as_slice() }),
+        );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    // Valid Linux asset manifest (also includes a macOS-only asset that should be skipped on Linux).
+    let manifest = AssetManifest {
+        version: "0.1.0-test".to_owned(),
+        assets: vec![
+            AssetSpec {
+                name: "vmlinux".to_owned(),
+                sha256: sha256_hex(vmlinux_bytes),
+                url: vmlinux_url,
+                platform: None,
+                executable: false,
+            },
+            AssetSpec {
+                name: "initramfs".to_owned(),
+                sha256: sha256_hex(initramfs_bytes),
+                url: "initramfs".to_owned(),
+                platform: None,
+                executable: false,
+            },
+            AssetSpec {
+                name: "firecracker".to_owned(),
+                sha256: sha256_hex(firecracker_bytes),
+                url: format!("http://{addr}/firecracker"),
+                platform: Some(TargetPlatform::Linux),
+                executable: true,
+            },
+            AssetSpec {
+                name: "micro-agents-vz-helper".to_owned(),
+                sha256: sha256_hex(vz_helper_bytes),
+                url: format!("http://{addr}/does-not-exist"),
+                platform: Some(TargetPlatform::Macos),
+                executable: true,
+            },
+        ],
+    };
+    let manifest_path = tmp.path().join("assets.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let out = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "--json",
+        "init",
+        "--platform",
+        "linux",
+        "--assets-manifest",
+        manifest_path.to_str().unwrap(),
+        "--assets-base-url",
+        &format!("http://{addr}"),
+    ])
+    .await
+    .expect("valid asset manifest installation should succeed");
+
+    let report: InitReport = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report.installed_assets,
+        vec!["vmlinux", "initramfs", "firecracker"]
+    );
+    assert_eq!(
+        fs::read(runtime_dir.join("assets").join("vmlinux")).unwrap(),
+        vmlinux_bytes
+    );
+    assert_eq!(
+        fs::read(runtime_dir.join("assets").join("initramfs")).unwrap(),
+        initramfs_bytes
+    );
+    assert_eq!(
+        fs::read(runtime_dir.join("assets").join("firecracker")).unwrap(),
+        firecracker_bytes
+    );
+    assert!(
+        !runtime_dir
+            .join("assets")
+            .join("micro-agents-vz-helper")
+            .exists(),
+        "macOS asset must not be installed when targeting Linux"
+    );
+
+    let checksums_path = runtime_dir.join("assets").join(ASSET_CHECKSUMS_FILENAME);
+    assert_eq!(
+        report.checksums_path.as_deref(),
+        Some(checksums_path.as_path())
+    );
+    let recorded: AssetChecksumsFile =
+        serde_json::from_slice(&fs::read(&checksums_path).unwrap()).unwrap();
+    assert_eq!(recorded.version, "0.1.0-test");
+    assert_eq!(recorded.assets.len(), 3);
+    assert_eq!(recorded.assets["vmlinux"].sha256, sha256_hex(vmlinux_bytes));
+
+    // Tampered checksum MUST fail cleanly and leave no tampered file or leftover temp file!
+    let bad_runtime = tmp.path().join("runtime-bad");
+    let bad_manifest = AssetManifest {
+        version: "0.1.0-bad".to_owned(),
+        assets: vec![AssetSpec {
+            name: "jailer".to_owned(),
+            sha256: sha256_hex(b"expected-genuine-jailer"),
+            url: format!("http://{addr}/tampered"),
+            platform: Some(TargetPlatform::Linux),
+            executable: true,
+        }],
+    };
+    let bad_manifest_path = tmp.path().join("bad-assets.json");
+    fs::write(
+        &bad_manifest_path,
+        serde_json::to_vec_pretty(&bad_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let err = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        bad_runtime.to_str().unwrap(),
+        "init",
+        "--platform",
+        "linux",
+        "--assets-manifest",
+        bad_manifest_path.to_str().unwrap(),
+    ])
+    .await
+    .expect_err("SHA-256 mismatch must fail init");
+    assert!(
+        err.to_string().contains("checksum") || err.to_string().contains("SHA-256"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !bad_runtime.join("assets").join("jailer").exists(),
+        "tampered asset file must never be persisted"
+    );
+    let leftover_entries: Vec<_> = fs::read_dir(bad_runtime.join("assets")).unwrap().collect();
+    assert!(
+        leftover_entries.is_empty(),
+        "assets dir must contain no leftover .tmp or checksums.json on checksum failure"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn init_service_generates_hardened_systemd_unit_and_macos_launchd_plist() {
+    let tmp = TempDir::new().unwrap();
+    let linux_runtime = tmp.path().join("linux-runtime");
+    let linux_svc_dir = tmp.path().join("systemd-out");
+
+    let out_linux = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        linux_runtime.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--output-service-dir",
+        linux_svc_dir.to_str().unwrap(),
+    ])
+    .await
+    .expect("linux init --service should succeed");
+
+    let linux_report: InitReport = serde_json::from_str(&out_linux).unwrap();
+    assert_eq!(linux_report.service_files.len(), 1);
+    let unit_path = linux_svc_dir.join("micro-agents.service");
+    assert_eq!(linux_report.service_files[0], unit_path);
+    let unit = fs::read_to_string(&unit_path).unwrap();
+
+    // ADR-0009 hardened systemd settings and graceful drain timeout (> 30s).
+    for expected in [
+        "User=micro-agents",
+        "Group=micro-agents",
+        "SupplementaryGroups=kvm",
+        "Delegate=yes",
+        "LoadCredential=master.key:",
+        "ProtectSystem=strict",
+        "ReadWritePaths=",
+        "RuntimeDirectory=micro-agents",
+        "TimeoutStopSec=45s",
+        "ExecReload=/bin/kill -HUP $MAINPID",
+        "daemon",
+    ] {
+        assert!(
+            unit.contains(expected),
+            "systemd unit missing expected directive '{expected}':\n{unit}"
+        );
+    }
+
+    // macOS user launchd plist targeting ~/Library/LaunchAgents/io.micro-agents.daemon.plist.
+    let macos_runtime = tmp.path().join("macos-runtime");
+    let macos_svc_dir = tmp.path().join("launchd-out");
+
+    let out_macos = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        macos_runtime.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "macos",
+        "--output-service-dir",
+        macos_svc_dir.to_str().unwrap(),
+    ])
+    .await
+    .expect("macos init --service should succeed");
+
+    let macos_report: InitReport = serde_json::from_str(&out_macos).unwrap();
+    assert_eq!(macos_report.service_files.len(), 1);
+    let plist_path = macos_svc_dir.join("io.micro-agents.daemon.plist");
+    assert_eq!(macos_report.service_files[0], plist_path);
+    let plist = fs::read_to_string(&plist_path).unwrap();
+
+    for expected in [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<!DOCTYPE plist",
+        "<key>Label</key>",
+        "<string>io.micro-agents.daemon</string>",
+        "<key>ProgramArguments</key>",
+        "<string>daemon</string>",
+        "<key>RunAtLoad</key>",
+        "<key>KeepAlive</key>",
+        "<key>ExitTimeOut</key>",
+        "<integer>45</integer>",
+        "Library/LaunchAgents",
+    ] {
+        assert!(
+            plist.contains(expected),
+            "launchd plist missing expected fragment '{expected}':\n{plist}"
+        );
+    }
+}
+
+struct FakeDoctorEnv {
+    platform: TargetPlatform,
+    is_wsl: bool,
+    kvm: KvmProbeResult,
+    binaries: BTreeSet<String>,
+    cgroup_root: Option<PathBuf>,
+}
+
+impl FakeDoctorEnv {
+    fn healthy_linux() -> Self {
+        Self {
+            platform: TargetPlatform::Linux,
+            is_wsl: false,
+            kvm: KvmProbeResult::Available,
+            binaries: ["git", "git-lfs", "mke2fs"]
+                .into_iter()
+                .map(ToOwned::to_owned)
+                .collect(),
+            cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/micro-agents.service")),
+        }
+    }
+}
+
+impl DoctorEnvironment for FakeDoctorEnv {
+    fn platform(&self) -> TargetPlatform {
+        self.platform
+    }
+
+    fn is_wsl(&self) -> bool {
+        self.is_wsl
+    }
+
+    fn probe_kvm(&self, _kvm_path: &Path) -> KvmProbeResult {
+        self.kvm.clone()
+    }
+
+    fn find_binary(&self, name: &str) -> Option<PathBuf> {
+        self.binaries
+            .contains(name)
+            .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+    }
+
+    fn delegated_cgroup_root(&self) -> Option<PathBuf> {
+        self.cgroup_root.clone()
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive verification of all doctor diagnostic checks and semantic exit codes"
+)]
+fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_insecure_bind() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    fs::create_dir_all(runtime_dir.join("assets")).unwrap();
+
+    // Seed a valid asset + checksums.json + valid runtime.toml.
+    let kernel_bytes = b"verified-kernel-bytes";
+    fs::write(runtime_dir.join("assets").join("vmlinux"), kernel_bytes).unwrap();
+    let mut assets = BTreeMap::new();
+    assets.insert(
+        "vmlinux".to_owned(),
+        RecordedAssetChecksum {
+            sha256: sha256_hex(kernel_bytes),
+            size_bytes: kernel_bytes.len() as u64,
+            platform: Some(TargetPlatform::Linux),
+            executable: false,
+        },
+    );
+    let checksums = AssetChecksumsFile {
+        version: "0.1.0".to_owned(),
+        assets,
+    };
+    fs::write(
+        runtime_dir.join("assets").join(ASSET_CHECKSUMS_FILENAME),
+        serde_json::to_vec_pretty(&checksums).unwrap(),
+    )
+    .unwrap();
+
+    let cfg_path = runtime_dir.join("runtime.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            runtime_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    // 1. Healthy host -> exit_code 0, healthy == true, JSON round-trips cleanly.
+    let healthy_env = FakeDoctorEnv::healthy_linux();
+    let report = run_doctor(&healthy_env, Some(&cfg_path), None, None);
+    assert!(report.healthy, "expected healthy report: {report:?}");
+    assert_eq!(report.exit_code, 0);
+    assert_eq!(report.check("kvm").unwrap().status, CheckStatus::Pass);
+    assert_eq!(
+        report.check("assets.checksums").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        report.check("operator_http_bind").unwrap().status,
+        CheckStatus::Pass
+    );
+    let json_text = format_doctor_report(&report, true, OutputStyle::detect(false, None, true))
+        .expect("json formatting");
+    let decoded: DoctorReport = serde_json::from_str(&json_text).unwrap();
+    assert_eq!(decoded, report);
+
+    // 2. WSL 2 missing /dev/kvm + DrvFs runtime_dir + missing git/mke2fs/git-lfs.
+    let wsl_broken_env = FakeDoctorEnv {
+        platform: TargetPlatform::Linux,
+        is_wsl: true,
+        kvm: KvmProbeResult::NotFound("No such file or directory".to_owned()),
+        binaries: BTreeSet::new(),
+        cgroup_root: None,
+    };
+    let drvfs_path = PathBuf::from("/mnt/c/micro-agents");
+    let broken_report = run_doctor(&wsl_broken_env, Some(&cfg_path), Some(&drvfs_path), None);
+    assert!(!broken_report.healthy);
+    assert_eq!(broken_report.exit_code, 1);
+
+    let kvm_check = broken_report.check("kvm").unwrap();
+    assert_eq!(kvm_check.status, CheckStatus::Fail);
+    let kvm_remediation = kvm_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        kvm_remediation.contains("modprobe kvm_amd")
+            && kvm_remediation.contains("modprobe kvm_intel"),
+        "expected WSL 2 modprobe remediation: {kvm_remediation}"
+    );
+
+    let drvfs_check = broken_report.check("runtime_dir_drvfs").unwrap();
+    assert_eq!(drvfs_check.status, CheckStatus::Fail);
+    assert_eq!(
+        broken_report.check("tools.git").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        broken_report.check("tools.mke2fs").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        broken_report.check("tools.git_lfs").unwrap().status,
+        CheckStatus::Warn
+    );
+
+    // 3. Tampered asset file detected against assets/checksums.json.
+    fs::write(
+        runtime_dir.join("assets").join("vmlinux"),
+        b"tampered-kernel-bytes",
+    )
+    .unwrap();
+    let tampered_report = run_doctor(&healthy_env, Some(&cfg_path), None, None);
+    assert!(!tampered_report.healthy);
+    assert_eq!(tampered_report.exit_code, 1);
+    let asset_check = tampered_report.check("assets.checksums").unwrap();
+    assert_eq!(asset_check.status, CheckStatus::Fail);
+    assert!(
+        asset_check.summary.contains("vmlinux")
+            || asset_check
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("vmlinux"),
+        "expected tampered asset name in diagnostic: {asset_check:?}"
+    );
+    // Restore valid asset bytes for next sub-check.
+    fs::write(runtime_dir.join("assets").join("vmlinux"), kernel_bytes).unwrap();
+
+    // 4. Insecure non-loopback Operator HTTP bind without tokens/TLS -> Fail + exit_code 2.
+    let insecure_cfg_path = tmp.path().join("insecure.toml");
+    fs::write(
+        &insecure_cfg_path,
+        format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[listeners.operator]\nhttp_bind = \"0.0.0.0:8080\"\n",
+            runtime_dir.display().to_string()
+        ),
+    )
+    .unwrap();
+    let insecure_report = run_doctor(&healthy_env, Some(&insecure_cfg_path), None, None);
+    assert!(!insecure_report.healthy);
+    assert_eq!(insecure_report.exit_code, 2);
+    assert_eq!(
+        insecure_report.check("operator_http_bind").unwrap().status,
+        CheckStatus::Fail
+    );
+
+    // 5. Invalid runtime.toml (unknown field) -> Fail + exit_code 2.
+    let invalid_cfg_path = tmp.path().join("invalid.toml");
+    fs::write(
+        &invalid_cfg_path,
+        "schema_version = \"v1\"\nunknown_bogus_field = true\n",
+    )
+    .unwrap();
+    let invalid_report = run_doctor(&healthy_env, Some(&invalid_cfg_path), None, None);
+    assert!(!invalid_report.healthy);
+    assert_eq!(invalid_report.exit_code, 2);
+    assert_eq!(
+        invalid_report.check("runtime_config").unwrap().status,
+        CheckStatus::Fail
+    );
+
+    // 6. KVM permission denied -> actionable `kvm` group remediation.
+    let perm_denied_env = FakeDoctorEnv {
+        kvm: KvmProbeResult::PermissionDenied("Permission denied".to_owned()),
+        ..FakeDoctorEnv::healthy_linux()
+    };
+    let perm_report = run_doctor(&perm_denied_env, Some(&cfg_path), None, None);
+    assert!(!perm_report.healthy);
+    assert_eq!(perm_report.exit_code, 1);
+    let perm_rem = perm_report
+        .check("kvm")
+        .unwrap()
+        .remediation
+        .as_deref()
+        .unwrap_or("");
+    assert!(
+        perm_rem.contains("usermod -aG kvm"),
+        "expected kvm group remediation: {perm_rem}"
+    );
+
+    // 7. macOS host without mke2fs still passes doctor (mke2fs is optional on macOS).
+    let macos_env = FakeDoctorEnv {
+        platform: TargetPlatform::Macos,
+        is_wsl: false,
+        kvm: KvmProbeResult::NotApplicable("macOS uses vz".to_owned()),
+        binaries: ["git"].into_iter().map(ToOwned::to_owned).collect(),
+        cgroup_root: None,
+    };
+    let macos_report = run_doctor(&macos_env, Some(&cfg_path), None, None);
+    assert!(
+        macos_report.healthy,
+        "macOS doctor report should pass: {macos_report:?}"
+    );
+    assert_eq!(macos_report.exit_code, 0);
+    assert_eq!(
+        macos_report.check("tools.mke2fs").unwrap().status,
+        CheckStatus::Warn
+    );
+}
+
+#[tokio::test]
+async fn doctor_cli_binary_emits_json_and_semantic_exit_code_on_failure() {
+    let tmp = TempDir::new().unwrap();
+    let bad_cfg = tmp.path().join("bad-runtime.toml");
+    fs::write(&bad_cfg, "schema_version = \"v1\"\nbogus_key = 123\n").unwrap();
+
+    let output = Command::new(MICRO_AGENTS_BIN)
+        .args(["--config", bad_cfg.to_str().unwrap(), "--json", "doctor"])
+        .output()
+        .await
+        .expect("spawn micro-agents binary");
+
+    let code = output.status.code().unwrap_or(-1);
+    assert!(
+        code == 1 || code == 2,
+        "expected semantic non-zero exit code 1 or 2, got {code}; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: DoctorReport =
+        serde_json::from_str(&stdout).expect("doctor --json must emit valid JSON on stdout");
+    assert!(!report.healthy);
+    assert_eq!(
+        report.check("runtime_config").unwrap().status,
+        CheckStatus::Fail
+    );
+}
+
+fn write_dev_manifest_bundle(
+    dir: &Path,
+    image_ref: &str,
+    prompt_body: &str,
+    local_ws: Option<&Path>,
+) {
+    fs::create_dir_all(dir.join("triggers")).unwrap();
+    fs::create_dir_all(dir.join("agents")).unwrap();
+    fs::create_dir_all(dir.join("flows")).unwrap();
+
+    fs::write(
+        dir.join("triggers").join("local.yaml"),
+        r"schema_version: v1
+name: local-trigger
+connector: http
+mode: push
+",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.join("agents").join("reviewer.yaml"),
+        format!(
+            r#"schema_version: v1
+name: reviewer
+version: 1.0.0
+description: Local dev reviewer
+image: {image_ref}
+resources:
+  vcpus: 1
+  memory_mib: 512
+  scratch_disk_mib: 512
+timeout: 2m
+cli:
+  profile: custom
+  output_mode: file
+  command: /bin/true
+input_schema:
+  type: object
+output_schema:
+  type: object
+prompt_template: "{prompt_body}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let workspace_yaml = match local_ws {
+        Some(path) => format!(
+            "    workspace:\n      source: local_path\n      path: {:?}\n      mode: read_only\n",
+            path.display().to_string()
+        ),
+        None => String::new(),
+    };
+
+    fs::write(
+        dir.join("flows").join("dev-flow.yaml"),
+        format!(
+            r"schema_version: v1
+name: dev-flow
+triggers:
+  - ref: local-trigger
+steps:
+  - id: review
+    kind: invocation
+    agent: reviewer@^1.0
+{workspace_yaml}"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn dev_manifest_reloader_allows_mutable_oci_tags_and_preserves_last_good_bundle_on_invalid_yaml()
+ {
+    let tmp = TempDir::new().unwrap();
+    let manifests_dir = tmp.path().join("manifests");
+    let objects_dir = tmp.path().join("objects");
+
+    // Mutable OCI tag (`:latest` without `@sha256:...`): MUST fail in Strict mode, succeed in Dev mode!
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:latest",
+        "Review v1",
+        None,
+    );
+    let loaded = load_bundle_from_dir(&manifests_dir).unwrap();
+    assert!(
+        !validate_bundle(&loaded, ValidationMode::Strict, None).is_valid(),
+        "mutable OCI tag must be rejected in production Strict mode"
+    );
+
+    let store = BundleStore::new(LocalFsObjectStore::new(&objects_dir).unwrap());
+    let reloader = DevManifestReloader::new(&manifests_dir, store.clone(), None);
+
+    // 1. Initial publish succeeds in dev mode with mutable OCI tag.
+    let first = reloader
+        .reload_once()
+        .await
+        .expect("dev reloader must accept mutable OCI tags");
+    let first_digest = match first {
+        ReloadOutcome::Published { digest } => digest,
+        ReloadOutcome::Unchanged { .. } => panic!("expected first publish"),
+    };
+    assert_eq!(
+        store.active_digest().await.unwrap(),
+        Some(first_digest.clone())
+    );
+
+    // 2. Re-running with no changes reports Unchanged.
+    let same = reloader.reload_once().await.unwrap();
+    assert_eq!(
+        same,
+        ReloadOutcome::Unchanged {
+            digest: first_digest.clone()
+        }
+    );
+
+    // 3. Invalid YAML edit MUST fail reload while keeping `first_digest` active!
+    fs::write(
+        manifests_dir.join("agents").join("reviewer.yaml"),
+        "schema_version: v1\nnot_valid_yaml: [unterminated\n",
+    )
+    .unwrap();
+    let err = reloader
+        .reload_once()
+        .await
+        .expect_err("invalid YAML must fail reload");
+    assert_eq!(err.retained_digest, Some(first_digest.clone()));
+    assert_eq!(
+        store.active_digest().await.unwrap(),
+        Some(first_digest.clone()),
+        "last-known-good bundle must stay active after invalid YAML edit"
+    );
+
+    // 4. Subsequent valid edit atomically publishes a new digest!
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:dev-v2",
+        "Review v2",
+        None,
+    );
+    let second = reloader
+        .reload_once()
+        .await
+        .expect("valid edit should atomically publish");
+    let second_digest = match second {
+        ReloadOutcome::Published { digest } => digest,
+        ReloadOutcome::Unchanged { .. } => panic!("expected new bundle digest"),
+    };
+    assert_ne!(second_digest, first_digest);
+    assert_eq!(store.active_digest().await.unwrap(), Some(second_digest));
+}
+
+#[test]
+fn ephemeral_dev_token_redacts_debug_output() {
+    let tok = EphemeralDevToken::generate();
+    assert!(tok.expose().starts_with("ma_dev_"));
+    assert!(tok.expose().len() >= 39);
+    let debug_str = format!("{tok:?}");
+    assert!(
+        !debug_str.contains(tok.expose()),
+        "Debug output must never expose raw dev token: {debug_str}"
+    );
+    assert!(debug_str.contains("REDACTED"));
+}
+
+fn dir_contains_token_anywhere(root: &Path, needle: &str) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if dir_contains_token_anywhere(&path, needle) {
+                return true;
+            }
+        } else if let Ok(bytes) = fs::read(&path)
+            && String::from_utf8_lossy(&bytes).contains(needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end dev runtime verification of auth token, dashboard, live notify watch, and local_path workspace cleanup"
+)]
+async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cleans_up_local_workspaces()
+ {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let manifests_dir = tmp.path().join("manifests");
+    let local_repo = tmp.path().join("my-local-repo");
+    fs::create_dir_all(&local_repo).unwrap();
+    fs::write(local_repo.join("README.md"), "# Local Dev Workspace\n").unwrap();
+
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:dev",
+        "Initial dev prompt",
+        Some(&local_repo),
+    );
+
+    let args = DevArgs {
+        manifests: manifests_dir.clone(),
+        http_bind: "127.0.0.1:0".to_owned(),
+        backend: "fake".to_owned(),
+        debounce_ms: 50,
+    };
+    let cfg = RuntimeConfig {
+        runtime_dir: runtime_dir.clone(),
+        ..RuntimeConfig::default()
+    };
+
+    let handle = start_dev_runtime(&args, cfg, Duration::from_millis(50))
+        .await
+        .expect("dev runtime should start");
+
+    let addr = handle.http_addr();
+    let token = handle.dev_token().to_owned();
+    assert!(addr.ip().is_loopback());
+    assert!(handle.startup_banner().contains(&token));
+    assert!(handle.startup_banner().contains(&format!("http://{addr}")));
+
+    // Ephemeral dev token MUST NEVER be persisted to disk under runtime_dir!
+    assert!(
+        !dir_contains_token_anywhere(&runtime_dir, &token),
+        "ephemeral dev bearer token must never be persisted to disk"
+    );
+
+    let http = reqwest::Client::new();
+
+    // Unauthenticated API call must be rejected with 401.
+    let unauth = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Authenticated API call with the ephemeral dev token succeeds and shows initial active bundle.
+    let status_resp: Value = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let initial_digest = status_resp["active_bundle_digest"]
+        .as_str()
+        .expect("initial dev bundle must be active")
+        .to_owned();
+
+    // Embedded Web Dashboard is served on loopback with strict CSP header.
+    let dash_resp = http.get(format!("http://{addr}/")).send().await.unwrap();
+    assert_eq!(dash_resp.status(), reqwest::StatusCode::OK);
+    assert!(dash_resp.headers().contains_key("content-security-policy"));
+
+    // Live `notify` file watch: valid YAML edit atomically updates active_bundle_digest!
+    write_dev_manifest_bundle(
+        &manifests_dir,
+        "ghcr.io/acme/reviewer:dev-v2",
+        "Updated dev prompt v2",
+        Some(&local_repo),
+    );
+    let mut updated_digest = initial_digest.clone();
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status: Value = http
+            .get(format!("http://{addr}/api/v1/status"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(d) = status["active_bundle_digest"].as_str()
+            && d != initial_digest
+        {
+            updated_digest = d.to_owned();
+            break;
+        }
+    }
+    assert_ne!(
+        updated_digest, initial_digest,
+        "manifest file watcher should atomically publish valid YAML edit"
+    );
+
+    // Live `notify` file watch: invalid YAML edit keeps `updated_digest` active!
+    fs::write(
+        manifests_dir.join("agents").join("reviewer.yaml"),
+        "schema_version: v1\nbroken: [yaml\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let status_after_bad: Value = http
+        .get(format!("http://{addr}/api/v1/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status_after_bad["active_bundle_digest"].as_str(),
+        Some(updated_digest.as_str()),
+        "invalid YAML edit must keep previous last-known-good bundle active"
+    );
+
+    // Direct staging + cleanup seam for ephemeral `local_path` workspaces:
+    let bundle = load_bundle_from_dir({
+        // Restore valid YAML first so load_bundle_from_dir succeeds cleanly.
+        write_dev_manifest_bundle(
+            &manifests_dir,
+            "ghcr.io/acme/reviewer:dev-v2",
+            "Updated dev prompt v2",
+            Some(&local_repo),
+        );
+        &manifests_dir
+    })
+    .unwrap();
+    let flow = bundle.find_flow("dev-flow").unwrap();
+    let manual_run_id = FlowRunId::new();
+    let leases = stage_local_workspaces_for_flow(handle.workspace_cache(), flow, &manual_run_id)
+        .await
+        .expect("local_path workspace staging should succeed");
+    assert_eq!(leases.len(), 1);
+    let staged_img_path = leases[0].image_path().to_path_buf();
+    assert!(
+        staged_img_path.exists(),
+        "ephemeral image should exist while leased"
+    );
+    drop(leases);
+    let cleaned = cleanup_local_workspaces(handle.workspace_cache(), &manual_run_id)
+        .expect("cleanup should succeed");
+    assert_eq!(cleaned, 1);
+    assert!(
+        !staged_img_path.exists(),
+        "ephemeral local_path snapshot must be unlinked on cleanup"
+    );
+
+    // End-to-end HTTP Flow Run with `source: local_path` stages AND cleans up ephemeral snapshot on completion!
+    let run_resp = http
+        .post(format!("http://{addr}/api/v1/flows/dev-flow/runs"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "input": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        run_resp.status(),
+        reqwest::StatusCode::CREATED,
+        "body: {}",
+        run_resp.text().await.unwrap()
+    );
+    let ephemeral_dir = runtime_dir.join("workspaces").join("ephemeral");
+    let remaining_ephemeral: Vec<_> = if ephemeral_dir.exists() {
+        fs::read_dir(&ephemeral_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        remaining_ephemeral.is_empty(),
+        "all ephemeral local_path snapshots must be cleaned up on Flow Run completion, found: {remaining_ephemeral:?}"
+    );
+
+    handle.shutdown().await.expect("dev runtime shutdown");
+}

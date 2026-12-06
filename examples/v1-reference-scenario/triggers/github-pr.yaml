@@ -1,0 +1,14 @@
+# triggers/github-pr.yaml
+schema_version: "v1"
+name: github-pr
+connector: github
+mode: push_or_poll                      # push | poll | push_or_poll
+webhook_credential: github-webhook      # required when push enabled; verifies X-Hub-Signature-256
+poll_credential: github-read            # required when poll enabled; ETag conditional polling
+poll_interval: "60s"
+repos:                                  # acts as BOTH poller target list and push-mode repo allowlist
+  - "acme/payments"
+  - "acme/core-*"
+events:
+  - vcs.pr.opened
+  - vcs.pr.synchronized

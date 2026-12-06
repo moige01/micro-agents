@@ -1,0 +1,45 @@
+[package]
+name = "ma-workspace"
+description = "Pre-reservation single-flight OCI rootfs cache, host-staged Workspace block images, and zero-trust Port 5005 staging and Artifact harvest."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ma-core.workspace = true
+ma-proto = { workspace = true, features = ["tokio"] }
+ma-scheduler.workspace = true
+ma-secrets.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+hex.workspace = true
+jsonschema.workspace = true
+mime_guess.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+url.workspace = true
+walkdir.workspace = true
+which.workspace = true
+
+[dev-dependencies]
+ma-store.workspace = true
+ma-vmm = { workspace = true, features = ["test-util"] }
+axum.workspace = true
+futures.workspace = true
+http.workspace = true
+
+[lints]
+workspace = true
