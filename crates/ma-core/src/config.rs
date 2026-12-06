@@ -685,17 +685,26 @@ fn parse_env_u32(key: &str, value: &str) -> Result<u32, ConfigError> {
 /// Returns `true` when running inside Windows Subsystem for Linux (WSL 2).
 #[must_use]
 pub fn detect_wsl() -> bool {
-    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some() {
-        return true;
-    }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-            let lower = release.to_ascii_lowercase();
-            return lower.contains("microsoft") || lower.contains("wsl");
-        }
+        has_wsl_env() || proc_osrelease_indicates_wsl()
     }
-    false
+    #[cfg(not(target_os = "linux"))]
+    {
+        has_wsl_env()
+    }
+}
+
+fn has_wsl_env() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn proc_osrelease_indicates_wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|release| {
+        let lower = release.to_ascii_lowercase();
+        lower.contains("microsoft") || lower.contains("wsl")
+    })
 }
 
 /// Validates that `<runtime_dir>` does not reside on a Windows `DrvFs` mount (`/mnt/<drive>/...`)
