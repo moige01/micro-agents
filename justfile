@@ -1,0 +1,191 @@
+# Cross-platform task runner for micro-agents (Windows, Linux, macOS).
+# Install just: https://github.com/casey/just
+#
+# Quick start:
+#   just                  List all recipes
+#   just setup            Wire git pre-push hook and install cross-OS Rust targets
+#   just ci               Run full local CI (fmt, clippy, build, test, dashboard)
+#   just check-all-os     Run fmt + clippy across Windows, Linux, and macOS targets
+#   just windows          Build, check, and test for Windows
+#   just linux            Build, check, and test for Linux
+#   just macos            Build, check, and test for macOS
+#   just all-os           Full host CI + cross-OS clippy checks for the other OSes
+
+set shell := ["sh", "-eu", "-c"]
+set windows-shell := ["pwsh", "-NoProfile", "-Command"]
+
+cargo := if os() == "windows" { "pwsh -NoProfile -File scripts/cargo-win.ps1" } else { "cargo" }
+just_cmd := if os() == "windows" { "& '" + just_executable() + "'" } else { "'" + just_executable() + "'" }
+
+# Pure-Rust workspace crates (no C compiler / native SDK build scripts) that can be
+# cross-checked with `cargo clippy --target <triple>` from any host OS. This covers
+# all OS-specific VMM, Virtualization.framework, kqueue, rusage, and guest crates.
+pure_rust_crates := "-p ma-proto -p ma-core -p ma-vmm -p ma-vz-helper -p ma-guest-supervisor"
+
+target_windows := "x86_64-pc-windows-msvc"
+target_linux := "x86_64-unknown-linux-gnu"
+target_macos := "aarch64-apple-darwin"
+
+# Optional WSL 2 distro override for `just linux-wsl` on Windows (e.g. MA_WSL_DISTRO=Ubuntu).
+wsl_distro := env("MA_WSL_DISTRO", "")
+
+# List available recipes
+default:
+    @{{just_cmd}} --list
+
+# Configure git to use repo-tracked hooks (.githooks/pre-push)
+setup-hooks:
+    git config core.hooksPath .githooks
+
+# One-time local developer setup (git pre-push hook + cross-OS Rust std targets)
+setup: setup-hooks install-targets
+
+# ---------------------------------------------------------------------------
+# Core host recipes (native on Windows, Linux, and macOS)
+# ---------------------------------------------------------------------------
+
+# Format all Rust code
+fmt:
+    {{cargo}} fmt --all
+
+# Check Rust formatting without modifying files
+fmt-check:
+    {{cargo}} fmt --all -- --check
+
+# Typecheck entire workspace (all targets & features, locked Cargo.lock)
+check:
+    {{cargo}} check --workspace --all-targets --all-features --locked
+
+# Run Clippy with all warnings denied across the entire workspace
+clippy:
+    {{cargo}} clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+# Build entire workspace (all targets & features)
+build:
+    {{cargo}} build --workspace --all-targets --all-features --locked
+
+# Build release binaries
+build-release:
+    {{cargo}} build --workspace --release --locked
+
+# Run full workspace test suite
+test:
+    {{cargo}} test --workspace --all-features --locked
+
+# Run tests for a single crate (e.g. `just test-crate ma-vmm`)
+test-crate crate:
+    {{cargo}} test -p {{crate}} --all-features --locked
+
+# ---------------------------------------------------------------------------
+# Dashboard recipes
+# ---------------------------------------------------------------------------
+
+# Install dashboard npm dependencies
+dashboard-install:
+    npm --prefix dashboard ci
+
+# Typecheck dashboard TypeScript sources
+dashboard-check:
+    npm --prefix dashboard run typecheck
+
+# Run dashboard unit tests
+dashboard-test:
+    npm --prefix dashboard test
+
+# Build dashboard production bundle
+dashboard-build:
+    npm --prefix dashboard run build
+
+# Run dashboard typecheck, tests, and build
+dashboard: dashboard-check dashboard-test dashboard-build
+
+# ---------------------------------------------------------------------------
+# Cross-OS target setup and verification (Windows, Linux, macOS)
+# ---------------------------------------------------------------------------
+
+# Install Rust std targets for Windows, Linux, and macOS cross-checking
+install-targets:
+    rustup target add {{target_windows}} {{target_linux}} {{target_macos}}
+
+# Cross-check pure-Rust & OS-specific crates for a given Rust target triple
+check-target target:
+    {{cargo}} clippy --target {{target}} --all-targets --all-features --locked {{pure_rust_crates}} -- -D warnings
+    {{cargo}} clippy --target {{target}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
+
+# Check Windows code paths (full native workspace clippy on Windows; cross-target elsewhere)
+check-windows:
+    @{{just_cmd}} {{ if os() == "windows" { "clippy" } else { "check-target " + target_windows } }}
+
+# Check Linux code paths (full native workspace clippy on Linux; cross-target elsewhere)
+check-linux:
+    @{{just_cmd}} {{ if os() == "linux" { "clippy" } else { "check-target " + target_linux } }}
+
+# Check macOS code paths (full native workspace clippy on macOS; cross-target elsewhere)
+check-macos:
+    @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
+
+# Run formatting + clippy checks across Windows, Linux, and macOS targets
+check-all-os: fmt-check check-windows check-linux check-macos
+
+# ---------------------------------------------------------------------------
+# Per-OS build, check, and test recipes
+# ---------------------------------------------------------------------------
+
+# Build, check, and test for Windows (native on Windows; cross-check elsewhere)
+windows:
+    @{{just_cmd}} {{ if os() == "windows" { "_native-full" } else { "_windows-cross" } }}
+
+# Build, check, and test for Linux (native on Linux; cross-check elsewhere)
+linux:
+    @{{just_cmd}} {{ if os() == "linux" { "_native-full" } else if os() == "windows" { "_linux-from-windows" } else { "_linux-cross" } }}
+
+# Build, check, and test for macOS (native on macOS; cross-check elsewhere)
+macos:
+    @{{just_cmd}} {{ if os() == "macos" { "_native-full" } else { "_macos-cross" } }}
+
+# Full native Linux fmt, clippy, build, and test via WSL 2 (Windows host only)
+[windows]
+linux-wsl distro=wsl_distro:
+    if ("{{distro}}" -ne "") { wsl.exe -d "{{distro}}" -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' } else { wsl.exe -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' }
+
+# ---------------------------------------------------------------------------
+# Combined & remote CI workflows
+# ---------------------------------------------------------------------------
+
+# Full local CI pipeline on the current host OS (mirrors .github/workflows/ci.yml)
+ci: fmt-check clippy build test dashboard
+
+# Full local CI on host OS plus cross-OS clippy checks for Windows, Linux, and macOS
+all-os: ci check-windows check-linux check-macos
+
+# List recent GitHub Actions CI runs (ubuntu-latest, macos-latest, windows-latest)
+ci-status:
+    gh run list --workflow ci.yml --limit 5
+
+# Watch the latest GitHub Actions CI run across Windows, Linux, and macOS
+ci-watch:
+    @{{just_cmd}} {{ if os() == "windows" { "_ci-watch-windows" } else { "_ci-watch-unix" } }}
+
+# ---------------------------------------------------------------------------
+# Internal helpers (hidden from `just --list`)
+# ---------------------------------------------------------------------------
+
+_native-full: fmt-check clippy build test
+
+_windows-cross: check-windows
+    @echo 'Note: Windows cross-check passed. Full native Windows build/test (with rusqlite/ring) runs on Windows or GitHub Actions (just ci-watch).'
+
+_linux-from-windows: check-linux
+    @echo 'Note: Linux cross-check passed. Run "just linux-wsl" for full native Linux build/test via WSL 2, or "just ci-watch" for GitHub Actions.'
+
+_linux-cross: check-linux
+    @echo 'Note: Linux cross-check passed. Full native Linux build/test (with rusqlite/ring) runs on Linux or GitHub Actions (just ci-watch).'
+
+_macos-cross: check-macos
+    @echo 'Note: macOS cross-check passed. Full native macOS build/test (with rusqlite/ring) runs on macOS or GitHub Actions (just ci-watch).'
+
+_ci-watch-unix:
+    run_id="$(gh run list --workflow ci.yml --limit 1 --json databaseId --jq '.[0].databaseId')" && gh run watch "$run_id" --compact --interval 15 --exit-status
+
+_ci-watch-windows:
+    $runId = gh run list --workflow ci.yml --limit 1 --json databaseId --jq '.[0].databaseId'; gh run watch $runId --compact --interval 15 --exit-status

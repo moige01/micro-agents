@@ -46,7 +46,21 @@ function Find-VcVars64 {
     return $null
 }
 
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+$NoMsvcSubcommands = @(
+    "fmt",
+    "help",
+    "locate-project",
+    "metadata",
+    "pkgid",
+    "tree",
+    "update",
+    "verify-project",
+    "version"
+)
+$FirstSubcommand = $CargoArgs | Where-Object { $_ -notlike "+*" -and $_ -notlike "-*" } | Select-Object -First 1
+$NeedsMsvc = -not ($FirstSubcommand -and ($NoMsvcSubcommands -contains $FirstSubcommand))
+
+if ($NeedsMsvc -and -not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vcvars = Find-VcVars64
     if (-not $vcvars) {
         Write-Error "Could not locate MSVC vcvars64.bat. Install Visual Studio Build Tools with the C++ workload."

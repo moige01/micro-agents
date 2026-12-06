@@ -130,7 +130,7 @@ Present a concise proposal and wait for explicit user approval before modifying 
 
 4. Keep the commit and tag local; output the exact push commands in Step 6 for the user to run when ready.
 
-**Done when:** Every workspace crate in `cargo metadata --no-deps` reports `<next>`, `git status --porcelain` is clean, and `git tag -n9 v<next>` + `git rev-parse v<next>^{commit}` match `HEAD`.
+**Done when:** Every workspace crate in `cargo metadata --no-deps` reports `<next>`, `git status --porcelain` is clean, and `git tag -n9 v<next>` + `git rev-parse 'v<next>^{commit}'` match `HEAD`.
 
 ### 6. Report Summary
 

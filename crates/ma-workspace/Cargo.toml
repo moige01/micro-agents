@@ -32,6 +32,8 @@ tracing.workspace = true
 ulid.workspace = true
 url.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 which.workspace = true
 
 [dev-dependencies]
