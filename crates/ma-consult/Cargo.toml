@@ -10,7 +10,10 @@ publish.workspace = true
 [dependencies]
 ma-proto = { workspace = true, features = ["tokio"] }
 ma-core.workspace = true
+ma-obs.workspace = true
+ma-proxy.workspace = true
 ma-workspace.workspace = true
+rustls.workspace = true
 
 async-trait.workspace = true
 bytes.workspace = true

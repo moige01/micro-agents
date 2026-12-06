@@ -5,6 +5,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ma_consult::router::{CallTreeNode, build_call_tree};
 use ma_core::domain::{
     ArtifactRecord, DiagnosticBundle, FlowRunRecord, InvocationRecord, ListFilter, Page,
 };
@@ -37,6 +38,9 @@ pub struct FlowRunDetailResponse {
     pub flow_run: FlowRunRecord,
     /// Invocations belonging to this Flow Run.
     pub invocations: Vec<InvocationRecord>,
+    /// Reconstructed parent-to-child Consultation call tree for this Flow Run.
+    #[serde(default)]
+    pub call_tree: Vec<CallTreeNode>,
     /// Artifacts produced by this Flow Run.
     pub artifacts: Vec<ArtifactRecord>,
 }
@@ -157,11 +161,13 @@ async fn start_flow_run(
         }
     })?;
 
+    let call_tree = build_call_tree(&result.invocations);
     Ok((
         StatusCode::CREATED,
         Json(FlowRunDetailResponse {
             flow_run: result.flow_run,
             invocations: result.invocations,
+            call_tree,
             artifacts: result.artifacts,
         }),
     ))
@@ -223,9 +229,11 @@ async fn get_flow_run(
         .await
         .map_err(|err| ProblemDetails::internal(err.to_string()))?;
 
+    let call_tree = build_call_tree(&invocations);
     Ok(Json(FlowRunDetailResponse {
         flow_run,
         invocations,
+        call_tree,
         artifacts,
     }))
 }

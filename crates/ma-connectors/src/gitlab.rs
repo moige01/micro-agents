@@ -690,6 +690,13 @@ fn diff_gitlab_polled_mrs(
             continue;
         }
 
+        let clone_url = mr
+            .get("http_url_to_repo")
+            .or_else(|| mr.get("clone_url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| format!("https://{host}/{repo}.git"), ToOwned::to_owned);
+
         emitted.push(
             CanonicalPrEvent {
                 trigger: trigger.name.clone(),
@@ -698,7 +705,7 @@ fn diff_gitlab_polled_mrs(
                 occurred_at: updated_at,
                 provider_delivery_id: None,
                 repo: repo.to_owned(),
-                clone_url: format!("https://{host}/{repo}.git"),
+                clone_url,
                 pr_number,
                 title: str_field(&mr, "title"),
                 head_sha,

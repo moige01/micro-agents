@@ -6,11 +6,18 @@ use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
 use ma_connectors::{ActionDispatchOutcome, ActionDispatchSpec, ActionExecutor};
+use ma_consult::executor::{
+    CalleeEgressRuntime, SandboxCalleeExecutor, SandboxCalleeExecutorConfig,
+};
+use ma_consult::mcp_config::build_mcp_runtime_config;
+use ma_consult::policy::EffectiveConsultationPolicy;
+use ma_consult::router::{CallerContext, ConsultationRouter};
+use ma_core::config::RuntimeConfig;
 use ma_core::domain::{
     ActionRecord, ActionStatus, ArtifactRecord, FailureClass, FailureCode, FlowRunRecord,
     FlowRunStatus, InvocationRecord, InvocationStatus, ListFilter, PhaseTimings, TriggerEvent,
@@ -18,13 +25,23 @@ use ma_core::domain::{
 use ma_core::ids::{ActionId, BundleDigest, FlowRunId, InvocationId, SandboxId};
 use ma_core::manifest::{
     ActionApproval, BackoffKind, ConcurrencyConflict, FlowManifest, FlowStep, ManifestBundle,
-    RetryPolicy, StepKind,
+    RetryPolicy, StepKind, WorkspaceSource, WorkspaceSpec,
 };
 use ma_core::traits::{
-    ObjectStore, ObjectStoreError, SandboxBackend, StateStore, StoreError, VmmError,
+    AuditStore, MetricSample, ObjectStore, ObjectStoreError, SandboxBackend, SecretProvider,
+    StateStore, StoreError, VmmError,
 };
-use ma_proto::validate_relative_wire_path;
+use ma_obs::service::ObservabilityService;
+use ma_proto::{WorkspaceMode, validate_relative_wire_path};
+use ma_proxy::policy::build_invocation_egress_plan;
+use ma_proxy::proxy::{CredentialProxy, CredentialProxyConfig};
+use ma_proxy::ssrf::{Dialer, ProductionSsrfDialer};
+use ma_workspace::workspace::{
+    GitWorkspaceRequest, LocalWorkspaceRequest, SubmodulePolicy, WorkspaceCache, WorkspaceLease,
+    WorkspacePrepRequest,
+};
 use parking_lot::Mutex;
+use rustls::ClientConfig;
 use serde_json::{Map as JsonMap, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
@@ -268,6 +285,13 @@ pub struct FlowRunner {
     sandboxes_dir: PathBuf,
     coordinator: Arc<ConcurrencyCoordinator>,
     action_executor: Option<ActionExecutor>,
+    workspaces: Option<WorkspaceCache>,
+    runtime_config: Option<Arc<RuntimeConfig>>,
+    secrets: Option<Arc<dyn SecretProvider>>,
+    audit_store: Option<Arc<dyn AuditStore>>,
+    observability: Option<ObservabilityService>,
+    proxy_dialer: Option<Arc<dyn Dialer>>,
+    proxy_upstream_tls: Option<Arc<ClientConfig>>,
     retry_backoff_base: Duration,
     retry_backoff_max: Duration,
 }
@@ -278,6 +302,8 @@ impl Debug for FlowRunner {
             .field("backend", &self.backend.name())
             .field("sandboxes_dir", &self.sandboxes_dir)
             .field("has_action_executor", &self.action_executor.is_some())
+            .field("has_workspaces", &self.workspaces.is_some())
+            .field("has_observability", &self.observability.is_some())
             .field("retry_backoff_base", &self.retry_backoff_base)
             .field("retry_backoff_max", &self.retry_backoff_max)
             .finish_non_exhaustive()
@@ -300,6 +326,13 @@ impl FlowRunner {
             sandboxes_dir,
             coordinator: Arc::new(ConcurrencyCoordinator::default()),
             action_executor: None,
+            workspaces: None,
+            runtime_config: None,
+            secrets: None,
+            audit_store: None,
+            observability: None,
+            proxy_dialer: None,
+            proxy_upstream_tls: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
             retry_backoff_max: DEFAULT_RETRY_BACKOFF_MAX,
         }
@@ -312,12 +345,96 @@ impl FlowRunner {
         self
     }
 
+    /// Attaches a host [`WorkspaceCache`] for single-flight git and `local_path` Workspace staging.
+    #[must_use]
+    pub fn with_workspaces(mut self, workspaces: WorkspaceCache) -> Self {
+        self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Attaches host operational configuration (`[credentials.*]` and `[egress.ceiling]`).
+    #[must_use]
+    pub fn with_runtime_config(mut self, config: Arc<RuntimeConfig>) -> Self {
+        self.runtime_config = Some(config);
+        self
+    }
+
+    /// Attaches a host [`SecretProvider`] for Credential Proxy Sentinel Token substitution.
+    #[must_use]
+    pub fn with_secrets(mut self, secrets: Arc<dyn SecretProvider>) -> Self {
+        self.secrets = Some(secrets);
+        self
+    }
+
+    /// Attaches the weekly-sharded SQLite [`AuditStore`] for Port `5002` egress audit records.
+    #[must_use]
+    pub fn with_audit_store(mut self, audit_store: Arc<dyn AuditStore>) -> Self {
+        self.audit_store = Some(audit_store);
+        self
+    }
+
+    /// Attaches an [`ObservabilityService`] for live Port `5004` logs, rollups, and Prometheus metrics.
+    #[must_use]
+    pub fn with_observability(mut self, observability: ObservabilityService) -> Self {
+        self.observability = Some(observability);
+        self
+    }
+
+    /// Overrides the Credential Proxy outbound TCP [`Dialer`] and optional upstream TLS config
+    /// (defaults to [`ProductionSsrfDialer`] and `webpki-roots` in production).
+    #[must_use]
+    pub fn with_proxy_network(
+        mut self,
+        dialer: Option<Arc<dyn Dialer>>,
+        upstream_tls: Option<Arc<ClientConfig>>,
+    ) -> Self {
+        self.proxy_dialer = dialer;
+        self.proxy_upstream_tls = upstream_tls;
+        self
+    }
+
     /// Configures retry backoff base and ceiling delays (useful for fast deterministic tests).
     #[must_use]
     pub const fn with_retry_backoff(mut self, base: Duration, max: Duration) -> Self {
         self.retry_backoff_base = base;
         self.retry_backoff_max = max;
         self
+    }
+
+    fn build_consultation_router(&self) -> ConsultationRouter {
+        let mut cfg = SandboxCalleeExecutorConfig::new(self.sandboxes_dir.clone());
+        if let Some(ref rt) = self.runtime_config {
+            cfg.max_infra_retries = rt.scheduler.max_infra_retries;
+            cfg.boot_timeout = rt.vmm.boot_timeout;
+            cfg.teardown_grace = rt.vmm.teardown_grace;
+        }
+        let mut executor = SandboxCalleeExecutor::new(
+            Arc::clone(&self.backend),
+            Arc::clone(&self.state),
+            Arc::clone(&self.objects),
+            cfg,
+        );
+        if let (Some(rt), Some(secrets), Some(audit)) = (
+            self.runtime_config.as_ref(),
+            self.secrets.as_ref(),
+            self.audit_store.as_ref(),
+        ) {
+            executor = executor.with_egress_runtime(CalleeEgressRuntime {
+                runtime_config: Arc::clone(rt),
+                secrets: Arc::clone(secrets),
+                audit_store: Arc::clone(audit),
+                dialer: self.proxy_dialer.clone(),
+                upstream_tls_config: self.proxy_upstream_tls.clone(),
+            });
+        }
+        if let Some(ref obs) = self.observability {
+            executor = executor.with_observability(obs.clone());
+        }
+        ConsultationRouter::new(
+            Arc::clone(&self.state),
+            Arc::clone(&self.objects),
+            Arc::new(executor),
+        )
     }
 
     /// Executes a single-step Flow pinned to `bundle_digest` end to end.
@@ -410,6 +527,16 @@ impl FlowRunner {
         let result = self
             .run_with_concurrency(bundle, flow, &run, event, &run_cancel, &cancel_reason)
             .await;
+
+        if let Some(cache) = &self.workspaces
+            && let Err(err) = cache.cleanup_flow_run(&run_id)
+        {
+            tracing::warn!(
+                %err,
+                flow_run_id = %run_id,
+                "failed cleaning up ephemeral local_path workspaces for flow run"
+            );
+        }
 
         self.coordinator.unregister_run(&run_id);
         result
@@ -609,6 +736,9 @@ impl FlowRunner {
             .collect();
 
         let dag_cancel = run_cancel.child_token();
+        let consult_router = self.build_consultation_router();
+        let bundle_arc = Arc::new(bundle.clone());
+        let flow_arc = Arc::new(flow.clone());
         let mut join_set: JoinSet<StepTaskResult> = JoinSet::new();
         let mut all_invocations: Vec<InvocationRecord> = Vec::new();
         let mut first_failure: Option<InvocationFailure> = None;
@@ -730,12 +860,21 @@ impl FlowRunner {
                         }
                         StepKind::Invocation => {
                             let prepared = self
-                                .prepare_invocation_step(bundle, flow, run, step, &cel_ctx, &states)
+                                .prepare_invocation_step(
+                                    &bundle_arc,
+                                    &flow_arc,
+                                    run,
+                                    step,
+                                    &cel_ctx,
+                                    event.as_ref(),
+                                    &states,
+                                )
                                 .await;
                             match prepared {
                                 Ok(task_input) => {
                                     states.insert(step_id.clone(), StepState::Running);
                                     let runner = self.clone();
+                                    let router_clone = consult_router.clone();
                                     let step_cancel = dag_cancel.clone();
                                     let run_cancel_clone = run_cancel.clone();
                                     let cancel_reason_clone = Arc::clone(cancel_reason);
@@ -743,6 +882,7 @@ impl FlowRunner {
                                         runner
                                             .run_invocation_step_with_retries(
                                                 task_input,
+                                                router_clone,
                                                 step_cancel,
                                                 run_cancel_clone,
                                                 cancel_reason_clone,
@@ -826,6 +966,9 @@ impl FlowRunner {
             }
         }
 
+        // Drain detached `async` Consultations before completing Flow Run (ADR-0007).
+        let _ = consult_router.drain_async_for_flow_run(&run.id).await;
+
         // Finalize Flow Run status cleanly while preserving external cancellation.
         if run_cancel.is_cancelled() {
             return self
@@ -874,6 +1017,15 @@ impl FlowRunner {
             .get_flow_run(&run.id)
             .await?
             .ok_or_else(|| FlowError::new(ErrorKind::Runtime("flow run vanished".into())))?;
+        if let Some(ref obs) = self.observability {
+            let payload = serde_json::to_value(&final_run).unwrap_or_else(|_| {
+                json!({
+                    "id": final_run.id.as_str(),
+                    "status": final_run.status,
+                })
+            });
+            let _ = obs.publish_event("flow_run.updated", payload);
+        }
         let persisted_invs = self.state.list_invocations_for_run(&run.id).await?;
         let persisted_arts = self.state.list_artifacts_for_run(&run.id).await?;
         Ok(FlowRunResult {
@@ -931,13 +1083,18 @@ impl FlowRunner {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "prepares step inputs, rendered prompt, MCP consultation config, and optional Workspace lease"
+    )]
     async fn prepare_invocation_step(
         &self,
-        bundle: &ManifestBundle,
-        flow: &FlowManifest,
+        bundle: &Arc<ManifestBundle>,
+        flow: &Arc<FlowManifest>,
         run: &FlowRunRecord,
         step: &FlowStep,
         cel_ctx: &CelContext,
+        event: Option<&TriggerEvent>,
         states: &BTreeMap<String, StepState>,
     ) -> Result<PreparedStepTask, InvocationFailure> {
         let agent_ref = step.agent.as_deref().ok_or_else(|| {
@@ -974,17 +1131,179 @@ impl FlowRunner {
                 InvocationFailure::new(FailureClass::Infra, FailureCode::InternalError, msg)
             })?;
 
-        let extra_staged_files = self.stage_upstream_artifacts(step, states).await?;
+        let mut extra_staged_files = self.stage_upstream_artifacts(step, states).await?;
+
+        let consult_policy = EffectiveConsultationPolicy::resolve_for_step(bundle, flow, step)
+            .unwrap_or_else(|_| EffectiveConsultationPolicy::empty());
+        let mut extra_args = Vec::new();
+        let mut extra_env = Vec::new();
+        if let Some(mcp_cfg) = build_mcp_runtime_config(agent.cli.profile, &consult_policy) {
+            extra_staged_files.push((mcp_cfg.relative_path, mcp_cfg.content_json.into_bytes()));
+            extra_args.extend(mcp_cfg.cli_args);
+            extra_env.extend(mcp_cfg.cli_env);
+        }
+
+        let (workspace_lease, workspace_mode) =
+            if let (Some(ws_spec), Some(cache)) = (&step.workspace, &self.workspaces) {
+                let (lease, ws_env) = self
+                    .prepare_step_workspace(cache, run, step, ws_spec, event)
+                    .await?;
+                let mode = lease.mode();
+                extra_env.extend(ws_env);
+                (Some(lease), mode)
+            } else {
+                (None, WorkspaceMode::None)
+            };
 
         Ok(PreparedStepTask {
             flow_run_id: run.id.clone(),
+            flow_name: flow.name.clone(),
             step_id: step.id.clone(),
             agent,
             input: step_input,
             rendered_prompt,
             extra_staged_files,
+            extra_args,
+            extra_env,
+            step_secrets: step.secrets.clone(),
+            workspace_lease,
+            workspace_mode,
+            consult_policy,
+            bundle: Arc::clone(bundle),
+            flow: Arc::clone(flow),
             retries: step.retries.clone(),
         })
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "evaluates trusted git/local_path CEL workspace specs and prepares host WorkspaceCache lease"
+    )]
+    async fn prepare_step_workspace(
+        &self,
+        cache: &WorkspaceCache,
+        run: &FlowRunRecord,
+        step: &FlowStep,
+        ws_spec: &WorkspaceSpec,
+        event: Option<&TriggerEvent>,
+    ) -> Result<(WorkspaceLease, Vec<(String, String)>), InvocationFailure> {
+        let mode = match ws_spec.mode.trim() {
+            "read_only" | "" => WorkspaceMode::ReadOnly,
+            "read_write" => WorkspaceMode::ReadWrite,
+            other => {
+                return Err(InvocationFailure::new(
+                    FailureClass::Policy,
+                    FailureCode::WorkspacePrepFailed,
+                    format!(
+                        "step '{}' has unsupported workspace mode '{other}'",
+                        step.id
+                    ),
+                ));
+            }
+        };
+
+        let mut ws_env = Vec::new();
+        let req = match ws_spec.source {
+            WorkspaceSource::LocalPath => {
+                let raw_path = ws_spec.path.as_deref().ok_or_else(|| {
+                    InvocationFailure::new(
+                        FailureClass::Connector,
+                        FailureCode::WorkspacePrepFailed,
+                        format!("step '{}' local_path workspace missing `path`", step.id),
+                    )
+                })?;
+                WorkspacePrepRequest::LocalPath(LocalWorkspaceRequest {
+                    path: PathBuf::from(raw_path),
+                    mode,
+                    flow_run_id: run.id.clone(),
+                })
+            }
+            WorkspaceSource::Git => {
+                let trusted_event_json = event
+                    .and_then(|e| serde_json::to_value(e).ok())
+                    .unwrap_or_else(|| Value::Object(JsonMap::new()));
+                let trusted_ctx = CelContext::new()
+                    .with_event(trusted_event_json)
+                    .with_input(run.input_json.clone());
+
+                let repo =
+                    eval_workspace_string(ws_spec.repo.as_deref(), &trusted_ctx, &step.id, "repo")?;
+                let clone_url = eval_workspace_string(
+                    ws_spec.clone_url.as_deref(),
+                    &trusted_ctx,
+                    &step.id,
+                    "clone_url",
+                )?;
+                let head_sha = eval_workspace_string(
+                    ws_spec.head_sha.as_deref(),
+                    &trusted_ctx,
+                    &step.id,
+                    "head_sha",
+                )?;
+                let base_sha = eval_workspace_string(
+                    ws_spec.base_sha.as_deref(),
+                    &trusted_ctx,
+                    &step.id,
+                    "base_sha",
+                )?;
+
+                let connector = ws_spec.connector.as_deref().map_or_else(
+                    || event.map_or_else(String::new, |e| e.connector.clone()),
+                    |expr| {
+                        if expr.trim() == "event.connector" {
+                            eval_string(expr, &trusted_ctx).unwrap_or_else(|_| {
+                                event.map_or_else(String::new, |e| e.connector.clone())
+                            })
+                        } else {
+                            expr.to_owned()
+                        }
+                    },
+                );
+                let credential_profile = ws_spec
+                    .credential_by_connector
+                    .get(&connector)
+                    .cloned()
+                    .or_else(|| ws_spec.credential.clone());
+                let submodules =
+                    SubmodulePolicy::parse(ws_spec.submodules.as_deref()).map_err(|err| {
+                        InvocationFailure::new(
+                            FailureClass::Policy,
+                            FailureCode::WorkspacePrepFailed,
+                            err.to_string(),
+                        )
+                    })?;
+
+                ws_env.push(("MICRO_AGENTS_BASE_SHA".to_owned(), base_sha.clone()));
+                ws_env.push(("MICRO_AGENTS_HEAD_SHA".to_owned(), head_sha.clone()));
+
+                WorkspacePrepRequest::Git(GitWorkspaceRequest {
+                    repo,
+                    clone_url,
+                    base_sha,
+                    head_sha,
+                    mode,
+                    depth: ws_spec.depth,
+                    submodules,
+                    lfs: ws_spec.lfs.unwrap_or(false),
+                    sparse_paths: ws_spec.sparse_paths.clone(),
+                    credential_profile,
+                })
+            }
+        };
+
+        let lease = cache.prepare(&req).await.map_err(|err| {
+            let class = if err.is_policy_violation() {
+                FailureClass::Policy
+            } else {
+                FailureClass::Connector
+            };
+            InvocationFailure::new(
+                class,
+                FailureCode::WorkspacePrepFailed,
+                format!("step '{}' workspace preparation failed: {err}", step.id),
+            )
+        })?;
+        Ok((lease, ws_env))
     }
 
     async fn stage_upstream_artifacts(
@@ -1064,6 +1383,7 @@ impl FlowRunner {
     async fn run_invocation_step_with_retries(
         &self,
         task: PreparedStepTask,
+        consult_router: ConsultationRouter,
         step_cancel: CancellationToken,
         run_cancel: CancellationToken,
         cancel_reason: Arc<Mutex<Option<CancelReason>>>,
@@ -1090,7 +1410,14 @@ impl FlowRunner {
             }
 
             match self
-                .execute_single_attempt(&task, attempt, &step_cancel, &run_cancel, &cancel_reason)
+                .execute_single_attempt(
+                    &task,
+                    &consult_router,
+                    attempt,
+                    &step_cancel,
+                    &run_cancel,
+                    &cancel_reason,
+                )
                 .await
             {
                 AttemptOutcome::Succeeded {
@@ -1107,6 +1434,13 @@ impl FlowRunner {
                 }
                 AttemptOutcome::Failed { inv, fail } => {
                     if let Some(inv_rec) = inv {
+                        let _ = consult_router
+                            .cancel_async_for_parent_attempt(
+                                &task.flow_run_id,
+                                &inv_rec.id,
+                                attempt,
+                            )
+                            .await;
                         invocations.push(inv_rec);
                     }
 
@@ -1152,9 +1486,14 @@ impl FlowRunner {
         unreachable!("retry loop always returns on final attempt")
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates Invocation persistence, CredentialProxy, ConsultationRouter CallerContext, Sandbox run, and Observability recording"
+    )]
     async fn execute_single_attempt(
         &self,
         task: &PreparedStepTask,
+        consult_router: &ConsultationRouter,
         attempt: u32,
         step_cancel: &CancellationToken,
         run_cancel: &CancellationToken,
@@ -1180,7 +1519,19 @@ impl FlowRunner {
             failure_class: None,
             failure_code: None,
             error_message: None,
-            phase_timings: PhaseTimings::default(),
+            phase_timings: PhaseTimings {
+                queue_wait_ms: Some(0),
+                image_prep_ms: Some(0),
+                workspace_prep_ms: Some(
+                    task.workspace_lease
+                        .as_ref()
+                        .map_or(0, WorkspaceLease::workspace_prep_ms),
+                ),
+                boot_ms: None,
+                exec_ms: None,
+                harvest_ms: None,
+                teardown_ms: None,
+            },
             diagnostic_bundle_key: None,
             created_at: now,
             started_at: Some(now),
@@ -1197,6 +1548,105 @@ impl FlowRunner {
             };
         }
 
+        let mut extra_env = task.extra_env.clone();
+        let mut raw_secrets_to_redact = Vec::new();
+        let mut proxy_opt: Option<CredentialProxy> = None;
+
+        if let (Some(rt), Some(secrets), Some(audit)) = (
+            self.runtime_config.as_ref(),
+            self.secrets.as_ref(),
+            self.audit_store.as_ref(),
+        ) {
+            match build_invocation_egress_plan(
+                &task.agent.secrets,
+                &task.step_secrets,
+                &task.agent.egress.allow,
+                &rt.egress.ceiling,
+                &rt.credentials,
+            ) {
+                Ok(plan) => {
+                    extra_env.extend(plan.sentinel_env);
+                    for secret_name in &plan.bound_secret_names {
+                        if let Ok(Some(bytes)) = secrets.get_secret(secret_name).await
+                            && let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
+                            && !text.is_empty()
+                        {
+                            raw_secrets_to_redact.push(text.to_owned());
+                        }
+                    }
+                    let dialer: Arc<dyn Dialer> = self
+                        .proxy_dialer
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(ProductionSsrfDialer::new()));
+                    match CredentialProxy::new(CredentialProxyConfig {
+                        flow_run_id: task.flow_run_id.clone(),
+                        invocation_id: inv.id.clone(),
+                        policy: plan.policy,
+                        secrets: Arc::clone(secrets),
+                        dialer,
+                        audit_store: Arc::clone(audit),
+                        state_store: Some(Arc::clone(&self.state)),
+                        upstream_tls_config: self.proxy_upstream_tls.clone(),
+                    }) {
+                        Ok(proxy) => proxy_opt = Some(proxy),
+                        Err(err) => {
+                            let fail = InvocationFailure::new(
+                                FailureClass::Infra,
+                                FailureCode::InternalError,
+                                format!("failed initializing CredentialProxy: {err}"),
+                            );
+                            inv.status = InvocationStatus::Failed;
+                            inv.failure_class = Some(fail.failure_class);
+                            inv.failure_code = Some(fail.failure_code);
+                            inv.error_message = Some(fail.detail.clone());
+                            inv.finished_at = Some(Utc::now());
+                            let _ = self.state.upsert_invocation(inv.clone()).await;
+                            return AttemptOutcome::Failed {
+                                inv: Some(inv),
+                                fail,
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    let fail = InvocationFailure::new(
+                        FailureClass::Policy,
+                        FailureCode::InternalError,
+                        format!("invalid egress policy for step '{}': {err}", task.step_id),
+                    );
+                    inv.status = InvocationStatus::Failed;
+                    inv.failure_class = Some(fail.failure_class);
+                    inv.failure_code = Some(fail.failure_code);
+                    inv.error_message = Some(fail.detail.clone());
+                    inv.finished_at = Some(Utc::now());
+                    let _ = self.state.upsert_invocation(inv.clone()).await;
+                    return AttemptOutcome::Failed {
+                        inv: Some(inv),
+                        fail,
+                    };
+                }
+            }
+        }
+
+        let caller_context = CallerContext {
+            flow_run_id: task.flow_run_id.clone(),
+            invocation_id: inv.id.clone(),
+            attempt,
+            agent_name: task.agent.name.clone(),
+            call_chain: vec![task.agent.name.clone()],
+            depth: 0,
+            deadline: Instant::now() + task.agent.timeout,
+            workspace_lease: task.workspace_lease.clone(),
+            workspace_block_path: task
+                .workspace_lease
+                .as_ref()
+                .map(|lease| lease.image_path().to_path_buf()),
+            policy: task.consult_policy.clone(),
+            bundle: Arc::clone(&task.bundle),
+            flow: Arc::clone(&task.flow),
+            parent_cancel: step_cancel.clone(),
+        };
+
         let cancel_code_fn = || resolve_cancel_code(run_cancel, cancel_reason);
         let sbx_ctx = SandboxRunContext {
             state: &self.state,
@@ -1207,6 +1657,15 @@ impl FlowRunner {
             input: &task.input,
             rendered_prompt: &task.rendered_prompt,
             extra_staged_files: &task.extra_staged_files,
+            extra_args: &task.extra_args,
+            extra_env: &extra_env,
+            workspace_lease: task.workspace_lease.as_ref(),
+            workspace_mode: task.workspace_mode,
+            proxy: proxy_opt.as_ref(),
+            consult_router: Some(consult_router),
+            caller_context: Some(caller_context),
+            observability: self.observability.as_ref(),
+            raw_secrets_to_redact: &raw_secrets_to_redact,
             sandbox_id: &sandbox_id,
             cancel: step_cancel,
             cancel_code_fn: &cancel_code_fn,
@@ -1218,6 +1677,9 @@ impl FlowRunner {
                 inv.output_json = Some(output.clone());
                 inv.finished_at = Some(Utc::now());
                 let _ = self.state.upsert_invocation(inv.clone()).await;
+                if let Some(ref obs) = self.observability {
+                    record_invocation_observability(obs, &task.flow_name, &inv);
+                }
                 AttemptOutcome::Succeeded {
                     inv,
                     output,
@@ -1240,6 +1702,9 @@ impl FlowRunner {
                 inv.error_message = Some(fail.detail.clone());
                 inv.finished_at = Some(Utc::now());
                 let _ = self.state.upsert_invocation(inv.clone()).await;
+                if let Some(ref obs) = self.observability {
+                    record_invocation_observability(obs, &task.flow_name, &inv);
+                }
                 AttemptOutcome::Failed {
                     inv: Some(inv),
                     fail,
@@ -1324,7 +1789,17 @@ impl FlowRunner {
                 )
             })?;
             return match outcome {
-                ActionDispatchOutcome::WaitingApproval { .. } => {
+                ActionDispatchOutcome::WaitingApproval { record } => {
+                    if let Some(ref obs) = self.observability {
+                        let payload = serde_json::to_value(&record).unwrap_or_else(|_| {
+                            json!({
+                                "id": record.id.as_str(),
+                                "flow_run_id": record.flow_run_id.as_str(),
+                                "status": record.status,
+                            })
+                        });
+                        let _ = obs.publish_event("action.waiting_approval", payload);
+                    }
                     Ok(ActionStepOutcome::WaitingApproval)
                 }
                 ActionDispatchOutcome::DryRun { record } => Ok(ActionStepOutcome::Completed(
@@ -1439,11 +1914,20 @@ enum ActionStepOutcome {
 
 struct PreparedStepTask {
     flow_run_id: FlowRunId,
+    flow_name: String,
     step_id: String,
     agent: ma_core::manifest::AgentManifest,
     input: Value,
     rendered_prompt: String,
     extra_staged_files: Vec<(String, Vec<u8>)>,
+    extra_args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+    step_secrets: BTreeMap<String, String>,
+    workspace_lease: Option<WorkspaceLease>,
+    workspace_mode: WorkspaceMode,
+    consult_policy: EffectiveConsultationPolicy,
+    bundle: Arc<ManifestBundle>,
+    flow: Arc<FlowManifest>,
     retries: Option<RetryPolicy>,
 }
 
@@ -1463,6 +1947,78 @@ enum AttemptOutcome {
         inv: Option<InvocationRecord>,
         fail: InvocationFailure,
     },
+}
+
+fn eval_workspace_string(
+    expr_opt: Option<&str>,
+    trusted_ctx: &CelContext,
+    step_id: &str,
+    field: &str,
+) -> Result<String, InvocationFailure> {
+    let expr = expr_opt.ok_or_else(|| {
+        InvocationFailure::new(
+            FailureClass::Connector,
+            FailureCode::WorkspacePrepFailed,
+            format!("step '{step_id}' git workspace missing required field '{field}'"),
+        )
+    })?;
+    eval_string(expr, trusted_ctx).map_err(|err| {
+        InvocationFailure::new(
+            FailureClass::Connector,
+            FailureCode::WorkspacePrepFailed,
+            format!("step '{step_id}' workspace.{field} CEL '{expr}' failed: {err}"),
+        )
+    })
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "millisecond phase timings fit comfortably within f64 mantissa precision"
+)]
+fn record_invocation_observability(
+    obs: &ObservabilityService,
+    flow_name: &str,
+    inv: &InvocationRecord,
+) {
+    let mut labels = BTreeMap::new();
+    labels.insert("flow".to_owned(), flow_name.to_owned());
+    labels.insert("agent".to_owned(), inv.agent_name.clone());
+    labels.insert(
+        "status".to_owned(),
+        format!("{:?}", inv.status).to_ascii_lowercase(),
+    );
+    let _ = obs
+        .prometheus()
+        .inc_counter("micro_agents_invocations_total", &labels, 1);
+
+    let now = Utc::now();
+    for (phase, val) in [
+        ("queue_wait", inv.phase_timings.queue_wait_ms),
+        ("image_prep", inv.phase_timings.image_prep_ms),
+        ("workspace_prep", inv.phase_timings.workspace_prep_ms),
+        ("boot", inv.phase_timings.boot_ms),
+        ("exec", inv.phase_timings.exec_ms),
+        ("harvest", inv.phase_timings.harvest_ms),
+        ("teardown", inv.phase_timings.teardown_ms),
+    ] {
+        if let Some(ms) = val {
+            let mut phase_labels = BTreeMap::new();
+            phase_labels.insert("flow".to_owned(), flow_name.to_owned());
+            phase_labels.insert("agent".to_owned(), inv.agent_name.clone());
+            phase_labels.insert("phase".to_owned(), phase.to_owned());
+            let _ = obs.prometheus().observe_histogram(
+                "micro_agents_invocation_phase_duration_seconds",
+                &phase_labels,
+                (ms as f64) / 1000.0,
+            );
+            obs.metrics_store().try_record(MetricSample {
+                timestamp: now,
+                name: format!("invocation_{phase}_ms"),
+                labels: phase_labels,
+                value: ms as f64,
+            });
+        }
+    }
 }
 
 fn validate_root_direct_inputs(

@@ -20,6 +20,7 @@ use ma_proto::WorkspaceMode;
 use ma_store::{BundleStore, LocalFsObjectStore};
 use ma_vmm::FakeSandboxBackend;
 use ma_vmm::firecracker::FirecrackerBackend;
+use ma_vmm::vz::VzBackend;
 use ma_workspace::workspace::{
     LocalWorkspaceRequest, WorkspaceCache, WorkspaceLease, WorkspacePrepRequest,
 };
@@ -427,9 +428,11 @@ pub async fn start_dev_runtime(
             ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
             Arc::new(fc)
         }
-        "vz" => bail!(
-            "VMM backend 'vz' requires macOS Virtualization.framework support; use `--backend fake` on this host"
-        ),
+        "vz" => {
+            let vz = VzBackend::from_runtime_config(&config);
+            vz.preflight_check()?;
+            Arc::new(vz)
+        }
         other => {
             bail!("unsupported dev VMM backend '{other}'; expected 'fake', 'firecracker', or 'vz'")
         }

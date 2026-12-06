@@ -1,0 +1,99 @@
+# flows/pr-review.yaml
+schema_version: "v1"
+name: pr-review
+
+triggers:
+  - ref: github-pr
+    filter: '!event.data.is_draft'
+  - ref: gitlab-mr
+    filter: '!event.data.is_draft'
+
+concurrency:
+  group: 'event.concurrency_key'
+  on_conflict: cancel_in_progress       # Cancels active runs AND runs parked in waiting_approval
+
+fail_fast: true
+
+consultation_limits:
+  max_depth: 2
+  max_per_invocation: 10
+  max_concurrent_per_invocation: 4
+  max_per_flow_run: 25
+
+consultations:
+  sheriff:
+    agent: "sheriff@^1.0"
+    modes: [sync]
+    inherit_workspace: read_only_base   # Mounts the exact same host RO ext4 block directly at /workspace
+    timeout: "3m"
+    retries: 0
+    secrets:
+      llm_api_key: anthropic-prod
+
+steps:
+  - id: review
+    kind: invocation
+    agent: "code-reviewer@^1.0"
+    retries: { max: 2, backoff: exponential }
+    allow_consult: [sheriff]
+    secrets:
+      llm_api_key: anthropic-prod
+    workspace:
+      source: git
+      connector: 'event.connector'      # Statically validated against triggers' connectors {github, gitlab}
+      credential_by_connector:
+        github: github-read
+        gitlab: gitlab-read
+      repo: 'event.data.repo'
+      clone_url: 'event.data.clone_url'
+      head_sha: 'event.data.head_sha'
+      base_sha: 'event.data.base_sha'
+      mode: read_only                   # Direct RO mount; zero overlayfs copy-up
+      depth: 50
+      submodules: none
+      lfs: false
+    inputs:
+      repo: 'event.data.repo'
+      pr_number: 'event.data.pr_number'
+      title: 'event.data.title'
+      head_sha: 'event.data.head_sha'
+      base_sha: 'event.data.base_sha'
+
+  - id: post-review
+    kind: action
+    depends_on: [review]
+    when: 'steps.review.output.verdict != "approve"'
+    connector: 'event.connector'
+    capability: vcs.pr.create_review
+    credential_by_connector:
+      github: github-write
+      gitlab: gitlab-write
+    approval: auto
+    target:                             # Bound strictly from trusted Trigger Event context (ADR-0001)
+      repo: 'event.data.repo'
+      pr_number: 'event.data.pr_number'
+      commit_sha: 'event.data.head_sha'
+    params:
+      verdict: 'steps.review.output.verdict'
+      summary: 'steps.review.output.summary'
+      comments: 'steps.review.output.comments'
+      warnings: 'has(steps.review.output.consultation_warnings) ? steps.review.output.consultation_warnings : []'
+
+  - id: post-approval
+    kind: action
+    depends_on: [review]
+    when: 'steps.review.output.verdict == "approve"'
+    connector: 'event.connector'
+    capability: vcs.pr.create_review
+    credential_by_connector:
+      github: github-write
+      gitlab: gitlab-write
+    approval: require_human             # Pauses Flow Run in waiting_approval until explicit CLI/Dashboard approve
+    target:
+      repo: 'event.data.repo'
+      pr_number: 'event.data.pr_number'
+      commit_sha: 'event.data.head_sha'
+    params:
+      verdict: '"approve"'
+      summary: 'steps.review.output.summary'
+      comments: 'steps.review.output.comments'

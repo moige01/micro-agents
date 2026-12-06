@@ -1,5 +1,6 @@
 //! Callee execution seam and real Sandbox-backed Consultation executor.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::Utc;
+use ma_core::config::RuntimeConfig;
 use ma_core::domain::{
     ArtifactRecord, FailureClass, FailureCode, InvocationRecord, InvocationStatus, PhaseTimings,
     scrub_sentinel_tokens, scrub_sentinel_tokens_in_json,
@@ -16,16 +18,23 @@ use ma_core::domain::{
 use ma_core::ids::{ArtifactId, FlowRunId, InvocationId, ObjectKey, SandboxId};
 use ma_core::manifest::{AgentManifest, CliProfile, InheritWorkspace, OutputMode};
 use ma_core::traits::{
-    AsyncStream, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec, StateStore,
+    AsyncStream, AuditStore, MetricSample, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec,
+    SecretProvider, StateStore,
 };
+use ma_obs::logs::{LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream};
+use ma_obs::service::ObservabilityService;
 use ma_proto::{
     ConsultArtifactDescriptor, GuestControlMsg, HostControlMsg, LogFrame, LogStreamKind,
     MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONTROL,
-    PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg,
-    WorkspaceMode, read_frame_limited_async, validate_relative_wire_path,
+    PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest,
+    TransferMsg, WorkspaceMode, read_frame_limited_async, validate_relative_wire_path,
     write_frame_limited_async,
 };
+use ma_proxy::policy::build_invocation_egress_plan;
+use ma_proxy::proxy::{CredentialProxy, CredentialProxyConfig};
+use ma_proxy::ssrf::{Dialer, ProductionSsrfDialer};
 use ma_workspace::workspace::WorkspaceLease;
+use rustls::ClientConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -152,6 +161,29 @@ impl SandboxCalleeExecutorConfig {
     }
 }
 
+/// Optional host Credential Proxy runtime dependencies attached to [`SandboxCalleeExecutor`].
+#[derive(Clone)]
+pub struct CalleeEgressRuntime {
+    /// Loaded host operational configuration containing `[credentials.*]` and `[egress.ceiling]`.
+    pub runtime_config: Arc<RuntimeConfig>,
+    /// Host Secret provider used for Sentinel Token substitution and log redaction.
+    pub secrets: Arc<dyn SecretProvider>,
+    /// Weekly SQLite egress audit repository.
+    pub audit_store: Arc<dyn AuditStore>,
+    /// Optional custom outbound dialer (defaults to [`ProductionSsrfDialer`]).
+    pub dialer: Option<Arc<dyn Dialer>>,
+    /// Optional custom upstream TLS client configuration.
+    pub upstream_tls_config: Option<Arc<ClientConfig>>,
+}
+
+impl Debug for CalleeEgressRuntime {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalleeEgressRuntime")
+            .field("has_custom_dialer", &self.dialer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Real [`CalleeExecutor`] running Consultation callees inside [`SandboxBackend`] instances,
 /// persisting SQLite lineage and Object Store Artifacts.
 pub struct SandboxCalleeExecutor {
@@ -159,6 +191,8 @@ pub struct SandboxCalleeExecutor {
     state: Arc<dyn StateStore>,
     objects: Arc<dyn ObjectStore>,
     config: SandboxCalleeExecutorConfig,
+    egress_runtime: Option<CalleeEgressRuntime>,
+    observability: Option<ObservabilityService>,
 }
 
 impl Debug for SandboxCalleeExecutor {
@@ -166,6 +200,8 @@ impl Debug for SandboxCalleeExecutor {
         f.debug_struct("SandboxCalleeExecutor")
             .field("backend", &self.backend.name())
             .field("config", &self.config)
+            .field("has_egress_runtime", &self.egress_runtime.is_some())
+            .field("has_observability", &self.observability.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -184,9 +220,31 @@ impl SandboxCalleeExecutor {
             state,
             objects,
             config,
+            egress_runtime: None,
+            observability: None,
         }
     }
 
+    /// Attaches host Credential Proxy runtime dependencies so callees with bound Credential
+    /// Profiles execute behind real Port `5002` selective TLS MITM and `ma_sec_*` substitution.
+    #[must_use]
+    pub fn with_egress_runtime(mut self, runtime: CalleeEgressRuntime) -> Self {
+        self.egress_runtime = Some(runtime);
+        self
+    }
+
+    /// Attaches an [`ObservabilityService`] so callee Port `5004` logs, phase timings, and metrics
+    /// flow into the live log bus, weekly rollups, and Prometheus `/metrics`.
+    #[must_use]
+    pub fn with_observability(mut self, observability: ObservabilityService) -> Self {
+        self.observability = Some(observability);
+        self
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates callee sandbox spawn, optional Port 5002 CredentialProxy, protocol drive, teardown, and metrics"
+    )]
     async fn run_single_attempt(
         &self,
         req: &CalleeLaunchRequest,
@@ -220,9 +278,85 @@ impl SandboxCalleeExecutor {
         } else {
             WorkspaceMode::None
         };
-        let egress_enabled = !req.target.egress.allow.is_empty() || !req.target.secrets.is_empty();
+
+        let mut proxy_opt: Option<CredentialProxy> = None;
+        let mut sentinel_env: Vec<(String, String)> = Vec::new();
+        let mut raw_secrets_to_redact: Vec<String> = Vec::new();
+
+        if let Some(ref egress_rt) = self.egress_runtime {
+            match build_invocation_egress_plan(
+                &req.target.callee.secrets,
+                &req.target.secrets,
+                &req.target.egress.allow,
+                &egress_rt.runtime_config.egress.ceiling,
+                &egress_rt.runtime_config.credentials,
+            ) {
+                Ok(plan) => {
+                    sentinel_env = plan.sentinel_env;
+                    for secret_name in &plan.bound_secret_names {
+                        if let Ok(Some(bytes)) = egress_rt.secrets.get_secret(secret_name).await
+                            && let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
+                            && !text.is_empty()
+                        {
+                            raw_secrets_to_redact.push(text.to_owned());
+                        }
+                    }
+                    let dialer: Arc<dyn Dialer> = egress_rt
+                        .dialer
+                        .clone()
+                        .unwrap_or_else(|| Arc::new(ProductionSsrfDialer::new()));
+                    match CredentialProxy::new(CredentialProxyConfig {
+                        flow_run_id: req.flow_run_id.clone(),
+                        invocation_id: req.invocation_id.clone(),
+                        policy: plan.policy,
+                        secrets: Arc::clone(&egress_rt.secrets),
+                        dialer,
+                        audit_store: Arc::clone(&egress_rt.audit_store),
+                        state_store: Some(Arc::clone(&self.state)),
+                        upstream_tls_config: egress_rt.upstream_tls_config.clone(),
+                    }) {
+                        Ok(proxy) => proxy_opt = Some(proxy),
+                        Err(err) => {
+                            let _ = fs::remove_dir_all(&sandbox_dir);
+                            return AttemptOutcome::Failed {
+                                code: "callee_infra_failed".to_owned(),
+                                message: format!(
+                                    "failed initializing callee CredentialProxy: {err}"
+                                ),
+                                retryable: true,
+                                infra_fault: true,
+                                failure_class: FailureClass::Infra,
+                                failure_code: FailureCode::InternalError,
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&sandbox_dir);
+                    return AttemptOutcome::Failed {
+                        code: "callee_policy_error".to_owned(),
+                        message: format!("invalid callee egress policy: {err}"),
+                        retryable: false,
+                        infra_fault: false,
+                        failure_class: FailureClass::Policy,
+                        failure_code: FailureCode::InternalError,
+                    };
+                }
+            }
+        }
+
+        let egress_enabled = proxy_opt.as_ref().map_or_else(
+            || !req.target.egress.allow.is_empty() || !req.target.secrets.is_empty(),
+            CredentialProxy::egress_enabled,
+        );
+        let proxy_ca_pem = proxy_opt
+            .as_ref()
+            .and_then(|p| p.ca_pem().map(<[u8]>::to_vec));
 
         let mut inv = initial_running_record(req, &sandbox_id, attempt, now);
+        inv.phase_timings.queue_wait_ms = Some(0);
+        inv.phase_timings.image_prep_ms = Some(0);
+        inv.phase_timings.workspace_prep_ms = Some(0);
         let _ = self.state.upsert_invocation(inv.clone()).await;
 
         let boot_start = Instant::now();
@@ -241,8 +375,8 @@ impl SandboxCalleeExecutor {
             sandbox_dir: sandbox_dir.clone(),
         };
 
-        let handle = match self.backend.spawn(spec).await {
-            Ok(h) => h,
+        let handle: Arc<dyn SandboxHandle> = match self.backend.spawn(spec).await {
+            Ok(h) => Arc::from(h),
             Err(err) => {
                 let _ = fs::remove_dir_all(&sandbox_dir);
                 inv.status = InvocationStatus::Failed;
@@ -262,6 +396,28 @@ impl SandboxCalleeExecutor {
             }
         };
 
+        let port_stop = CancellationToken::new();
+        let proxy_task = proxy_opt.as_ref().map(|proxy| {
+            let p = proxy.clone();
+            let h = Arc::clone(&handle);
+            let stop = port_stop.clone();
+            tokio::spawn(async move {
+                loop {
+                    let stream = tokio::select! {
+                        () = stop.cancelled() => break,
+                        accepted = h.accept_port(PORT_EGRESS_PROXY) => match accepted {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        },
+                    };
+                    let p_clone = p.clone();
+                    tokio::spawn(async move {
+                        let _ = p_clone.handle_stream(stream).await;
+                    });
+                }
+            })
+        });
+
         let outcome = self
             .drive_sandbox(
                 req,
@@ -269,10 +425,23 @@ impl SandboxCalleeExecutor {
                 rendered_prompt,
                 workspace_mode,
                 egress_enabled,
+                proxy_ca_pem,
+                sentinel_env,
+                raw_secrets_to_redact,
                 boot_start,
                 &mut inv,
             )
             .await;
+
+        port_stop.cancel();
+        if let Some(task) = proxy_task {
+            let _ = task.await;
+        }
+        if let Some(proxy) = &proxy_opt
+            && proxy.egress_enabled()
+        {
+            let _ = proxy.archive_audit_artifact(self.objects.as_ref()).await;
+        }
 
         let teardown_start = Instant::now();
         let _ = handle.stop(self.config.teardown_grace).await;
@@ -280,7 +449,11 @@ impl SandboxCalleeExecutor {
         let _ = fs::remove_dir_all(&sandbox_dir);
         inv.phase_timings.teardown_ms = Some(elapsed_ms(teardown_start));
         inv.finished_at = Some(Utc::now());
-        let _ = self.state.upsert_invocation(inv).await;
+        let _ = self.state.upsert_invocation(inv.clone()).await;
+
+        if let Some(obs) = &self.observability {
+            record_callee_observability(obs, &inv);
+        }
 
         outcome
     }
@@ -297,6 +470,9 @@ impl SandboxCalleeExecutor {
         rendered_prompt: &str,
         workspace_mode: WorkspaceMode,
         egress_enabled: bool,
+        proxy_ca_pem: Option<Vec<u8>>,
+        sentinel_env: Vec<(String, String)>,
+        raw_secrets_to_redact: Vec<String>,
         boot_start: Instant,
         inv: &mut InvocationRecord,
     ) -> AttemptOutcome {
@@ -378,7 +554,7 @@ impl SandboxCalleeExecutor {
         let prepare = HostControlMsg::Prepare {
             workspace_mode,
             egress_enabled,
-            proxy_ca_pem: None,
+            proxy_ca_pem,
             agent_uid: DEFAULT_AGENT_UID,
             agent_gid: DEFAULT_AGENT_GID,
         };
@@ -510,8 +686,9 @@ impl SandboxCalleeExecutor {
         inv.phase_timings.boot_ms = Some(elapsed_ms(boot_start));
 
         // 4. Exec + Port 5004 log capture
-        let (command, args, env, workdir) =
+        let (command, args, mut env, workdir) =
             build_callee_command(&req.target.callee, &req.nested_policy);
+        env.extend(sentinel_env);
         let exec_start = Instant::now();
         if let Err(err) = write_frame_limited_async(
             &mut ctrl,
@@ -537,7 +714,41 @@ impl SandboxCalleeExecutor {
         }
 
         let log_task = match handle.accept_port(PORT_LOGS).await {
-            Ok(log_stream) => Some(tokio::spawn(collect_stdout_logs(log_stream))),
+            Ok(log_stream) => {
+                if let Some(obs) = self.observability.clone() {
+                    let flow_run_id = req.flow_run_id.clone();
+                    let inv_id = req.invocation_id.clone();
+                    let objects = Arc::clone(&self.objects);
+                    let cli_profile = req.target.callee.cli.profile;
+                    Some(tokio::spawn(async move {
+                        match ingest_port_5004_stream(
+                            log_stream,
+                            &flow_run_id,
+                            &inv_id,
+                            obs.log_bus(),
+                            objects.as_ref(),
+                            LogIngestOptions {
+                                cli_profile,
+                                extra_secrets: raw_secrets_to_redact,
+                                spool: LogSpoolConfig::default(),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(res) => {
+                                if let Some(val) = res.stdout_parsed.stdout_json {
+                                    serde_json::to_string(&val).unwrap_or(res.log_tail)
+                                } else {
+                                    res.log_tail
+                                }
+                            }
+                            Err(_) => String::new(),
+                        }
+                    }))
+                } else {
+                    Some(tokio::spawn(collect_stdout_logs(log_stream)))
+                }
+            }
             Err(_) => None,
         };
 
@@ -1380,6 +1591,51 @@ fn unwrap_profile_envelope(profile: CliProfile, value: Value) -> Value {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "millisecond phase timings fit comfortably within f64 mantissa precision"
+)]
+fn record_callee_observability(obs: &ObservabilityService, inv: &InvocationRecord) {
+    let mut labels = BTreeMap::new();
+    labels.insert("agent".to_owned(), inv.agent_name.clone());
+    labels.insert(
+        "status".to_owned(),
+        format!("{:?}", inv.status).to_ascii_lowercase(),
+    );
+    let _ = obs
+        .prometheus()
+        .inc_counter("micro_agents_invocations_total", &labels, 1);
+
+    let now = Utc::now();
+    for (phase, val) in [
+        ("queue_wait", inv.phase_timings.queue_wait_ms),
+        ("image_prep", inv.phase_timings.image_prep_ms),
+        ("workspace_prep", inv.phase_timings.workspace_prep_ms),
+        ("boot", inv.phase_timings.boot_ms),
+        ("exec", inv.phase_timings.exec_ms),
+        ("harvest", inv.phase_timings.harvest_ms),
+        ("teardown", inv.phase_timings.teardown_ms),
+    ] {
+        if let Some(ms) = val {
+            let mut phase_labels = BTreeMap::new();
+            phase_labels.insert("agent".to_owned(), inv.agent_name.clone());
+            phase_labels.insert("phase".to_owned(), phase.to_owned());
+            let secs = (ms as f64) / 1000.0;
+            let _ = obs.prometheus().observe_histogram(
+                "micro_agents_invocation_phase_duration_seconds",
+                &phase_labels,
+                secs,
+            );
+            obs.metrics_store().try_record(MetricSample {
+                timestamp: now,
+                name: format!("invocation_{phase}_ms"),
+                labels: phase_labels,
+                value: ms as f64,
+            });
+        }
+    }
 }
 
 fn elapsed_ms(start: Instant) -> u64 {

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::Utc;
+use ma_consult::router::{CallerContext, ConsultationRouter};
 use ma_core::domain::{
     ArtifactRecord, DiagnosticBundle, FailureClass, FailureCode, InvocationRecord,
     scrub_sentinel_tokens, scrub_sentinel_tokens_in_json,
@@ -16,12 +17,16 @@ use ma_core::manifest::{AgentManifest, OutputMode};
 use ma_core::traits::{
     AsyncStream, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec, StateStore,
 };
+use ma_obs::logs::{LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream};
+use ma_obs::service::ObservabilityService;
 use ma_proto::{
     GuestControlMsg, HostControlMsg, LogFrame, LogStreamKind, MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN,
-    MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONTROL, PORT_LOGS, PORT_TRANSFER,
-    PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
+    MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS,
+    PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
     read_frame_limited_async, validate_relative_wire_path, write_frame_limited_async,
 };
+use ma_proxy::proxy::CredentialProxy;
+use ma_workspace::workspace::WorkspaceLease;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -93,7 +98,9 @@ impl InvocationFailure {
 #[derive(Default)]
 struct CapturedLogs {
     raw_stdout: String,
+    parsed_stdout_json: Option<Value>,
     scrubbed_combined: String,
+    archived_gz_recorded: bool,
 }
 
 struct HarvestedFiles {
@@ -110,11 +117,24 @@ pub(crate) struct SandboxRunContext<'a> {
     pub(crate) input: &'a Value,
     pub(crate) rendered_prompt: &'a str,
     pub(crate) extra_staged_files: &'a [(String, Vec<u8>)],
+    pub(crate) extra_args: &'a [String],
+    pub(crate) extra_env: &'a [(String, String)],
+    pub(crate) workspace_lease: Option<&'a WorkspaceLease>,
+    pub(crate) workspace_mode: WorkspaceMode,
+    pub(crate) proxy: Option<&'a CredentialProxy>,
+    pub(crate) consult_router: Option<&'a ConsultationRouter>,
+    pub(crate) caller_context: Option<CallerContext>,
+    pub(crate) observability: Option<&'a ObservabilityService>,
+    pub(crate) raw_secrets_to_redact: &'a [String],
     pub(crate) sandbox_id: &'a SandboxId,
     pub(crate) cancel: &'a CancellationToken,
     pub(crate) cancel_code_fn: &'a (dyn Fn() -> FailureCode + Send + Sync),
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "orchestrates full 5-port Sandbox lifecycle with concurrent Port 5002 proxy and Port 5003 consultation loops"
+)]
 pub(crate) async fn run_sandbox_invocation(
     ctx: &SandboxRunContext<'_>,
     inv: &mut InvocationRecord,
@@ -126,6 +146,16 @@ pub(crate) async fn run_sandbox_invocation(
         ));
     }
 
+    let egress_enabled = ctx.proxy.is_some_and(CredentialProxy::egress_enabled);
+    let workspace_block_path = ctx
+        .workspace_lease
+        .map(|lease| lease.image_path().to_path_buf());
+    let workspace_mode = if workspace_block_path.is_some() {
+        ctx.workspace_mode
+    } else {
+        WorkspaceMode::None
+    };
+
     let boot_start = Instant::now();
     let spec = SandboxSpec {
         sandbox_id: ctx.sandbox_id.clone(),
@@ -136,13 +166,13 @@ pub(crate) async fn run_sandbox_invocation(
         vcpus: ctx.agent.resources.vcpus,
         memory_mib: ctx.agent.resources.memory_mib,
         scratch_disk_mib: ctx.agent.resources.scratch_disk_mib,
-        workspace_block_path: None,
-        workspace_mode: WorkspaceMode::None,
-        egress_enabled: false,
+        workspace_block_path,
+        workspace_mode,
+        egress_enabled,
         sandbox_dir: ctx.sandboxes_dir.join(ctx.sandbox_id.as_str()),
     };
 
-    let handle = tokio::select! {
+    let handle_box = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
             return Err(InvocationFailure::cancelled(
@@ -158,8 +188,93 @@ pub(crate) async fn run_sandbox_invocation(
             )
         })?,
     };
+    let handle: Arc<dyn SandboxHandle> = Arc::from(handle_box);
 
-    let result = drive_sandbox_protocol(ctx, inv, handle.as_ref(), boot_start).await;
+    let port_stop = CancellationToken::new();
+    let attempt_cancel = ctx.cancel.child_token();
+
+    // Forward CredentialProxy terminate_sandbox signals into attempt_cancel.
+    let term_forwarder = ctx.proxy.map(|proxy| {
+        let term = proxy.termination_token();
+        let cancel_clone = attempt_cancel.clone();
+        let stop = port_stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = term.cancelled() => cancel_clone.cancel(),
+            }
+        })
+    });
+
+    // Port 5002 CredentialProxy accept loop.
+    let proxy_task = ctx.proxy.map(|proxy| {
+        let p = proxy.clone();
+        let h = Arc::clone(&handle);
+        let stop = port_stop.clone();
+        tokio::spawn(async move {
+            loop {
+                let stream = tokio::select! {
+                    () = stop.cancelled() => break,
+                    accepted = h.accept_port(PORT_EGRESS_PROXY) => match accepted {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    },
+                };
+                let p_clone = p.clone();
+                tokio::spawn(async move {
+                    let _ = p_clone.handle_stream(stream).await;
+                });
+            }
+        })
+    });
+
+    // Port 5003 ConsultationRouter accept loop.
+    let consult_task = match (ctx.consult_router, ctx.caller_context.clone()) {
+        (Some(router), Some(caller_ctx)) => {
+            let r = router.clone();
+            let h = Arc::clone(&handle);
+            let stop = port_stop.clone();
+            Some(tokio::spawn(async move {
+                r.accept_loop(h, caller_ctx, stop).await;
+            }))
+        }
+        _ => None,
+    };
+
+    let mut result = drive_sandbox_protocol(
+        ctx,
+        inv,
+        handle.as_ref(),
+        boot_start,
+        workspace_mode,
+        egress_enabled,
+        &attempt_cancel,
+    )
+    .await;
+
+    port_stop.cancel();
+    if let Some(t) = term_forwarder {
+        let _ = t.await;
+    }
+    if let Some(t) = proxy_task {
+        let _ = t.await;
+    }
+    if let Some(t) = consult_task {
+        let _ = t.await;
+    }
+
+    if let Some(proxy) = ctx.proxy {
+        if proxy.egress_enabled() {
+            let _ = proxy.archive_audit_artifact(ctx.objects.as_ref()).await;
+        }
+        if let Some(term) = proxy.termination_reason() {
+            result = Err(InvocationFailure::new(
+                term.failure_class,
+                term.failure_code,
+                term.detail,
+            ));
+        }
+    }
 
     let teardown_start = Instant::now();
     let _ = handle.stop(DEFAULT_TEARDOWN_GRACE).await;
@@ -172,21 +287,25 @@ pub(crate) async fn run_sandbox_invocation(
 async fn boot_and_stage(
     ctx: &SandboxRunContext<'_>,
     handle: &dyn SandboxHandle,
+    workspace_mode: WorkspaceMode,
+    egress_enabled: bool,
+    attempt_cancel: &CancellationToken,
 ) -> Result<Box<dyn AsyncStream>, InvocationFailure> {
+    let proxy_ca_pem = ctx.proxy.and_then(|p| p.ca_pem().map(<[u8]>::to_vec));
     let mut ctrl = tokio::select! {
         biased;
-        () = ctx.cancel.cancelled() => {
+        () = attempt_cancel.cancelled() => {
             return Err(InvocationFailure::cancelled(
                 (ctx.cancel_code_fn)(),
                 "invocation cancelled during sandbox boot",
             ));
         }
-        res = handshake_ready_and_prepare(handle) => res?,
+        res = handshake_ready_and_prepare(handle, workspace_mode, egress_enabled, proxy_ca_pem) => res?,
     };
 
     tokio::select! {
         biased;
-        () = ctx.cancel.cancelled() => {
+        () = attempt_cancel.cancelled() => {
             return Err(InvocationFailure::cancelled(
                 (ctx.cancel_code_fn)(),
                 "invocation cancelled during file staging",
@@ -209,20 +328,16 @@ async fn drive_sandbox_protocol(
     inv: &mut InvocationRecord,
     handle: &dyn SandboxHandle,
     boot_start: Instant,
+    workspace_mode: WorkspaceMode,
+    egress_enabled: bool,
+    attempt_cancel: &CancellationToken,
 ) -> Result<(Value, Vec<ArtifactRecord>), InvocationFailure> {
-    let mut ctrl = boot_and_stage(ctx, handle).await?;
+    let mut ctrl =
+        boot_and_stage(ctx, handle, workspace_mode, egress_enabled, attempt_cancel).await?;
     inv.phase_timings.boot_ms = Some(elapsed_ms(boot_start));
 
     let exec_start = Instant::now();
-    let exec_res = exec_and_capture_logs(
-        ctx.agent,
-        handle,
-        &mut ctrl,
-        inv,
-        ctx.cancel,
-        ctx.cancel_code_fn,
-    )
-    .await;
+    let exec_res = exec_and_capture_logs(ctx, handle, &mut ctrl, inv, attempt_cancel).await;
     inv.phase_timings.exec_ms = Some(elapsed_ms(exec_start));
 
     let captured_logs = match exec_res {
@@ -245,15 +360,16 @@ async fn drive_sandbox_protocol(
     };
 
     let mut artifacts = Vec::new();
-    if let Ok(log_art) = persist_artifact(
-        ctx.state,
-        ctx.objects,
-        inv,
-        "logs.txt",
-        "text/plain; charset=utf-8",
-        captured_logs.scrubbed_combined.as_bytes(),
-    )
-    .await
+    if !captured_logs.archived_gz_recorded
+        && let Ok(log_art) = persist_artifact(
+            ctx.state,
+            ctx.objects,
+            inv,
+            "logs.txt",
+            "text/plain; charset=utf-8",
+            captured_logs.scrubbed_combined.as_bytes(),
+        )
+        .await
     {
         artifacts.push(log_art);
     }
@@ -275,7 +391,7 @@ async fn drive_sandbox_protocol(
         });
     }
 
-    if ctx.cancel.is_cancelled() {
+    if attempt_cancel.is_cancelled() {
         return Err(InvocationFailure::with_logs(
             FailureClass::Cancelled,
             (ctx.cancel_code_fn)(),
@@ -287,9 +403,16 @@ async fn drive_sandbox_protocol(
     }
 
     let harvest_start = Instant::now();
-    let output_val =
-        harvest_and_persist_outputs(ctx, inv, handle, &mut ctrl, &captured_logs, &mut artifacts)
-            .await?;
+    let output_val = harvest_and_persist_outputs(
+        ctx,
+        inv,
+        handle,
+        &mut ctrl,
+        &captured_logs,
+        &mut artifacts,
+        attempt_cancel,
+    )
+    .await?;
     inv.phase_timings.harvest_ms = Some(elapsed_ms(harvest_start));
 
     let _ = write_frame_limited_async(&mut ctrl, &HostControlMsg::Shutdown, MAX_CONTROL_FRAME_LEN)
@@ -305,11 +428,12 @@ async fn harvest_and_persist_outputs(
     ctrl: &mut Box<dyn AsyncStream>,
     captured_logs: &CapturedLogs,
     artifacts: &mut Vec<ArtifactRecord>,
+    attempt_cancel: &CancellationToken,
 ) -> Result<Value, InvocationFailure> {
     let include_output = ctx.agent.cli.output_mode == OutputMode::File;
     let harvested = tokio::select! {
         biased;
-        () = ctx.cancel.cancelled() => {
+        () = attempt_cancel.cancelled() => {
             return Err(InvocationFailure::with_logs(
                 FailureClass::Cancelled,
                 (ctx.cancel_code_fn)(),
@@ -566,6 +690,9 @@ async fn stream_staged_files(
 
 async fn handshake_ready_and_prepare(
     handle: &dyn SandboxHandle,
+    workspace_mode: WorkspaceMode,
+    egress_enabled: bool,
+    proxy_ca_pem: Option<Vec<u8>>,
 ) -> Result<Box<dyn AsyncStream>, InvocationFailure> {
     let mut ctrl = handle.accept_port(PORT_CONTROL).await.map_err(|err| {
         InvocationFailure::new(
@@ -594,9 +721,9 @@ async fn handshake_ready_and_prepare(
     write_frame_limited_async(
         &mut ctrl,
         &HostControlMsg::Prepare {
-            workspace_mode: WorkspaceMode::None,
-            egress_enabled: false,
-            proxy_ca_pem: None,
+            workspace_mode,
+            egress_enabled,
+            proxy_ca_pem,
             agent_uid: DEFAULT_AGENT_UID,
             agent_gid: DEFAULT_AGENT_GID,
         },
@@ -618,15 +745,21 @@ async fn handshake_ready_and_prepare(
     Ok(ctrl)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sends Exec, attaches Port 5004 redacted log ingestion or collector, and awaits exit or cancellation"
+)]
 async fn exec_and_capture_logs(
-    agent: &AgentManifest,
+    ctx: &SandboxRunContext<'_>,
     handle: &dyn SandboxHandle,
     ctrl: &mut Box<dyn AsyncStream>,
     inv: &mut InvocationRecord,
-    cancel: &CancellationToken,
-    cancel_code_fn: &(dyn Fn() -> FailureCode + Send + Sync),
+    attempt_cancel: &CancellationToken,
 ) -> Result<CapturedLogs, InvocationFailure> {
-    let cli_spec = build_cli_command(agent);
+    let mut cli_spec = build_cli_command(ctx.agent);
+    cli_spec.args.extend(ctx.extra_args.iter().cloned());
+    cli_spec.env.extend(ctx.extra_env.iter().cloned());
+
     write_frame_limited_async(
         &mut *ctrl,
         &HostControlMsg::Exec {
@@ -642,14 +775,14 @@ async fn exec_and_capture_logs(
 
     let logs_stream = tokio::select! {
         biased;
-        () = cancel.cancelled() => {
+        () = attempt_cancel.cancelled() => {
             let _ = write_frame_limited_async(
                 &mut *ctrl,
                 &HostControlMsg::Cancel { grace_ms: DEFAULT_CANCEL_GRACE_MS },
                 MAX_CONTROL_FRAME_LEN,
             ).await;
             return Err(InvocationFailure::cancelled(
-                cancel_code_fn(),
+                (ctx.cancel_code_fn)(),
                 "invocation cancelled while opening log stream",
             ));
         }
@@ -661,11 +794,44 @@ async fn exec_and_capture_logs(
             )
         })?,
     };
-    let log_task = tokio::spawn(collect_logs(logs_stream));
+
+    let log_task = if let Some(obs) = ctx.observability.cloned() {
+        let flow_run_id = inv.flow_run_id.clone();
+        let inv_id = inv.id.clone();
+        let objects = Arc::clone(ctx.objects);
+        let cli_profile = ctx.agent.cli.profile;
+        let extra_secrets = ctx.raw_secrets_to_redact.to_vec();
+        tokio::spawn(async move {
+            match ingest_port_5004_stream(
+                logs_stream,
+                &flow_run_id,
+                &inv_id,
+                obs.log_bus(),
+                objects.as_ref(),
+                LogIngestOptions {
+                    cli_profile,
+                    extra_secrets,
+                    spool: LogSpoolConfig::default(),
+                },
+            )
+            .await
+            {
+                Ok(res) => CapturedLogs {
+                    raw_stdout: res.log_tail.clone(),
+                    parsed_stdout_json: res.stdout_parsed.stdout_json,
+                    scrubbed_combined: res.log_tail,
+                    archived_gz_recorded: res.log_artifact.is_some(),
+                },
+                Err(_) => CapturedLogs::default(),
+            }
+        })
+    } else {
+        tokio::spawn(collect_logs(logs_stream))
+    };
 
     let wait_res = tokio::select! {
         biased;
-        () = cancel.cancelled() => {
+        () = attempt_cancel.cancelled() => {
             let _ = write_frame_limited_async(
                 &mut *ctrl,
                 &HostControlMsg::Cancel { grace_ms: DEFAULT_CANCEL_GRACE_MS },
@@ -683,7 +849,7 @@ async fn exec_and_capture_logs(
                 .unwrap_or_default();
             return Err(InvocationFailure::with_logs(
                 FailureClass::Cancelled,
-                cancel_code_fn(),
+                (ctx.cancel_code_fn)(),
                 None,
                 Some(15),
                 logs.scrubbed_combined,
@@ -756,17 +922,21 @@ fn extract_and_validate_output(
                 )
             })?
         }
-        OutputMode::StdoutJson => extract_stdout_json(agent.cli.profile, &captured_logs.raw_stdout)
-            .map_err(|msg| {
-                InvocationFailure::with_logs(
-                    FailureClass::Agent,
-                    FailureCode::InvalidOutput,
-                    inv.exit_code,
-                    inv.signal,
-                    captured_logs.scrubbed_combined.clone(),
-                    msg,
-                )
-            })?,
+        OutputMode::StdoutJson => captured_logs.parsed_stdout_json.clone().map_or_else(
+            || {
+                extract_stdout_json(agent.cli.profile, &captured_logs.raw_stdout).map_err(|msg| {
+                    InvocationFailure::with_logs(
+                        FailureClass::Agent,
+                        FailureCode::InvalidOutput,
+                        inv.exit_code,
+                        inv.signal,
+                        captured_logs.scrubbed_combined.clone(),
+                        msg,
+                    )
+                })
+            },
+            Ok,
+        )?,
     };
 
     scrub_sentinel_tokens_in_json(&mut output_val);
@@ -797,7 +967,9 @@ async fn collect_logs(mut stream: Box<dyn AsyncStream>) -> CapturedLogs {
     }
     CapturedLogs {
         raw_stdout,
+        parsed_stdout_json: None,
         scrubbed_combined: combined,
+        archived_gz_recorded: false,
     }
 }
 
