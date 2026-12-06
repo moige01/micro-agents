@@ -36,7 +36,7 @@ which.workspace = true
 
 [dev-dependencies]
 ma-store.workspace = true
-ma-vmm.workspace = true
+ma-vmm = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 futures.workspace = true
 http.workspace = true

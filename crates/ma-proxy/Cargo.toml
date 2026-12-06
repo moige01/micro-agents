@@ -28,7 +28,6 @@ hyper-util.workspace = true
 ipnet.workspace = true
 parking_lot.workspace = true
 rcgen.workspace = true
-regex.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true

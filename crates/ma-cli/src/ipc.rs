@@ -1,5 +1,7 @@
 //! Local Operator IPC transport (`runtime.sock` UDS on Unix; loopback rendezvous file on Windows).
 
+#[cfg(windows)]
+use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,10 +40,20 @@ pub struct IpcResponse {
 }
 
 #[cfg(windows)]
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct WindowsRendezvous {
     addr: String,
     token: String,
+}
+
+#[cfg(windows)]
+impl Debug for WindowsRendezvous {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowsRendezvous")
+            .field("addr", &self.addr)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Serves an [`axum::Router`] over `<runtime_dir>/run/runtime.sock` until `shutdown` triggers.
@@ -344,5 +356,26 @@ impl LocalIpcClient {
             headers,
             body,
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::WindowsRendezvous;
+
+    #[test]
+    fn windows_rendezvous_debug_redacts_token() {
+        let raw_token = "super_secret_rendezvous_token_987654";
+        let rendezvous = WindowsRendezvous {
+            addr: "127.0.0.1:4242".to_owned(),
+            token: raw_token.to_owned(),
+        };
+        let rendered = format!("{rendezvous:?}");
+        assert!(
+            !rendered.contains(raw_token),
+            "Debug must never leak raw rendezvous token: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(rendered.contains("127.0.0.1:4242"));
     }
 }

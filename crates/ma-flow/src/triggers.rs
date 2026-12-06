@@ -10,13 +10,15 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use ma_connectors::ConnectorRegistry;
+use ma_core::config::SchedulerConfig;
 use ma_core::domain::{
-    DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, ListFilter,
-    TriggerEvent,
+    AlertRecord, DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus,
+    ListFilter, TriggerEvent,
 };
-use ma_core::ids::{BundleDigest, FlowRunId, TriggerEventId};
+use ma_core::ids::{AlertId, BundleDigest, FlowRunId, TriggerEventId};
 use ma_core::manifest::{ConcurrencyConflict, ManifestBundle, TriggerManifest, TriggerMode};
 use ma_core::traits::{StateStore, StoreError, WebhookRequest};
+use ma_obs::service::{ALERT_CAPACITY_REJECTED_BURST, ObservabilityService};
 use ma_secrets::{CredentialResolver, ResolvedProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,13 +38,15 @@ pub const DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Default replay-window tolerance for timestamped webhooks (`5m`).
 pub const DEFAULT_REPLAY_WINDOW: Duration = Duration::from_secs(300);
 
-/// Configuration governing inbound webhook size caps and replay-window enforcement.
+/// Configuration governing inbound webhook size caps, replay window, and queue backpressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerIngestorConfig {
     /// Maximum accepted HTTP webhook payload size in bytes.
     pub max_webhook_payload_bytes: usize,
     /// Maximum tolerated clock skew / age for timestamped webhooks.
     pub replay_window: Duration,
+    /// Maximum queued Flow Runs admitted before rejecting excess burst load as `rejected_capacity`.
+    pub max_queue_depth: u32,
 }
 
 impl Default for TriggerIngestorConfig {
@@ -50,6 +54,7 @@ impl Default for TriggerIngestorConfig {
         Self {
             max_webhook_payload_bytes: DEFAULT_MAX_WEBHOOK_PAYLOAD_BYTES,
             replay_window: DEFAULT_REPLAY_WINDOW,
+            max_queue_depth: SchedulerConfig::default().max_queue_depth,
         }
     }
 }
@@ -190,6 +195,7 @@ pub struct TriggerIngestor {
     flow_runner: FlowRunner,
     credentials: Arc<CredentialResolver>,
     connectors: ConnectorRegistry,
+    observability: Option<ObservabilityService>,
     config: TriggerIngestorConfig,
 }
 
@@ -197,6 +203,7 @@ impl Debug for TriggerIngestor {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("TriggerIngestor")
             .field("connectors", &self.connectors)
+            .field("has_observability", &self.observability.is_some())
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
@@ -216,6 +223,7 @@ impl TriggerIngestor {
             flow_runner,
             credentials,
             connectors: ConnectorRegistry::with_defaults(),
+            observability: None,
             config,
         }
     }
@@ -224,6 +232,13 @@ impl TriggerIngestor {
     #[must_use]
     pub fn with_connectors(mut self, connectors: ConnectorRegistry) -> Self {
         self.connectors = connectors;
+        self
+    }
+
+    /// Attaches an [`ObservabilityService`] so `capacity_rejected_burst` alerts also broadcast on SSE.
+    #[must_use]
+    pub fn with_observability(mut self, observability: ObservabilityService) -> Self {
+        self.observability = Some(observability);
         self
     }
 
@@ -639,7 +654,8 @@ impl TriggerIngestor {
             });
         }
 
-        // Cascade cancellation to any active in-memory Sandboxes in superseded concurrency groups.
+        // Cascade cancellation to any active in-memory Sandboxes in superseded concurrency groups
+        // BEFORE enforcing `max_queue_depth` backpressure.
         for (flow_name, key) in &cancel_keys {
             let _ = self
                 .flow_runner
@@ -651,8 +667,34 @@ impl TriggerIngestor {
             }
         }
 
-        // Dispatch created Flow Runs asynchronously so webhook ingress returns 202 promptly.
+        // Enforce `max_queue_depth` AFTER `cancel_in_progress` has freed superseded queue slots.
+        let other_queued = self.count_other_queued_runs(&run_ids).await?;
+        let mut accepted_count: u32 = 0;
+
+        // Dispatch admitted Flow Runs asynchronously so webhook ingress returns 202 promptly;
+        // persist excess runs as `rejected_capacity` and emit `capacity_rejected_burst` alerts.
         for run in runs {
+            let projected_depth = other_queued.saturating_add(accepted_count);
+            if projected_depth >= self.config.max_queue_depth {
+                let reason = format!(
+                    "queue depth {projected_depth} reached max_queue_depth {}",
+                    self.config.max_queue_depth
+                );
+                self.state
+                    .update_flow_run_status(
+                        &run.id,
+                        FlowRunStatus::RejectedCapacity,
+                        None,
+                        Some(FailureClass::Resource),
+                        Some(FailureCode::InternalError),
+                        Some(reason.clone()),
+                    )
+                    .await?;
+                self.emit_capacity_rejected_alert(&run, projected_depth)
+                    .await;
+                continue;
+            }
+            accepted_count = accepted_count.saturating_add(1);
             let runner = self.flow_runner.clone();
             let bundle_owned = bundle.clone();
             let event_owned = event.clone();
@@ -670,6 +712,56 @@ impl TriggerIngestor {
             event_id,
             flow_run_ids: run_ids,
         })
+    }
+
+    async fn count_other_queued_runs(&self, exclude: &[FlowRunId]) -> Result<u32, StoreError> {
+        let mut count: u32 = 0;
+        let mut cursor = None;
+        loop {
+            let page = self
+                .state
+                .list_flow_runs(ListFilter {
+                    flow_name: None,
+                    status: Some(FlowRunStatus::Queued),
+                    cursor,
+                    limit: 200,
+                })
+                .await?;
+            for r in &page.items {
+                if !exclude.contains(&r.id) {
+                    count = count.saturating_add(1);
+                }
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    async fn emit_capacity_rejected_alert(&self, run: &FlowRunRecord, queued_depth: u32) {
+        let message = format!(
+            "rejected flow run '{}' for flow '{}': queue depth {} >= max_queue_depth {}",
+            run.id, run.flow_name, queued_depth, self.config.max_queue_depth
+        );
+        if let Some(ref obs) = self.observability {
+            let _ = obs
+                .emit_alert(ALERT_CAPACITY_REJECTED_BURST, "warning", message)
+                .await;
+        } else {
+            let _ = self
+                .state
+                .insert_alert(AlertRecord {
+                    id: AlertId::new(),
+                    code: ALERT_CAPACITY_REJECTED_BURST.to_owned(),
+                    severity: "warning".to_owned(),
+                    message,
+                    acknowledged: false,
+                    created_at: Utc::now(),
+                })
+                .await;
+        }
     }
 
     async fn cancel_secondary_db_runs(&self, flow_name: &str, key: &str, exclude: &[FlowRunId]) {

@@ -1,23 +1,30 @@
 //! Per-Invocation 5-port CBOR Sandbox execution, cancellation cascade, staging, and harvest.
 
 use std::collections::BTreeMap;
+use std::fmt::{self, Debug, Formatter};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::Utc;
+use dashmap::DashMap;
 use ma_consult::router::{CallerContext, ConsultationRouter};
 use ma_core::domain::{
-    ArtifactRecord, DiagnosticBundle, FailureClass, FailureCode, InvocationRecord,
-    scrub_sentinel_tokens, scrub_sentinel_tokens_in_json,
+    ArtifactRecord, DiagnosticBundle, FailureClass, FailureCode, InvocationLlmUsage,
+    InvocationRecord, scrub_sentinel_tokens, scrub_sentinel_tokens_in_json,
 };
-use ma_core::ids::{ArtifactId, ObjectKey, SandboxId};
-use ma_core::manifest::{AgentManifest, OutputMode};
+use ma_core::ids::{ArtifactId, InvocationId, ObjectKey, SandboxId};
+use ma_core::manifest::{AgentManifest, CliProfile, OutputMode};
 use ma_core::traits::{
     AsyncStream, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec, StateStore,
 };
+use ma_obs::llm_usage::{
+    CliLlmUsageReport, LlmUsageSource, PriceTable, extract_cli_llm_usage, reconcile_llm_usage,
+};
 use ma_obs::logs::{LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream};
+use ma_obs::ring_buffer::ProxyCountersSnapshot;
 use ma_obs::service::ObservabilityService;
 use ma_proto::{
     GuestControlMsg, HostControlMsg, LogFrame, LogStreamKind, MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN,
@@ -25,7 +32,7 @@ use ma_proto::{
     PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
     read_frame_limited_async, validate_relative_wire_path, write_frame_limited_async,
 };
-use ma_proxy::proxy::CredentialProxy;
+use ma_proxy::proxy::{CredentialProxy, ProxyCounters};
 use ma_workspace::workspace::WorkspaceLease;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -43,8 +50,91 @@ pub(crate) const MAX_STAGED_SINGLE_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const DEFAULT_AGENT_UID: u32 = 1000;
 const DEFAULT_AGENT_GID: u32 = 1000;
 const DEFAULT_HARVEST_DEADLINE_MS: u64 = 5000;
+const PARTIAL_HARVEST_DEADLINE: Duration = Duration::from_secs(5);
+const PARTIAL_HARVEST_DEADLINE_MS: u64 = 5000;
 const DEFAULT_CANCEL_GRACE_MS: u64 = 2000;
-const DEFAULT_TEARDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Active Sandbox handle tracked by `FlowRunner` for live Tier 1 fleet sampling.
+#[derive(Clone)]
+pub struct ActiveSandboxHandle {
+    /// Ephemeral Sandbox identifier.
+    pub sandbox_id: SandboxId,
+    /// Owning Invocation identifier.
+    pub invocation_id: InvocationId,
+    /// Micro Agent name running inside this Sandbox.
+    pub agent_name: String,
+    /// Owning Flow name.
+    pub flow_name: String,
+    /// Optional OS PID of the child VMM process.
+    pub pid: Option<u32>,
+    /// Optional host-side Credential Proxy bound to this Sandbox.
+    pub proxy: Option<CredentialProxy>,
+}
+
+impl Debug for ActiveSandboxHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveSandboxHandle")
+            .field("sandbox_id", &self.sandbox_id)
+            .field("invocation_id", &self.invocation_id)
+            .field("agent_name", &self.agent_name)
+            .field("flow_name", &self.flow_name)
+            .field("pid", &self.pid)
+            .field("has_proxy", &self.proxy.is_some())
+            .finish()
+    }
+}
+
+/// Monotonic cumulative Credential Proxy counters accumulated across completed Sandboxes.
+#[derive(Debug, Default)]
+pub(crate) struct CompletedProxyTotals {
+    requests_allowed: AtomicU64,
+    requests_denied: AtomicU64,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+}
+
+impl CompletedProxyTotals {
+    pub(crate) fn add(&self, counters: ProxyCounters) {
+        self.requests_allowed
+            .fetch_add(counters.requests_allowed, Ordering::Relaxed);
+        self.requests_denied
+            .fetch_add(counters.requests_denied, Ordering::Relaxed);
+        self.bytes_sent
+            .fetch_add(counters.bytes_sent, Ordering::Relaxed);
+        self.bytes_received
+            .fetch_add(counters.bytes_received, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> ProxyCountersSnapshot {
+        ProxyCountersSnapshot {
+            active_connections: 0,
+            requests_allowed: self.requests_allowed.load(Ordering::Relaxed),
+            requests_denied: self.requests_denied.load(Ordering::Relaxed),
+            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Four distinct lifecycle timeouts enforced per Sandbox Invocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SandboxTimeouts {
+    pub(crate) boot_timeout: Duration,
+    pub(crate) heartbeat_timeout: Duration,
+    pub(crate) execution_timeout: Duration,
+    pub(crate) teardown_grace: Duration,
+}
+
+/// Scrubs all `ma_sec_*` Sentinel Tokens and any bound raw secret values from `text`.
+pub(crate) fn scrub_text_and_secrets(text: &str, raw_secrets: &[String]) -> String {
+    let mut scrubbed = scrub_sentinel_tokens(text);
+    for secret in raw_secrets {
+        if !secret.is_empty() && scrubbed.contains(secret.as_str()) {
+            scrubbed = scrubbed.replace(secret.as_str(), "[REDACTED_SECRET]");
+        }
+    }
+    scrubbed
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct InvocationFailure {
@@ -99,6 +189,7 @@ impl InvocationFailure {
 struct CapturedLogs {
     raw_stdout: String,
     parsed_stdout_json: Option<Value>,
+    cli_llm_usage: Option<CliLlmUsageReport>,
     scrubbed_combined: String,
     archived_gz_recorded: bool,
 }
@@ -113,6 +204,7 @@ pub(crate) struct SandboxRunContext<'a> {
     pub(crate) objects: &'a Arc<dyn ObjectStore>,
     pub(crate) backend: &'a Arc<dyn SandboxBackend>,
     pub(crate) sandboxes_dir: &'a Path,
+    pub(crate) flow_name: &'a str,
     pub(crate) agent: &'a AgentManifest,
     pub(crate) input: &'a Value,
     pub(crate) rendered_prompt: &'a str,
@@ -125,6 +217,10 @@ pub(crate) struct SandboxRunContext<'a> {
     pub(crate) consult_router: Option<&'a ConsultationRouter>,
     pub(crate) caller_context: Option<CallerContext>,
     pub(crate) observability: Option<&'a ObservabilityService>,
+    pub(crate) price_table: Option<&'a PriceTable>,
+    pub(crate) active_sandboxes: Option<&'a DashMap<SandboxId, ActiveSandboxHandle>>,
+    pub(crate) completed_proxy_totals: Option<&'a CompletedProxyTotals>,
+    pub(crate) timeouts: SandboxTimeouts,
     pub(crate) raw_secrets_to_redact: &'a [String],
     pub(crate) sandbox_id: &'a SandboxId,
     pub(crate) cancel: &'a CancellationToken,
@@ -180,15 +276,44 @@ pub(crate) async fn run_sandbox_invocation(
                 "invocation cancelled while spawning sandbox",
             ));
         }
-        spawned = ctx.backend.spawn(spec) => spawned.map_err(|err| {
-            InvocationFailure::new(
-                FailureClass::Infra,
-                FailureCode::VmmCrashed,
-                format!("failed spawning sandbox: {err}"),
-            )
-        })?,
+        spawned = tokio::time::timeout(ctx.timeouts.boot_timeout, ctx.backend.spawn(spec)) => {
+            match spawned {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => {
+                    return Err(InvocationFailure::new(
+                        FailureClass::Infra,
+                        FailureCode::VmmCrashed,
+                        format!("failed spawning sandbox: {err}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(InvocationFailure::new(
+                        FailureClass::Infra,
+                        FailureCode::BootTimeout,
+                        format!(
+                            "sandbox spawn exceeded boot_timeout ({:?})",
+                            ctx.timeouts.boot_timeout
+                        ),
+                    ));
+                }
+            }
+        }
     };
     let handle: Arc<dyn SandboxHandle> = Arc::from(handle_box);
+
+    if let Some(active) = ctx.active_sandboxes {
+        active.insert(
+            ctx.sandbox_id.clone(),
+            ActiveSandboxHandle {
+                sandbox_id: ctx.sandbox_id.clone(),
+                invocation_id: inv.id.clone(),
+                agent_name: ctx.agent.name.clone(),
+                flow_name: ctx.flow_name.to_owned(),
+                pid: handle.pid(),
+                proxy: ctx.proxy.cloned(),
+            },
+        );
+    }
 
     let port_stop = CancellationToken::new();
     let attempt_cancel = ctx.cancel.child_token();
@@ -241,6 +366,7 @@ pub(crate) async fn run_sandbox_invocation(
         _ => None,
     };
 
+    let mut cli_llm_usage: Option<CliLlmUsageReport> = None;
     let mut result = drive_sandbox_protocol(
         ctx,
         inv,
@@ -249,6 +375,7 @@ pub(crate) async fn run_sandbox_invocation(
         workspace_mode,
         egress_enabled,
         &attempt_cancel,
+        &mut cli_llm_usage,
     )
     .await;
 
@@ -262,6 +389,9 @@ pub(crate) async fn run_sandbox_invocation(
     if let Some(t) = consult_task {
         let _ = t.await;
     }
+
+    // Reconcile dual-source LLM usage (CLI stdout profile primary + passive Credential Proxy fallback).
+    reconcile_and_attach_llm_usage(inv, cli_llm_usage.as_ref(), ctx.proxy, ctx.price_table);
 
     if let Some(proxy) = ctx.proxy {
         if proxy.egress_enabled() {
@@ -277,11 +407,57 @@ pub(crate) async fn run_sandbox_invocation(
     }
 
     let teardown_start = Instant::now();
-    let _ = handle.stop(DEFAULT_TEARDOWN_GRACE).await;
+    let stop_status = handle.stop(ctx.timeouts.teardown_grace).await;
     let _ = handle.destroy().await;
     inv.phase_timings.teardown_ms = Some(elapsed_ms(teardown_start));
 
+    if let Some(active) = ctx.active_sandboxes {
+        active.remove(ctx.sandbox_id);
+    }
+    if let (Some(totals), Some(proxy)) = (ctx.completed_proxy_totals, ctx.proxy) {
+        totals.add(proxy.counters_snapshot());
+    }
+
+    if let Ok(status) = stop_status
+        && status.oom_killed
+        && let Err(ref mut fail) = result
+    {
+        fail.failure_class = FailureClass::Resource;
+        fail.failure_code = FailureCode::OomKilled;
+        "sandbox terminated by cgroup OOM killer".clone_into(&mut fail.detail);
+    }
+
     result
+}
+
+fn reconcile_and_attach_llm_usage(
+    inv: &mut InvocationRecord,
+    cli_report: Option<&CliLlmUsageReport>,
+    proxy: Option<&CredentialProxy>,
+    price_table: Option<&PriceTable>,
+) {
+    let cli_usage = cli_report.map(|r| r.usage);
+    let model = cli_report.and_then(|r| r.model.as_deref());
+    let proxy_usage = proxy.map(CredentialProxy::llm_usage);
+    let summary = reconcile_llm_usage(cli_usage, proxy_usage, model, price_table);
+    if summary.source != LlmUsageSource::None {
+        inv.llm_usage = Some(InvocationLlmUsage {
+            llm_usage_source: match summary.source {
+                LlmUsageSource::CliProfile => "cli_profile".to_owned(),
+                LlmUsageSource::CredentialProxy => "credential_proxy".to_owned(),
+                LlmUsageSource::None => "none".to_owned(),
+            },
+            model: summary.model,
+            input_tokens: summary.input_tokens,
+            output_tokens: summary.output_tokens,
+            cache_read_tokens: summary.cache_read_tokens,
+            cache_creation_tokens: summary.cache_creation_tokens,
+            total_tokens: summary.total_tokens,
+            discrepancy_detected: summary.discrepancy_detected,
+            discrepancy_ratio: summary.discrepancy_ratio,
+            estimated_cost_usd: summary.estimated_cost_usd,
+        });
+    }
 }
 
 async fn boot_and_stage(
@@ -323,6 +499,11 @@ async fn boot_and_stage(
     Ok(ctrl)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "coordinates full 5-port boot/stage/exec/harvest/shutdown protocol with captured LLM telemetry"
+)]
 async fn drive_sandbox_protocol(
     ctx: &SandboxRunContext<'_>,
     inv: &mut InvocationRecord,
@@ -331,9 +512,30 @@ async fn drive_sandbox_protocol(
     workspace_mode: WorkspaceMode,
     egress_enabled: bool,
     attempt_cancel: &CancellationToken,
+    cli_llm_usage_out: &mut Option<CliLlmUsageReport>,
 ) -> Result<(Value, Vec<ArtifactRecord>), InvocationFailure> {
-    let mut ctrl =
-        boot_and_stage(ctx, handle, workspace_mode, egress_enabled, attempt_cancel).await?;
+    let remaining_boot = ctx
+        .timeouts
+        .boot_timeout
+        .saturating_sub(boot_start.elapsed());
+    let mut ctrl = match tokio::time::timeout(
+        remaining_boot,
+        boot_and_stage(ctx, handle, workspace_mode, egress_enabled, attempt_cancel),
+    )
+    .await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::BootTimeout,
+                format!(
+                    "sandbox boot/stage exceeded boot_timeout ({:?})",
+                    ctx.timeouts.boot_timeout
+                ),
+            ));
+        }
+    };
     inv.phase_timings.boot_ms = Some(elapsed_ms(boot_start));
 
     let exec_start = Instant::now();
@@ -342,8 +544,12 @@ async fn drive_sandbox_protocol(
 
     let captured_logs = match exec_res {
         Ok(logs) => logs,
-        Err(fail) => {
-            // Preserve any streamed Port 5004 logs even on cancellation/error, skipping Port 5005 harvest.
+        Err(boxed) => {
+            let (fail, partial_logs) = *boxed;
+            if let Some(logs) = partial_logs {
+                *cli_llm_usage_out = logs.cli_llm_usage;
+            }
+            // Preserve any streamed Port 5004 logs even on timeout/cancellation/error.
             if !fail.log_tail.is_empty() {
                 let _ = persist_artifact(
                     ctx.state,
@@ -355,9 +561,22 @@ async fn drive_sandbox_protocol(
                 )
                 .await;
             }
+            // On ExecutionTimeout, run a bounded 5s best-effort partial diagnostic harvest
+            // (never trusting /run/output.json) before Shutdown; skip harvest on Cancelled/OOM/crash.
+            if fail.failure_code == FailureCode::ExecutionTimeout {
+                harvest_partial_diagnostic_artifacts(ctx, inv, handle, &mut ctrl).await;
+                let _ = write_frame_limited_async(
+                    &mut ctrl,
+                    &HostControlMsg::Shutdown,
+                    MAX_CONTROL_FRAME_LEN,
+                )
+                .await;
+            }
             return Err(fail);
         }
     };
+
+    cli_llm_usage_out.clone_from(&captured_logs.cli_llm_usage);
 
     let mut artifacts = Vec::new();
     if !captured_logs.archived_gz_recorded
@@ -375,6 +594,8 @@ async fn drive_sandbox_protocol(
     }
 
     if inv.exit_code != Some(0) || inv.signal.is_some() {
+        // Best-effort 5s partial diagnostic harvest on non-zero exit (NEVER trusting /run/output.json).
+        harvest_partial_diagnostic_artifacts(ctx, inv, handle, &mut ctrl).await;
         let _ =
             write_frame_limited_async(&mut ctrl, &HostControlMsg::Shutdown, MAX_CONTROL_FRAME_LEN)
                 .await;
@@ -494,7 +715,13 @@ pub(crate) async fn persist_diagnostic_bundle(
     objects: &Arc<dyn ObjectStore>,
     inv: &InvocationRecord,
     fail: &InvocationFailure,
+    raw_secrets_to_redact: &[String],
+    recent_egress_denials: Vec<String>,
 ) -> Result<ObjectKey, String> {
+    let scrubbed_denials = recent_egress_denials
+        .into_iter()
+        .map(|line| scrub_text_and_secrets(&line, raw_secrets_to_redact))
+        .collect();
     let diag = DiagnosticBundle {
         invocation_id: inv.id.clone(),
         flow_run_id: inv.flow_run_id.clone(),
@@ -504,11 +731,11 @@ pub(crate) async fn persist_diagnostic_bundle(
         signal: fail.signal,
         oom_killed: fail.failure_code == FailureCode::OomKilled,
         cgroup_memory_peak_bytes: None,
-        vmm_console_tail: String::new(),
-        log_tail: fail.log_tail.clone(),
-        recent_egress_denials: Vec::new(),
+        vmm_console_tail: scrub_text_and_secrets("", raw_secrets_to_redact),
+        log_tail: scrub_text_and_secrets(&fail.log_tail, raw_secrets_to_redact),
+        recent_egress_denials: scrubbed_denials,
         phase_timings: inv.phase_timings.clone(),
-        detail: fail.detail.clone(),
+        detail: scrub_text_and_secrets(&fail.detail, raw_secrets_to_redact),
         captured_at: Utc::now(),
     };
     let bytes = serde_json::to_vec_pretty(&diag).map_err(|err| err.to_string())?;
@@ -745,9 +972,11 @@ async fn handshake_ready_and_prepare(
     Ok(ctrl)
 }
 
+type ExecLogsError = Box<(InvocationFailure, Option<CapturedLogs>)>;
+
 #[expect(
     clippy::too_many_lines,
-    reason = "sends Exec, attaches Port 5004 redacted log ingestion or collector, and awaits exit or cancellation"
+    reason = "sends Exec, attaches Port 5004 redacted log ingestion or collector, and enforces heartbeat/execution timeouts"
 )]
 async fn exec_and_capture_logs(
     ctx: &SandboxRunContext<'_>,
@@ -755,7 +984,7 @@ async fn exec_and_capture_logs(
     ctrl: &mut Box<dyn AsyncStream>,
     inv: &mut InvocationRecord,
     attempt_cancel: &CancellationToken,
-) -> Result<CapturedLogs, InvocationFailure> {
+) -> Result<CapturedLogs, ExecLogsError> {
     let mut cli_spec = build_cli_command(ctx.agent);
     cli_spec.args.extend(ctx.extra_args.iter().cloned());
     cli_spec.env.extend(ctx.extra_env.iter().cloned());
@@ -771,7 +1000,7 @@ async fn exec_and_capture_logs(
         MAX_CONTROL_FRAME_LEN,
     )
     .await
-    .map_err(infra_proto_err("Exec"))?;
+    .map_err(|err| Box::new((infra_proto_err("Exec")(err), None)))?;
 
     let logs_stream = tokio::select! {
         biased;
@@ -781,26 +1010,26 @@ async fn exec_and_capture_logs(
                 &HostControlMsg::Cancel { grace_ms: DEFAULT_CANCEL_GRACE_MS },
                 MAX_CONTROL_FRAME_LEN,
             ).await;
-            return Err(InvocationFailure::cancelled(
+            return Err(Box::new((InvocationFailure::cancelled(
                 (ctx.cancel_code_fn)(),
                 "invocation cancelled while opening log stream",
-            ));
+            ), None)));
         }
         res = handle.accept_port(PORT_LOGS) => res.map_err(|err| {
-            InvocationFailure::new(
+            Box::new((InvocationFailure::new(
                 FailureClass::Infra,
                 FailureCode::VmmCrashed,
                 format!("failed accepting Port 5004 log stream: {err}"),
-            )
+            ), None))
         })?,
     };
 
+    let cli_profile = ctx.agent.cli.profile;
+    let extra_secrets = ctx.raw_secrets_to_redact.to_vec();
     let log_task = if let Some(obs) = ctx.observability.cloned() {
         let flow_run_id = inv.flow_run_id.clone();
         let inv_id = inv.id.clone();
         let objects = Arc::clone(ctx.objects);
-        let cli_profile = ctx.agent.cli.profile;
-        let extra_secrets = ctx.raw_secrets_to_redact.to_vec();
         tokio::spawn(async move {
             match ingest_port_5004_stream(
                 logs_stream,
@@ -819,6 +1048,7 @@ async fn exec_and_capture_logs(
                 Ok(res) => CapturedLogs {
                     raw_stdout: res.log_tail.clone(),
                     parsed_stdout_json: res.stdout_parsed.stdout_json,
+                    cli_llm_usage: res.stdout_parsed.llm_usage,
                     scrubbed_combined: res.log_tail,
                     archived_gz_recorded: res.log_artifact.is_some(),
                 },
@@ -826,7 +1056,7 @@ async fn exec_and_capture_logs(
             }
         })
     } else {
-        tokio::spawn(collect_logs(logs_stream))
+        tokio::spawn(collect_logs(logs_stream, cli_profile, extra_secrets))
     };
 
     let wait_res = tokio::select! {
@@ -847,33 +1077,110 @@ async fn exec_and_capture_logs(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
-            return Err(InvocationFailure::with_logs(
-                FailureClass::Cancelled,
-                (ctx.cancel_code_fn)(),
-                None,
-                Some(15),
-                logs.scrubbed_combined,
-                "invocation cancelled while running in sandbox",
-            ));
+            return Err(Box::new((
+                InvocationFailure::with_logs(
+                    FailureClass::Cancelled,
+                    (ctx.cancel_code_fn)(),
+                    None,
+                    Some(15),
+                    logs.scrubbed_combined.clone(),
+                    "invocation cancelled while running in sandbox",
+                ),
+                Some(logs),
+            )));
         }
-        res = wait_for_exit(ctrl) => res,
+        res = wait_for_exit(
+            ctrl,
+            ctx.timeouts.heartbeat_timeout,
+            ctx.timeouts.execution_timeout,
+        ) => res,
     };
 
-    let (exit_code, signal) = wait_res?;
-    inv.exit_code = exit_code;
-    inv.signal = signal;
-    Ok(log_task.await.unwrap_or_default())
+    match wait_res {
+        Ok((exit_code, signal)) => {
+            inv.exit_code = exit_code;
+            inv.signal = signal;
+            Ok(log_task.await.unwrap_or_default())
+        }
+        Err(mut fail) => {
+            if fail.failure_code == FailureCode::ExecutionTimeout {
+                let grace_ms = u64::try_from(ctx.timeouts.teardown_grace.as_millis())
+                    .unwrap_or(DEFAULT_CANCEL_GRACE_MS)
+                    .min(DEFAULT_CANCEL_GRACE_MS);
+                let _ = write_frame_limited_async(
+                    &mut *ctrl,
+                    &HostControlMsg::Cancel { grace_ms },
+                    MAX_CONTROL_FRAME_LEN,
+                )
+                .await;
+                // Wait briefly for guest to reap process group and send Exited so Port 5005
+                // partial diagnostic harvest can run cleanly.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(grace_ms.max(250)),
+                    drain_until_exited(ctrl),
+                )
+                .await;
+            }
+            let logs = tokio::time::timeout(Duration::from_millis(250), log_task)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(ref l) = logs {
+                fail.log_tail.clone_from(&l.scrubbed_combined);
+            }
+            Err(Box::new((fail, logs)))
+        }
+    }
+}
+
+async fn drain_until_exited(ctrl: &mut Box<dyn AsyncStream>) {
+    while let Ok(msg) =
+        read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN).await
+    {
+        if matches!(
+            msg,
+            GuestControlMsg::Exited { .. } | GuestControlMsg::Error { .. }
+        ) {
+            break;
+        }
+    }
 }
 
 async fn wait_for_exit(
     ctrl: &mut Box<dyn AsyncStream>,
+    heartbeat_timeout: Duration,
+    execution_timeout: Duration,
 ) -> Result<(Option<i32>, Option<i32>), InvocationFailure> {
+    let exec_deadline = tokio::time::Instant::now() + execution_timeout;
+    let mut hb_deadline = tokio::time::Instant::now() + heartbeat_timeout;
+
     loop {
-        let msg: GuestControlMsg = read_frame_limited_async(&mut *ctrl, MAX_CONTROL_FRAME_LEN)
-            .await
-            .map_err(infra_proto_err("Exited"))?;
+        let next_deadline = exec_deadline.min(hb_deadline);
+        let msg: GuestControlMsg = if let Ok(res) = tokio::time::timeout_at(
+            next_deadline,
+            read_frame_limited_async(&mut *ctrl, MAX_CONTROL_FRAME_LEN),
+        )
+        .await
+        {
+            res.map_err(infra_proto_err("Exited"))?
+        } else {
+            if exec_deadline <= hb_deadline {
+                return Err(InvocationFailure::new(
+                    FailureClass::Resource,
+                    FailureCode::ExecutionTimeout,
+                    format!("agent execution exceeded timeout ({execution_timeout:?})"),
+                ));
+            }
+            return Err(InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::HeartbeatTimeout,
+                format!("guest supervisor missed heartbeat deadline ({heartbeat_timeout:?})"),
+            ));
+        };
         match msg {
-            GuestControlMsg::Heartbeat { .. } => {}
+            GuestControlMsg::Heartbeat { .. } => {
+                hb_deadline = tokio::time::Instant::now() + heartbeat_timeout;
+            }
             GuestControlMsg::Exited { exit_code, signal } => return Ok((exit_code, signal)),
             GuestControlMsg::Error { code, message } => {
                 return Err(InvocationFailure::new(
@@ -953,23 +1260,113 @@ fn extract_and_validate_output(
     Ok(output_val)
 }
 
-async fn collect_logs(mut stream: Box<dyn AsyncStream>) -> CapturedLogs {
+async fn collect_logs(
+    mut stream: Box<dyn AsyncStream>,
+    cli_profile: CliProfile,
+    raw_secrets_to_redact: Vec<String>,
+) -> CapturedLogs {
     let mut raw_stdout = String::new();
     let mut combined = String::new();
     while let Ok(frame) =
         read_frame_limited_async::<_, LogFrame>(&mut stream, MAX_LOG_FRAME_LEN).await
     {
         let text = String::from_utf8_lossy(&frame.data);
+        let scrubbed = scrub_text_and_secrets(&text, &raw_secrets_to_redact);
         if frame.stream == LogStreamKind::Stdout {
-            raw_stdout.push_str(&text);
+            raw_stdout.push_str(&scrubbed);
         }
-        combined.push_str(&scrub_sentinel_tokens(&text));
+        combined.push_str(&scrubbed);
     }
+    let cli_llm_usage = extract_cli_llm_usage(cli_profile, &raw_stdout);
     CapturedLogs {
         raw_stdout,
         parsed_stdout_json: None,
+        cli_llm_usage,
         scrubbed_combined: combined,
         archived_gz_recorded: false,
+    }
+}
+
+/// Runs a bounded `5s` best-effort `partial: true` diagnostic artifact harvest on abnormal exits
+/// (`NonZeroExit` or `ExecutionTimeout`). Never trusts or persists `/run/output.json`.
+async fn harvest_partial_diagnostic_artifacts(
+    ctx: &SandboxRunContext<'_>,
+    inv: &mut InvocationRecord,
+    handle: &dyn SandboxHandle,
+    ctrl: &mut Box<dyn AsyncStream>,
+) {
+    let harvest_start = Instant::now();
+    let harvested_res = tokio::time::timeout(PARTIAL_HARVEST_DEADLINE, async {
+        write_frame_limited_async(
+            &mut *ctrl,
+            &HostControlMsg::Harvest {
+                include_output: false,
+                partial: true,
+                deadline_ms: PARTIAL_HARVEST_DEADLINE_MS,
+            },
+            MAX_CONTROL_FRAME_LEN,
+        )
+        .await
+        .map_err(infra_proto_err("Partial Harvest"))?;
+
+        let mut transfer = handle.accept_port(PORT_TRANSFER).await.map_err(|err| {
+            InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::VmmCrashed,
+                format!("failed accepting Port 5005 partial harvest stream: {err}"),
+            )
+        })?;
+        let harvested = receive_harvest_stream(&mut transfer).await?;
+        drop(transfer);
+
+        let _ =
+            read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN).await;
+        Ok::<_, InvocationFailure>(harvested)
+    })
+    .await;
+
+    inv.phase_timings.harvest_ms = Some(elapsed_ms(harvest_start));
+
+    match harvested_res {
+        Ok(Ok(harvested)) => {
+            // Explicitly discard any `output.json` sent by the guest on abnormal exit!
+            if harvested.output_json.is_some() {
+                tracing::warn!(
+                    invocation_id = %inv.id,
+                    "discarded untrusted /run/output.json received during abnormal partial harvest"
+                );
+            }
+            for (rel_path, data) in harvested.artifacts {
+                if rel_path == "output.json" {
+                    continue;
+                }
+                let content_type = guess_content_type(&rel_path);
+                if let Err(err) =
+                    persist_artifact(ctx.state, ctx.objects, inv, &rel_path, content_type, &data)
+                        .await
+                {
+                    tracing::warn!(
+                        invocation_id = %inv.id,
+                        path = %rel_path,
+                        %err,
+                        "failed persisting partial diagnostic artifact"
+                    );
+                }
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(
+                invocation_id = %inv.id,
+                detail = %err.detail,
+                "best-effort partial diagnostic harvest skipped or failed"
+            );
+        }
+        Err(_) => {
+            tracing::debug!(
+                invocation_id = %inv.id,
+                "best-effort partial diagnostic harvest hit 5s deadline"
+            );
+        }
     }
 }
 

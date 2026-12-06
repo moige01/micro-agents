@@ -275,6 +275,14 @@ impl AuditStore for SqliteAuditStore {
             .await
             .map_err(|err| AuditError::backend(format!("audit query task failed: {err}")))?
     }
+
+    fn register_redacted_secret(&self, secret: &[u8]) {
+        if let Ok(text) = std::str::from_utf8(secret)
+            && !text.is_empty()
+        {
+            self.register_secret_for_redaction(text);
+        }
+    }
 }
 
 fn writer_loop(telemetry_dir: &Path, rx: &mpsc::Receiver<WriterCmd>) {

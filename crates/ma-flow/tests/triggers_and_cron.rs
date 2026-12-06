@@ -90,6 +90,7 @@ async fn setup_test_env(
     let cfg = TriggerIngestorConfig {
         max_webhook_payload_bytes: max_payload_bytes,
         replay_window: Duration::from_secs(300),
+        ..TriggerIngestorConfig::default()
     };
     let ingestor = TriggerIngestor::new(
         Arc::clone(&state) as Arc<dyn StateStore>,

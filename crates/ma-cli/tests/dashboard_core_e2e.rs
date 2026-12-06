@@ -414,6 +414,7 @@ async fn artifact_endpoints_enforce_attachment_csp_nosniff_1_mib_preview_cap_and
                 teardown_ms: Some(25),
             },
             diagnostic_bundle_key: Some(diag_key),
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),

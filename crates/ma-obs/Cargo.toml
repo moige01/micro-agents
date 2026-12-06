@@ -30,7 +30,7 @@ ulid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 ma-store.workspace = true
-ma-vmm.workspace = true
+ma-vmm = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [lints]

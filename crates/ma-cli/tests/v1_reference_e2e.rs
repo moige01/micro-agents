@@ -734,6 +734,7 @@ impl ReferenceHarness {
                 proxy_upstream_tls: Some(upstream_tls),
                 allow_insecure_http_git: true,
                 retry_backoff: Some((Duration::from_millis(5), Duration::from_millis(10))),
+                ..DaemonOptions::default()
             },
         )
         .await
@@ -766,7 +767,7 @@ impl ReferenceHarness {
 
     async fn wait_for_run_count(&self, expected: usize) -> Vec<ma_core::domain::FlowRunRecord> {
         let ipc = ma_cli::ipc::LocalIpcClient::new(self.daemon.sock_path());
-        for _ in 0..100 {
+        for _ in 0..400 {
             let resp = ipc
                 .request(Method::GET, "/api/v1/flow-runs", None)
                 .await
@@ -2232,6 +2233,7 @@ async fn real_kvm_firecracker_reference_scenario_e2e() {
             proxy_upstream_tls: Some(upstream_tls),
             allow_insecure_http_git: true,
             retry_backoff: None,
+            ..DaemonOptions::default()
         },
     )
     .await

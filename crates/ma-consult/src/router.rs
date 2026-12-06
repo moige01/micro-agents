@@ -1016,6 +1016,7 @@ fn queued_async_record(
         error_message: None,
         phase_timings: PhaseTimings::default(),
         diagnostic_bundle_key: None,
+        llm_usage: None,
         created_at: Utc::now(),
         started_at: None,
         finished_at: None,

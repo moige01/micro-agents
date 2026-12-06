@@ -34,11 +34,14 @@ use ma_core::traits::{
 use ma_flow::FlowRunner;
 use ma_flow::cron::CronRunner;
 use ma_flow::triggers::{TriggerIngestor, TriggerIngestorConfig};
-use ma_obs::ring_buffer::ProxyCountersSnapshot;
-use ma_obs::rollups::{RollupStoreConfig, SqliteMetricsStore};
+use ma_obs::otlp::{OtlpExporterConfig, OtlpHttpExporter};
+use ma_obs::rollups::{DEFAULT_1M_TTL_DAYS, RollupStoreConfig, SqliteMetricsStore};
 use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
-use ma_proxy::audit::SqliteAuditStore;
+use ma_proxy::audit::{DEFAULT_AUDIT_TTL_DAYS, SqliteAuditStore};
 use ma_proxy::ssrf::Dialer;
+use ma_scheduler::breaker::BreakerState;
+use ma_scheduler::reaper::OrphanReaper;
+use ma_scheduler::scheduler::{RecoveryPolicy, SandboxScheduler, SchedulerDeps};
 use ma_secrets::{
     CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
 };
@@ -46,6 +49,8 @@ use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::firecracker::CgroupResourceProbe;
 use ma_vmm::vz::MacosResourceProbe;
 use ma_workspace::block_builder::default_block_builder;
+use ma_workspace::oci::{OciCacheConfig, OciImageCache};
+use ma_workspace::preparer::WorkspacePreReservationPreparer;
 use ma_workspace::workspace::{WorkspaceCache, WorkspaceCacheConfig};
 use rustls::ClientConfig;
 use tokio::net::TcpListener;
@@ -86,8 +91,14 @@ pub struct AppState {
     pub connector_registry: ConnectorRegistry,
     /// Unified observability facade (live ring buffer, weekly rollups, Prometheus, logs, events, alerts).
     pub observability: ObservabilityService,
+    /// Single-flight digest-keyed OCI rootfs image cache.
+    pub oci_cache: OciImageCache,
     /// Host-staged Workspace cache (git mirrors, RO snapshots, and ephemeral `local_path` snapshots).
     pub workspaces: WorkspaceCache,
+    /// Pre-reservation single-flight OCI + Workspace preparer attached to [`SandboxScheduler`].
+    pub preparer: WorkspacePreReservationPreparer,
+    /// Durable burst Sandbox scheduler managing budgets, circuit breaker, recovery, and drain.
+    pub scheduler: SandboxScheduler,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
 }
@@ -115,6 +126,8 @@ pub struct DaemonOptions {
     pub allow_insecure_http_git: bool,
     /// Optional Flow step retry backoff override `(base, max)`.
     pub retry_backoff: Option<(Duration, Duration)>,
+    /// Optional explicit [`OciImageCache`] wired directly into [`FlowRunner`] (used in OCI tests).
+    pub oci_cache: Option<OciImageCache>,
 }
 
 impl Default for DaemonOptions {
@@ -125,6 +138,7 @@ impl Default for DaemonOptions {
             proxy_upstream_tls: None,
             allow_insecure_http_git: false,
             retry_backoff: None,
+            oci_cache: None,
         }
     }
 }
@@ -147,6 +161,8 @@ pub struct DaemonHandle {
     observability_http_addr: Option<SocketAddr>,
     observability: ObservabilityService,
     workspaces: WorkspaceCache,
+    preparer: WorkspacePreReservationPreparer,
+    scheduler: SandboxScheduler,
     bundles: BundleStore<LocalFsObjectStore>,
     poller: ConnectorPoller,
     trigger_ingestor: TriggerIngestor,
@@ -185,6 +201,18 @@ impl DaemonHandle {
     #[must_use]
     pub fn workspaces(&self) -> &WorkspaceCache {
         &self.workspaces
+    }
+
+    /// Returns the [`WorkspacePreReservationPreparer`] attached to this daemon.
+    #[must_use]
+    pub fn preparer(&self) -> &WorkspacePreReservationPreparer {
+        &self.preparer
+    }
+
+    /// Returns the burst [`SandboxScheduler`] attached to this daemon.
+    #[must_use]
+    pub fn scheduler(&self) -> &SandboxScheduler {
+        &self.scheduler
     }
 
     /// Returns the host-only [`ActionExecutor`] attached to this daemon.
@@ -256,12 +284,16 @@ impl DaemonHandle {
         self.shutdown.clone()
     }
 
-    /// Triggers graceful shutdown across all listeners and awaits task completion.
+    /// Triggers graceful shutdown: drains active Sandboxes up to `shutdown_drain_timeout`,
+    /// cancels background loops and listeners, and awaits task completion.
     ///
     /// # Errors
     ///
-    /// Returns an error if any listener task panicked or exited with an error.
+    /// Returns an error if draining fails or any listener task panicked or exited with an error.
     pub async fn shutdown(self) -> Result<()> {
+        if let Err(err) = self.scheduler.shutdown_handle().drain().await {
+            tracing::warn!(%err, "sandbox scheduler drain reported an error during shutdown");
+        }
         self.shutdown.cancel();
         for task in self.tasks {
             task.await??;
@@ -357,6 +389,10 @@ pub async fn start_daemon_with_connectors(
 /// # Errors
 ///
 /// Fails fast on startup guards, secret store unlocking, TLS loading, or listener bind failures.
+#[expect(
+    clippy::too_many_lines,
+    reason = "initializes startup guards, recovery, background tasks, and all isolated listeners"
+)]
 pub async fn start_daemon_with_options(
     config: RuntimeConfig,
     backend: Arc<dyn SandboxBackend>,
@@ -374,11 +410,32 @@ pub async fn start_daemon_with_options(
     let config_arc = Arc::new(config);
     let reload = ReloadHandle::new(Arc::clone(&secret_provider), tls_resolver.clone());
     let idempotency = IdempotencyCache::new();
-    let (app_state, cron_runner, poller) =
-        build_app_state(Arc::clone(&config_arc), secret_provider, backend, options)?;
+    let (app_state, cron_runner, poller, sqlite_audit) = build_app_state(
+        Arc::clone(&config_arc),
+        secret_provider,
+        backend,
+        env_vars,
+        options,
+    )?;
+
+    // Run startup orphan reaping and recover durable queued / interrupted invocations.
+    let recovery = Box::pin(
+        app_state
+            .scheduler
+            .recover_on_startup(RecoveryPolicy::RequeueQueuedAndInterrupted),
+    )
+    .await
+    .context("failed running scheduler startup recovery")?;
+    tracing::info!(
+        reaped_orphans = recovery.reaped_orphans,
+        recovered_queued = recovery.recovered_queued,
+        recovered_interrupted = recovery.recovered_interrupted,
+        "scheduler startup recovery completed"
+    );
+    sync_spawn_breaker_health(&app_state.scheduler, &app_state.observability);
 
     let shutdown = CancellationToken::new();
-    let mut tasks = Vec::with_capacity(6);
+    let mut tasks = Vec::with_capacity(8);
     tasks.push(spawn_cron_task(
         app_state.bundles.clone(),
         cron_runner,
@@ -392,10 +449,23 @@ pub async fn start_daemon_with_options(
     ));
     tasks.push(spawn_live_sampler_task(
         app_state.observability.clone(),
+        app_state.flow_runner.clone(),
+        app_state.scheduler.clone(),
+        shutdown.clone(),
+    ));
+    tasks.push(spawn_orphan_reaper_task(
+        app_state.scheduler.orphan_reaper(),
+        shutdown.clone(),
+    ));
+    tasks.push(spawn_telemetry_retention_task(
+        sqlite_audit,
+        app_state.observability.metrics_store().clone(),
         shutdown.clone(),
     ));
     let observability_handle = app_state.observability.clone();
     let workspaces_handle = app_state.workspaces.clone();
+    let preparer_handle = app_state.preparer.clone();
+    let scheduler_handle = app_state.scheduler.clone();
     let bundles_handle = app_state.bundles.clone();
     let trigger_ingestor_handle = app_state.trigger_ingestor.clone();
     let action_executor_handle = app_state.action_executor.clone();
@@ -460,6 +530,8 @@ pub async fn start_daemon_with_options(
         observability_http_addr,
         observability: observability_handle,
         workspaces: workspaces_handle,
+        preparer: preparer_handle,
+        scheduler: scheduler_handle,
         bundles: bundles_handle,
         poller,
         trigger_ingestor: trigger_ingestor_handle,
@@ -549,23 +621,25 @@ fn load_optional_tls_resolver(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "wires all real daemon stores, WorkspaceCache, ObservabilityService, ActionExecutor, FlowRunner, and Connectors"
+    reason = "wires all real daemon stores, OciImageCache, WorkspaceCache, SandboxScheduler, ObservabilityService, ActionExecutor, FlowRunner, and Connectors"
 )]
 fn build_app_state(
     config: Arc<RuntimeConfig>,
     secret_provider: Arc<dyn SecretProvider>,
     backend: Arc<dyn SandboxBackend>,
+    env_vars: &BTreeMap<String, String>,
     options: DaemonOptions,
-) -> Result<(AppState, CronRunner, ConnectorPoller)> {
+) -> Result<(AppState, CronRunner, ConnectorPoller, Arc<SqliteAuditStore>)> {
     let connector_registry = options.connectors;
     let state_store = Arc::new(
         SqliteStateStore::open(config.state_db_path())
             .context("failed opening SQLite WAL state store")?,
     );
-    let audit_store: Arc<dyn AuditStore> = Arc::new(
+    let sqlite_audit = Arc::new(
         SqliteAuditStore::open(config.runtime_dir.join("telemetry"))
             .context("failed opening weekly SQLite egress audit store")?,
     );
+    let audit_store: Arc<dyn AuditStore> = Arc::clone(&sqlite_audit) as Arc<dyn AuditStore>;
     let obj_store = Arc::new(
         LocalFsObjectStore::new(config.object_store_local_root())
             .context("failed opening local Object Store")?,
@@ -590,16 +664,29 @@ fn build_app_state(
     } else {
         Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir))
     };
-    let observability = ObservabilityService::new(
+    let mut observability = ObservabilityService::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
-        probe,
+        Arc::clone(&probe),
         metrics_store,
         ObservabilityServiceConfig {
             vmm_backend_name: backend.name().to_owned(),
             ..ObservabilityServiceConfig::default()
         },
     );
+    if let Some(otlp_endpoint) = env_vars
+        .get("MICRO_AGENTS_OTLP_ENDPOINT")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let exporter = OtlpHttpExporter::new(OtlpExporterConfig {
+            endpoint: otlp_endpoint.to_owned(),
+            ..OtlpExporterConfig::default()
+        })
+        .context("failed initializing opt-in OTLP/HTTP trace exporter")?;
+        observability = observability.with_otlp_exporter(exporter);
+    }
+
     let mut ws_cfg = WorkspaceCacheConfig::from_runtime_config(
         config.runtime_dir.join("workspaces"),
         &config.workspaces,
@@ -611,6 +698,30 @@ fn build_app_state(
         Some(Arc::clone(&credential_resolver)),
     )
     .context("failed initializing host WorkspaceCache")?;
+
+    let mut oci_cfg = OciCacheConfig::new(config.runtime_dir.join("images"));
+    oci_cfg.max_concurrent_image_pulls = config.scheduler.max_concurrent_image_pulls;
+    let oci_cache = match options.oci_cache.clone() {
+        Some(explicit) => explicit,
+        None => OciImageCache::with_builder(oci_cfg, default_block_builder())
+            .context("failed initializing host OciImageCache")?,
+    };
+    let preparer = WorkspacePreReservationPreparer::new(oci_cache.clone(), workspaces.clone());
+    let scheduler = SandboxScheduler::start(SchedulerDeps {
+        runtime_dir: config.runtime_dir.clone(),
+        state_db_path: config.state_db_path(),
+        scheduler_config: config.scheduler.clone(),
+        vmm_config: config.vmm.clone(),
+        backend: Arc::clone(&backend),
+        probe: Arc::clone(&probe),
+        state: Arc::clone(&state_store) as Arc<dyn StateStore>,
+        objects: Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        preparer: Arc::new(preparer.clone()),
+        breaker_cooldown: Duration::from_secs(30),
+        dispatch_poll_interval: Duration::from_millis(250),
+        max_sandboxes_per_flow: None,
+    })
+    .context("failed starting burst SandboxScheduler")?;
 
     let mut flow_runner = FlowRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
@@ -625,6 +736,9 @@ fn build_app_state(
     .with_audit_store(Arc::clone(&audit_store))
     .with_observability(observability.clone())
     .with_proxy_network(options.proxy_dialer, options.proxy_upstream_tls);
+    if options.oci_cache.is_some() || matches!(backend.name(), "firecracker" | "vz") {
+        flow_runner = flow_runner.with_oci_cache(oci_cache.clone());
+    }
     if let Some((base, max)) = options.retry_backoff {
         flow_runner = flow_runner.with_retry_backoff(base, max);
     }
@@ -633,9 +747,13 @@ fn build_app_state(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         flow_runner.clone(),
         Arc::clone(&credential_resolver),
-        TriggerIngestorConfig::default(),
+        TriggerIngestorConfig {
+            max_queue_depth: config.scheduler.max_queue_depth,
+            ..TriggerIngestorConfig::default()
+        },
     )
-    .with_connectors(connector_registry.clone());
+    .with_connectors(connector_registry.clone())
+    .with_observability(observability.clone());
     let cron_runner = CronRunner::new(
         Arc::clone(&state_store) as Arc<dyn StateStore>,
         trigger_ingestor.clone(),
@@ -658,10 +776,13 @@ fn build_app_state(
         action_executor,
         connector_registry,
         observability,
+        oci_cache,
         workspaces,
+        preparer,
+        scheduler,
         started_at: Utc::now(),
     };
-    Ok((app_state, cron_runner, poller))
+    Ok((app_state, cron_runner, poller, sqlite_audit))
 }
 
 fn spawn_poller_task(
@@ -706,8 +827,17 @@ fn spawn_poller_task(
     })
 }
 
+fn sync_spawn_breaker_health(scheduler: &SandboxScheduler, observability: &ObservabilityService) {
+    let snap = scheduler.snapshot();
+    let open = snap.spawn_breaker_state == BreakerState::Open;
+    observability
+        .set_spawn_breaker_open(open, Some(format!("state={:?}", snap.spawn_breaker_state)));
+}
+
 fn spawn_live_sampler_task(
     observability: ObservabilityService,
+    flow_runner: FlowRunner,
+    scheduler: SandboxScheduler,
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
@@ -716,7 +846,62 @@ fn spawn_live_sampler_task(
             tokio::select! {
                 () = shutdown.cancelled() => break,
                 _ = interval.tick() => {
-                    let _ = observability.sample_live_once(&[], ProxyCountersSnapshot::default());
+                    let (active, proxy_totals) = flow_runner.live_telemetry_snapshot();
+                    let _ = observability.sample_live_once(&active, proxy_totals);
+                    sync_spawn_breaker_health(&scheduler, &observability);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn spawn_orphan_reaper_task(
+    reaper: OrphanReaper,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        // Startup sweep already ran inside `recover_on_startup`; wait one period for the next sweep.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(err) = reaper.reap_once().await {
+                        tracing::warn!(%err, "periodic orphan reaper sweep failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+fn spawn_telemetry_retention_task(
+    audit_store: Arc<SqliteAuditStore>,
+    metrics_store: SqliteMetricsStore,
+    shutdown: CancellationToken,
+) -> tokio::task::JoinHandle<Result<()>> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let now = Utc::now();
+                    if let Err(err) = audit_store
+                        .expire_shards_before(now, DEFAULT_AUDIT_TTL_DAYS)
+                        .await
+                    {
+                        tracing::warn!(%err, "audit shard retention sweep failed");
+                    }
+                    if let Err(err) = metrics_store
+                        .expire_1m_shards_before(now, DEFAULT_1M_TTL_DAYS)
+                        .await
+                    {
+                        tracing::warn!(%err, "1m telemetry rollup shard retention sweep failed");
+                    }
                 }
             }
         }

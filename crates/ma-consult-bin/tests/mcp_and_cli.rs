@@ -97,6 +97,7 @@ async fn start_consult_bridge(scenario: FakeGuestScenario) -> TestBridge {
             error_message: None,
             phase_timings: PhaseTimings::default(),
             diagnostic_bundle_key: None,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: None,

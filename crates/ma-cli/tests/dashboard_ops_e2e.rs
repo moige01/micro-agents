@@ -309,6 +309,7 @@ async fn live_operator_http_verifies_cookie_auth_csrf_views_4_to_6_and_artifact_
             error_message: None,
             phase_timings: PhaseTimings::default(),
             diagnostic_bundle_key: None,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),

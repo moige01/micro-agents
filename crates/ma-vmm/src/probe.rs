@@ -1,5 +1,6 @@
 //! Host and per-Sandbox resource utilization probes (`SystemResourceProbe` and `FakeResourceProbe`).
 
+#[cfg(any(test, feature = "test-util"))]
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::path::{Path, PathBuf};
@@ -7,10 +8,13 @@ use std::sync::Arc;
 
 use ma_core::ids::SandboxId;
 use ma_core::traits::{HostResourceSnapshot, ResourceProbe, SandboxResourceSnapshot};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+#[cfg(any(test, feature = "test-util"))]
+use parking_lot::RwLock;
 use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// Number of bytes in one mebibyte (MiB).
+#[cfg(any(test, feature = "test-util"))]
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
 /// Default minimum available host memory fraction below which the pressure brake engages.
@@ -208,6 +212,7 @@ const fn check_os_psi_pressure() -> bool {
     false
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug)]
 struct FakeProbeState {
     host: HostResourceSnapshot,
@@ -216,11 +221,13 @@ struct FakeProbeState {
 }
 
 /// Deterministic controllable [`ResourceProbe`] for scheduler, pressure brake, and OOM tests.
+#[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Clone)]
 pub struct FakeResourceProbe {
     state: Arc<RwLock<FakeProbeState>>,
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl FakeResourceProbe {
     /// Creates a [`FakeResourceProbe`] initialized with an explicit [`HostResourceSnapshot`].
     #[must_use]
@@ -320,6 +327,7 @@ impl FakeResourceProbe {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 impl ResourceProbe for FakeResourceProbe {
     fn host_snapshot(&self) -> HostResourceSnapshot {
         Self::host_snapshot(self)

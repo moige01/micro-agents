@@ -6,4 +6,6 @@ pub mod probe;
 pub mod vz;
 
 pub use fake::{FakeExecContext, FakeGuestScenario, FakeSandboxBackend, FakeSandboxHandle};
-pub use probe::{FakeResourceProbe, SystemResourceProbe};
+#[cfg(any(test, feature = "test-util"))]
+pub use probe::FakeResourceProbe;
+pub use probe::SystemResourceProbe;

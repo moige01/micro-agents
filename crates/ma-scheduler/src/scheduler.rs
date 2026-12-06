@@ -622,6 +622,7 @@ impl SandboxScheduler {
                     ..PhaseTimings::default()
                 },
                 diagnostic_bundle_key: None,
+                llm_usage: None,
                 created_at: now,
                 started_at: None,
                 finished_at: Some(now),
@@ -684,6 +685,7 @@ impl SandboxScheduler {
                     ..PhaseTimings::default()
                 },
                 diagnostic_bundle_key: None,
+                llm_usage: None,
                 created_at: now,
                 started_at: None,
                 finished_at: Some(now),
@@ -1048,7 +1050,9 @@ impl SandboxScheduler {
             }
             Err(prep_fail) => {
                 // Pre-reservation prep faults consume max_infra_retries and NEVER trip spawn_breaker!
-                if entry.infra_retries_used < self.inner.scheduler_config.max_infra_retries {
+                if prep_fail.is_transient()
+                    && entry.infra_retries_used < self.inner.scheduler_config.max_infra_retries
+                {
                     entry.infra_retries_used = entry.infra_retries_used.saturating_add(1);
                     entry.req.execution.attempt = entry.req.execution.attempt.saturating_add(1);
                     let _ = self.inner.queue_store.update_status(
@@ -1076,8 +1080,8 @@ impl SandboxScheduler {
         let now = Utc::now();
         let timings = PhaseTimings {
             queue_wait_ms: Some(elapsed_ms(entry.enqueued_at)),
-            image_prep_ms: prep_fail.image_prep_ms,
-            workspace_prep_ms: prep_fail.workspace_prep_ms,
+            image_prep_ms: prep_fail.image_prep_ms(),
+            workspace_prep_ms: prep_fail.workspace_prep_ms(),
             ..PhaseTimings::default()
         };
         let diag = DiagnosticBundle {
@@ -1131,6 +1135,7 @@ impl SandboxScheduler {
             error_message: Some(prep_fail.detail().to_owned()),
             phase_timings: timings,
             diagnostic_bundle_key: diag_key_opt,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),

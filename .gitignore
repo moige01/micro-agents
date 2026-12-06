@@ -4,3 +4,4 @@
 *.db-shm
 .micro-agents/
 dashboard/node_modules/
+*.tsbuildinfo

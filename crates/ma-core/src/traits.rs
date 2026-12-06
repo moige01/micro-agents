@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -390,8 +391,57 @@ pub struct VmmExitStatus {
 }
 
 /// Identifier of an optional warm-pool `MicroVM` snapshot (ADR-0003).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SnapshotId(pub String);
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    /// Parses and validates a non-empty snapshot identifier containing no whitespace or control characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] with [`VmmError::is_invalid_input`] if `raw` is empty or contains
+    /// whitespace or control characters.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, VmmError> {
+        let s = raw.as_ref();
+        if s.is_empty() {
+            return Err(VmmError::invalid_input("snapshot id must not be empty"));
+        }
+        if s.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(VmmError::invalid_input(
+                "snapshot id must not contain whitespace or control characters",
+            ));
+        }
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Borrows the validated snapshot identifier string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Display for SnapshotId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for SnapshotId {
+    type Err = VmmError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SnapshotId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Optional warm-pool snapshot capability exposed by VMM backends supporting save/restore.
 #[async_trait]
@@ -637,6 +687,9 @@ pub trait AuditStore: Send + Sync {
 
     /// Queries egress audit entries across active weekly shards.
     async fn query(&self, filter: AuditFilter) -> Result<Page<AuditEntry>, AuditError>;
+
+    /// Registers raw secret bytes to scrub from persisted audit records.
+    fn register_redacted_secret(&self, _secret: &[u8]) {}
 }
 
 /// Low-cardinality metric sample accepted by [`MetricsSink`].

@@ -184,6 +184,7 @@ async fn sqlite_state_store_uses_wal_and_persists_runs_invocations_and_artifacts
             ..PhaseTimings::default()
         },
         diagnostic_bundle_key: None,
+        llm_usage: None,
         created_at: Utc::now(),
         started_at: Some(Utc::now()),
         finished_at: Some(Utc::now()),

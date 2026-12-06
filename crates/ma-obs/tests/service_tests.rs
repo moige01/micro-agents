@@ -107,6 +107,7 @@ async fn facade_inspects_runs_queries_timeseries_and_replays_events_with_last_ev
             error_message: None,
             phase_timings: PhaseTimings::default(),
             diagnostic_bundle_key: None,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: None,

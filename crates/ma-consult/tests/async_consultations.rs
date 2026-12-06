@@ -194,6 +194,7 @@ async fn seed_run(state: &dyn StateStore) -> (FlowRunId, InvocationId) {
             error_message: None,
             phase_timings: PhaseTimings::default(),
             diagnostic_bundle_key: None,
+            llm_usage: None,
             created_at: now,
             started_at: Some(now),
             finished_at: None,

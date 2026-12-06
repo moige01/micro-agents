@@ -14,8 +14,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use ma_core::domain::{
     ActionListFilter, ActionRecord, ActionStatus, AlertRecord, ArtifactRecord, CursorRecord,
-    DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord,
-    InvocationStatus, ListFilter, Page, PhaseTimings, TriggerEvent,
+    DeadLetterRecord, FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationLlmUsage,
+    InvocationRecord, InvocationStatus, ListFilter, Page, PhaseTimings, TriggerEvent,
 };
 use ma_core::ids::{
     ActionId, AlertId, ArtifactId, BundleDigest, FlowRunId, InvocationId, ObjectKey, SandboxId,
@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS invocations (
     error_message TEXT,
     phase_timings_json TEXT NOT NULL,
     diagnostic_bundle_key TEXT,
+    llm_usage_json TEXT,
     created_at TEXT NOT NULL,
     started_at TEXT,
     finished_at TEXT
@@ -179,7 +180,7 @@ enum WriteCmd {
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     UpsertInvocation {
-        inv: InvocationRecord,
+        inv: Box<InvocationRecord>,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
     RecordArtifact {
@@ -288,6 +289,18 @@ impl SqliteStateStore {
             .map_err(|err| StoreError::backend(format!("failed migration transaction: {err}")))?;
         tx.execute_batch(SCHEMA_SQL)
             .map_err(|err| StoreError::backend(format!("failed applying SQLite schema: {err}")))?;
+        // Idempotent migration for pre-existing databases lacking `llm_usage_json`.
+        let has_llm_usage_col = tx
+            .prepare("PRAGMA table_info(invocations)")
+            .map_err(sql_err)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(sql_err)?
+            .filter_map(Result::ok)
+            .any(|name| name == "llm_usage_json");
+        if !has_llm_usage_col {
+            tx.execute_batch("ALTER TABLE invocations ADD COLUMN llm_usage_json TEXT;")
+                .map_err(sql_err)?;
+        }
         tx.commit().map_err(|err| {
             StoreError::backend(format!("failed committing SQLite schema: {err}"))
         })?;
@@ -419,8 +432,11 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn upsert_invocation(&self, inv: InvocationRecord) -> Result<(), StoreError> {
-        self.send_write(|reply| WriteCmd::UpsertInvocation { inv, reply })
-            .await
+        self.send_write(|reply| WriteCmd::UpsertInvocation {
+            inv: Box::new(inv),
+            reply,
+        })
+        .await
     }
 
     async fn get_invocation(
@@ -884,10 +900,10 @@ fn exec_upsert_invocation(conn: &mut Connection, inv: &InvocationRecord) -> Resu
                 id, flow_run_id, parent_invocation_id, step_id, agent_name, agent_version,
                 sandbox_id, attempt, status, input_json, output_json, exit_code, signal,
                 failure_class, failure_code, error_message, phase_timings_json,
-                diagnostic_bundle_key, created_at, started_at, finished_at
+                diagnostic_bundle_key, llm_usage_json, created_at, started_at, finished_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
              )
              ON CONFLICT(id) DO UPDATE SET
                 sandbox_id = excluded.sandbox_id,
@@ -900,6 +916,7 @@ fn exec_upsert_invocation(conn: &mut Connection, inv: &InvocationRecord) -> Resu
                 error_message = excluded.error_message,
                 phase_timings_json = excluded.phase_timings_json,
                 diagnostic_bundle_key = excluded.diagnostic_bundle_key,
+                llm_usage_json = excluded.llm_usage_json,
                 started_at = excluded.started_at,
                 finished_at = excluded.finished_at",
             params![
@@ -921,6 +938,7 @@ fn exec_upsert_invocation(conn: &mut Connection, inv: &InvocationRecord) -> Resu
                 inv.error_message,
                 to_json_str(&inv.phase_timings)?,
                 inv.diagnostic_bundle_key.as_ref().map(ObjectKey::as_str),
+                inv.llm_usage.as_ref().map(to_json_str).transpose()?,
                 inv.created_at.to_rfc3339(),
                 inv.started_at.map(|t| t.to_rfc3339()),
                 inv.finished_at.map(|t| t.to_rfc3339()),
@@ -1242,7 +1260,7 @@ fn query_invocation(conn: &Connection, id: &str) -> Result<Option<InvocationReco
         "SELECT id, flow_run_id, parent_invocation_id, step_id, agent_name, agent_version,
                 sandbox_id, attempt, status, input_json, output_json, exit_code, signal,
                 failure_class, failure_code, error_message, phase_timings_json,
-                diagnostic_bundle_key, created_at, started_at, finished_at
+                diagnostic_bundle_key, llm_usage_json, created_at, started_at, finished_at
          FROM invocations WHERE id = ?1",
         params![id],
         parse_invocation_row,
@@ -1261,7 +1279,7 @@ fn query_invocations_for_run(
             "SELECT id, flow_run_id, parent_invocation_id, step_id, agent_name, agent_version,
                     sandbox_id, attempt, status, input_json, output_json, exit_code, signal,
                     failure_class, failure_code, error_message, phase_timings_json,
-                    diagnostic_bundle_key, created_at, started_at, finished_at
+                    diagnostic_bundle_key, llm_usage_json, created_at, started_at, finished_at
              FROM invocations WHERE flow_run_id = ?1 ORDER BY created_at ASC, id ASC",
         )
         .map_err(sql_err)?;
@@ -1616,9 +1634,10 @@ fn parse_invocation_row(
     let error_message: Option<String> = row.get(15)?;
     let timings_json: String = row.get(16)?;
     let diag_key: Option<String> = row.get(17)?;
-    let created_at: String = row.get(18)?;
-    let started_at: Option<String> = row.get(19)?;
-    let finished_at: Option<String> = row.get(20)?;
+    let llm_usage_json: Option<String> = row.get(18)?;
+    let created_at: String = row.get(19)?;
+    let started_at: Option<String> = row.get(20)?;
+    let finished_at: Option<String> = row.get(21)?;
 
     Ok((|| -> Result<InvocationRecord, StoreError> {
         Ok(InvocationRecord {
@@ -1640,6 +1659,10 @@ fn parse_invocation_row(
             error_message,
             phase_timings: from_json_str::<PhaseTimings>(&timings_json)?,
             diagnostic_bundle_key: diag_key.as_deref().map(parse_id).transpose()?,
+            llm_usage: llm_usage_json
+                .as_deref()
+                .map(from_json_str::<InvocationLlmUsage>)
+                .transpose()?,
             created_at: parse_dt(&created_at)?,
             started_at: started_at.as_deref().map(parse_dt).transpose()?,
             finished_at: finished_at.as_deref().map(parse_dt).transpose()?,

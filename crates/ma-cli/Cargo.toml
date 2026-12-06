@@ -23,6 +23,7 @@ ma-flow.workspace = true
 ma-obs.workspace = true
 ma-proto = { workspace = true, features = ["tokio"] }
 ma-proxy.workspace = true
+ma-scheduler.workspace = true
 ma-secrets.workspace = true
 ma-store.workspace = true
 ma-vmm.workspace = true
@@ -74,6 +75,7 @@ zeroize.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 ma-proxy = { workspace = true, features = ["test-util"] }
+ma-vmm = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true

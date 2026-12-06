@@ -1,7 +1,12 @@
+#[cfg(feature = "test-util")]
 use ma_core::ids::SandboxId;
+#[cfg(feature = "test-util")]
 use ma_core::traits::{HostResourceSnapshot, ResourceProbe, SandboxResourceSnapshot};
-use ma_vmm::probe::{FakeResourceProbe, SystemResourceProbe, parse_psi_some_avg10};
+#[cfg(feature = "test-util")]
+use ma_vmm::probe::FakeResourceProbe;
+use ma_vmm::probe::{SystemResourceProbe, parse_psi_some_avg10};
 
+#[cfg(feature = "test-util")]
 #[test]
 fn fake_resource_probe_controls_host_capacity_pressure_and_sandbox_oom() {
     let probe = FakeResourceProbe::with_capacity(8192, 4, 20_480);
