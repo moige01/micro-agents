@@ -36,6 +36,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Clippy (static Linux musl guest binaries)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo clippy --target x86_64-unknown-linux-musl --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
+          cargo clippy --target x86_64-unknown-linux-musl --bins --all-features --locked -p ma-consult-bin -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features --locked
 

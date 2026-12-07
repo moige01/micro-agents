@@ -1,14 +1,17 @@
 //! Tier 2 macOS `Virtualization.framework` [`VzBackend`] implementing [`ma_core::traits::SandboxBackend`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ma_core::config::RuntimeConfig;
+use ma_core::ids::SandboxId;
 use ma_core::traits::{SandboxBackend, SandboxHandle, SandboxSpec, VmmError};
 use ma_vz_helper::{ALL_VSOCK_PORTS, DEFAULT_VZ_BOOT_ARGS, VsockEndpoint, VzHelperSpec};
+use parking_lot::Mutex as SyncMutex;
 
 use crate::firecracker::backend::vsock_port_socket_path;
 
@@ -159,13 +162,17 @@ pub fn build_vz_launch_plan(
 #[derive(Debug, Clone)]
 pub struct VzBackend {
     config: VzConfig,
+    active_sandboxes: Arc<SyncMutex<BTreeSet<SandboxId>>>,
 }
 
 impl VzBackend {
     /// Creates a [`VzBackend`] with explicit configuration.
     #[must_use]
-    pub const fn new(config: VzConfig) -> Self {
-        Self { config }
+    pub fn new(config: VzConfig) -> Self {
+        Self {
+            config,
+            active_sandboxes: Arc::new(SyncMutex::new(BTreeSet::new())),
+        }
     }
 
     /// Creates a [`VzBackend`] configured from [`RuntimeConfig`].
@@ -178,6 +185,24 @@ impl VzBackend {
     #[must_use]
     pub const fn config(&self) -> &VzConfig {
         &self.config
+    }
+
+    /// Returns a snapshot of Sandbox IDs currently owned by live handles from this backend.
+    #[must_use]
+    pub fn active_sandbox_ids(&self) -> BTreeSet<SandboxId> {
+        self.active_sandboxes.lock().clone()
+    }
+
+    /// Registers a synthetic active Sandbox ID so tests can verify `reap_orphans` skips live VMs.
+    #[cfg(feature = "test-util")]
+    pub fn register_active_sandbox_for_test(&self, sandbox_id: SandboxId) {
+        self.active_sandboxes.lock().insert(sandbox_id);
+    }
+
+    /// Unregisters a synthetic active Sandbox ID previously added in tests.
+    #[cfg(feature = "test-util")]
+    pub fn unregister_active_sandbox_for_test(&self, sandbox_id: &SandboxId) {
+        self.active_sandboxes.lock().remove(sandbox_id);
     }
 
     /// Runs macOS preflight validation (OS check, helper binary presence, and `codesign` entitlement).
@@ -222,7 +247,7 @@ impl SandboxBackend for VzBackend {
         #[cfg(target_os = "macos")]
         {
             self.preflight_check()?;
-            macos_backend::spawn_vz(&self.config, spec).await
+            macos_backend::spawn_vz(&self.config, spec, Arc::clone(&self.active_sandboxes)).await
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -234,6 +259,7 @@ impl SandboxBackend for VzBackend {
     }
 
     async fn reap_orphans(&self, runtime_dir: &Path) -> Result<u32, VmmError> {
+        let active = self.active_sandbox_ids();
         let mut reaped: u32 = 0;
         let sandboxes_dir = runtime_dir.join("sandboxes");
         let Ok(entries) = fs::read_dir(&sandboxes_dir) else {
@@ -243,6 +269,13 @@ impl SandboxBackend for VzBackend {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name
+                .parse::<SandboxId>()
+                .is_ok_and(|id| active.contains(&id))
+            {
                 continue;
             }
             #[cfg(target_os = "macos")]
@@ -259,7 +292,7 @@ impl SandboxBackend for VzBackend {
 
 #[cfg(target_os = "macos")]
 mod macos_backend {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -271,6 +304,7 @@ mod macos_backend {
     use ma_core::ids::SandboxId;
     use ma_core::traits::{AsyncStream, SandboxHandle, SandboxSpec, VmmError, VmmExitStatus};
     use ma_vz_helper::{ALL_VSOCK_PORTS, VsockEndpoint};
+    use parking_lot::Mutex as SyncMutex;
     use tokio::net::UnixListener;
     use tokio::process::{Child, ChildStdin, Command as TokioCommand};
     use tokio::sync::Mutex;
@@ -280,6 +314,24 @@ mod macos_backend {
     };
     use crate::firecracker::backend::resolve_rootfs_image_path;
     use crate::firecracker::cgroup::BYTES_PER_MIB;
+
+    struct ActiveSandboxGuard {
+        id: SandboxId,
+        active: Arc<SyncMutex<BTreeSet<SandboxId>>>,
+    }
+
+    impl ActiveSandboxGuard {
+        fn register(id: SandboxId, active: Arc<SyncMutex<BTreeSet<SandboxId>>>) -> Self {
+            active.lock().insert(id.clone());
+            Self { id, active }
+        }
+    }
+
+    impl Drop for ActiveSandboxGuard {
+        fn drop(&mut self) {
+            self.active.lock().remove(&self.id);
+        }
+    }
 
     struct HelperChildState {
         child: Option<Child>,
@@ -292,12 +344,17 @@ mod macos_backend {
         state: Arc<Mutex<HelperChildState>>,
         listeners: BTreeMap<u32, Arc<UnixListener>>,
         sandbox_dir: PathBuf,
+        // Dropped last so `sandbox_dir` and child process are cleaned up before unregistering.
+        _active_guard: ActiveSandboxGuard,
     }
 
     pub(super) async fn spawn_vz(
         config: &VzConfig,
         spec: SandboxSpec,
+        active_sandboxes: Arc<SyncMutex<BTreeSet<SandboxId>>>,
     ) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        let active_guard = ActiveSandboxGuard::register(spec.sandbox_id.clone(), active_sandboxes);
+
         ensure_file_exists(&config.kernel_image_path, "vmlinux kernel image")?;
         ensure_file_exists(&config.initramfs_path, "Guest Supervisor initramfs")?;
 
@@ -399,6 +456,7 @@ mod macos_backend {
             })),
             listeners,
             sandbox_dir: spec.sandbox_dir,
+            _active_guard: active_guard,
         }))
     }
 

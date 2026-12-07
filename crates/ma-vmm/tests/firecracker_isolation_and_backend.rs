@@ -197,3 +197,62 @@ async fn backend_reaps_stale_sandbox_directories_and_rejects_non_linux_spawn() {
         assert!(err.to_string().contains("Linux") || err.to_string().contains("unsupported"));
     }
 }
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn firecracker_reap_orphans_spares_active_sandboxes_and_cgroups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cgroup_root = tmp.path().join("cgroup");
+    fs::create_dir_all(&cgroup_root).unwrap();
+
+    let mut fc_cfg = FirecrackerConfig::from_runtime_config(&RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    });
+    fc_cfg.cgroup_root = Some(cgroup_root.clone());
+
+    let backend = FirecrackerBackend::new(fc_cfg);
+
+    let active_id = SandboxId::new();
+    let stale_id = SandboxId::new();
+    backend.register_active_sandbox_for_test(active_id.clone());
+
+    let active_dir = tmp.path().join("sandboxes").join(active_id.as_str());
+    let stale_dir = tmp.path().join("sandboxes").join(stale_id.as_str());
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::create_dir_all(&stale_dir).unwrap();
+
+    let active_cg = cgroup_root.join(format!("ma-{active_id}"));
+    let stale_cg = cgroup_root.join(format!("ma-{stale_id}"));
+    fs::create_dir_all(&active_cg).unwrap();
+    fs::write(active_cg.join("cgroup.kill"), "0").unwrap();
+    fs::create_dir_all(&stale_cg).unwrap();
+
+    let expected_reaped = if cfg!(target_os = "linux") { 2 } else { 1 };
+    let reaped = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert!(active_dir.exists(), "active sandbox dir must not be reaped");
+    assert!(!stale_dir.exists(), "stale sandbox dir must be reaped");
+    assert!(active_cg.exists(), "active cgroup leaf must not be reaped");
+    assert_eq!(
+        fs::read_to_string(active_cg.join("cgroup.kill")).unwrap(),
+        "0",
+        "active cgroup must never have cgroup.kill triggered"
+    );
+    if cfg!(target_os = "linux") {
+        assert!(!stale_cg.exists(), "stale cgroup leaf must be reaped");
+    }
+    assert_eq!(reaped, expected_reaped);
+
+    // Once unregistered, a subsequent sweep triggers cgroup.kill and reaps the sandbox directory.
+    backend.unregister_active_sandbox_for_test(&active_id);
+    let reaped_after = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert!(!active_dir.exists());
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            fs::read_to_string(active_cg.join("cgroup.kill")).unwrap(),
+            "1",
+            "unregistered cgroup must be killed on sweep"
+        );
+    }
+    assert_eq!(reaped_after, 1);
+}

@@ -723,21 +723,14 @@ mod linux_impl {
         }
     }
 
+    #[cfg(target_env = "musl")]
     const fn ioctl_request(req: libc::c_ulong) -> libc::Ioctl {
-        #[cfg(target_env = "musl")]
-        {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_possible_wrap,
-                reason = "musl defines ioctl request as c_int while SIOC* constants are c_ulong"
-            )]
-            let converted = req as libc::Ioctl;
-            converted
-        }
-        #[cfg(not(target_env = "musl"))]
-        {
-            req
-        }
+        req as libc::Ioctl
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    const fn ioctl_request(req: libc::c_ulong) -> libc::Ioctl {
+        req
     }
 
     fn bring_up_loopback() -> Result<(), SupervisorError> {

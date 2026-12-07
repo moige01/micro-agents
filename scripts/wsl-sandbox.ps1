@@ -1,0 +1,116 @@
+<#
+.SYNOPSIS
+Deterministic Windows -> WSL2 ma-sandbox helper for syncing the workspace,
+rebuilding the Linux CLI binary or static-musl guest initramfs, and running
+real Firecracker /dev/kvm integration tests without ad-hoc PowerShell quoting.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet("sync", "rebuild-cli", "rebuild-guest", "test-kvm")]
+    [string]$Action,
+
+    [Parameter(Mandatory = $false)]
+    [string]$Distro = "ma-sandbox"
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+$RepoForward = $RepoRoot -replace '\\', '/'
+$WslRepo = (wsl.exe -d $Distro -- wslpath -a -u $RepoForward).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($WslRepo)) {
+    Write-Error "Failed to resolve WSL path for '$RepoRoot' in distro '$Distro'."
+    exit 1
+}
+
+$Script = @'
+set -euo pipefail
+export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ACTION="$1"
+REPO_WIN="$2"
+REPO_WSL="$HOME/src/micro-agents"
+ASSETS_STAGE="$HOME/assets"
+ARCH="$(uname -m)"
+MUSL_TARGET="${ARCH}-unknown-linux-musl"
+
+sync_workspace() {
+  echo "==> Syncing workspace (Cargo.toml, Cargo.lock, crates/) to ${REPO_WSL}..."
+  mkdir -p "$REPO_WSL"
+  cp "$REPO_WIN/Cargo.toml" "$REPO_WIN/Cargo.lock" "$REPO_WSL/"
+  rm -rf "$REPO_WSL/crates"
+  cp -R "$REPO_WIN/crates" "$REPO_WSL/crates"
+  find "$REPO_WSL/crates" "$REPO_WSL/Cargo.toml" "$REPO_WSL/Cargo.lock" \
+    -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lock' -o -name '*.sql' \) \
+    -exec sed -i 's/\r$//' {} +
+}
+
+sync_workspace
+cd "$REPO_WSL"
+
+case "$ACTION" in
+  sync)
+    echo "Workspace synced to ${REPO_WSL}."
+    ;;
+  rebuild-cli)
+    echo "==> Running Linux tests (ma-vmm, ma-scheduler, ma-guest-supervisor)..."
+    cargo test -p ma-vmm -p ma-scheduler -p ma-guest-supervisor --all-features --locked
+    echo "==> Building release micro-agents..."
+    CARGO_ARGS=(build -p ma-cli --release --locked)
+    if [[ ! -d "$REPO_WSL/dashboard/dist" ]]; then
+      CARGO_ARGS+=(--no-default-features)
+    fi
+    cargo "${CARGO_ARGS[@]}"
+    sudo install -m 0755 "$REPO_WSL/target/release/micro-agents" /usr/local/bin/micro-agents.new
+    sudo mv -f /usr/local/bin/micro-agents.new /usr/local/bin/micro-agents
+    echo "Installed: $(/usr/local/bin/micro-agents --version) (/usr/local/bin/micro-agents)"
+    ;;
+  rebuild-guest)
+    echo "==> Testing ma-guest-supervisor..."
+    cargo test -p ma-guest-supervisor --all-features --locked
+    echo "==> Building static musl guest binaries (${MUSL_TARGET}, release)..."
+    cargo build --release --target "$MUSL_TARGET" -p ma-guest-supervisor -p ma-consult-bin --locked
+    GUEST_BIN_DIR="$REPO_WSL/target/${MUSL_TARGET}/release"
+    INITRAMFS_STAGE="$(mktemp -d)"
+    trap 'rm -rf "$INITRAMFS_STAGE"' EXIT
+    mkdir -p \
+      "$INITRAMFS_STAGE/dev" "$INITRAMFS_STAGE/proc" "$INITRAMFS_STAGE/sys" \
+      "$INITRAMFS_STAGE/mnt/lower" "$INITRAMFS_STAGE/mnt/scratch" \
+      "$INITRAMFS_STAGE/mnt/merged" "$INITRAMFS_STAGE/mnt/workspace_lower" \
+      "$INITRAMFS_STAGE/opt/micro-agents/bin"
+    install -m 0755 "$GUEST_BIN_DIR/guest-supervisor" "$INITRAMFS_STAGE/init"
+    install -m 0555 "$GUEST_BIN_DIR/ma-consult" "$INITRAMFS_STAGE/opt/micro-agents/bin/ma-consult"
+    (
+      cd "$INITRAMFS_STAGE"
+      find . -print0 | cpio --null -o --format=newc --owner=0:0 --quiet | gzip -9 > "$ASSETS_STAGE/initramfs.cpio.gz"
+    )
+    chmod 0644 "$ASSETS_STAGE/initramfs.cpio.gz"
+    NEW_SHA="$(sha256sum "$ASSETS_STAGE/initramfs.cpio.gz" | awk '{print $1}')"
+    jq --arg sha "$NEW_SHA" \
+      '.assets = (.assets | map(if .name == "initramfs.cpio.gz" then .sha256 = $sha else . end))' \
+      "$ASSETS_STAGE/assets.json" > "$ASSETS_STAGE/assets.json.tmp"
+    mv "$ASSETS_STAGE/assets.json.tmp" "$ASSETS_STAGE/assets.json"
+    /usr/local/bin/micro-agents init \
+      --runtime-dir /var/lib/micro-agents \
+      --platform linux \
+      --assets-manifest "$ASSETS_STAGE/assets.json"
+    echo "Installed verified initramfs.cpio.gz (sha256=${NEW_SHA})."
+    ;;
+  test-kvm)
+    echo "==> Running real Firecracker /dev/kvm integration tests..."
+    MICRO_AGENTS_KVM_TESTS=1 cargo test -p ma-vmm --test firecracker_kvm --all-features --locked -- --ignored --nocapture
+    ;;
+esac
+'@
+
+$ScriptLf = $Script -replace "`r`n", "`n"
+$TmpScript = [System.IO.Path]::GetTempFileName()
+try {
+    [System.IO.File]::WriteAllText($TmpScript, $ScriptLf, [System.Text.UTF8Encoding]::new($false))
+    $TmpForward = $TmpScript -replace '\\', '/'
+    $WslTmpScript = (wsl.exe -d $Distro -- wslpath -a -u $TmpForward).Trim()
+    & wsl.exe -d $Distro -- bash $WslTmpScript $Action $WslRepo
+    exit $LASTEXITCODE
+} finally {
+    Remove-Item -LiteralPath $TmpScript -Force -ErrorAction SilentlyContinue
+}

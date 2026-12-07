@@ -24,10 +24,12 @@ pure_rust_crates := "-p ma-proto -p ma-core -p ma-vmm -p ma-vz-helper -p ma-gues
 
 target_windows := "x86_64-pc-windows-msvc"
 target_linux := "x86_64-unknown-linux-gnu"
+target_linux_musl := "x86_64-unknown-linux-musl"
 target_macos := "aarch64-apple-darwin"
 
-# Optional WSL 2 distro override for `just linux-wsl` on Windows (e.g. MA_WSL_DISTRO=Ubuntu).
+# Optional WSL 2 distro overrides on Windows.
 wsl_distro := env("MA_WSL_DISTRO", "")
+wsl_sandbox_distro := env("MA_WSL_SANDBOX_DISTRO", "ma-sandbox")
 
 # List available recipes
 default:
@@ -103,14 +105,19 @@ dashboard: dashboard-check dashboard-test dashboard-build
 # Cross-OS target setup and verification (Windows, Linux, macOS)
 # ---------------------------------------------------------------------------
 
-# Install Rust std targets for Windows, Linux, and macOS cross-checking
+# Install Rust std targets for Windows, Linux (gnu + musl), and macOS cross-checking
 install-targets:
-    rustup target add {{target_windows}} {{target_linux}} {{target_macos}}
+    rustup target add {{target_windows}} {{target_linux}} {{target_linux_musl}} {{target_macos}}
 
 # Cross-check pure-Rust & OS-specific crates for a given Rust target triple
 check-target target:
     {{cargo}} clippy --target {{target}} --all-targets --all-features --locked {{pure_rust_crates}} -- -D warnings
     {{cargo}} clippy --target {{target}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
+
+# Cross-check static-musl Linux guest binaries (catches musl vs glibc libc type drift, e.g. ioctl)
+check-musl:
+    {{cargo}} clippy --target {{target_linux_musl}} --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
+    {{cargo}} clippy --target {{target_linux_musl}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
 
 # Check Windows code paths (full native workspace clippy on Windows; cross-target elsewhere)
 check-windows:
@@ -124,8 +131,8 @@ check-linux:
 check-macos:
     @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
 
-# Run fmt + clippy across Windows, Linux, and macOS (pure-Rust cross-targets; use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
-check-all-os: fmt-check check-windows check-linux check-macos
+# Run fmt + clippy across Windows, Linux (gnu + musl), and macOS (use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
+check-all-os: fmt-check check-windows check-linux check-musl check-macos
 
 # ---------------------------------------------------------------------------
 # Per-OS build, check, and test recipes
@@ -147,6 +154,26 @@ macos:
 [windows]
 linux-wsl distro=wsl_distro:
     if ("{{distro}}" -ne "") { wsl.exe -d "{{distro}}" -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' } else { wsl.exe -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' }
+
+# Sync current Windows workspace (Cargo.toml, Cargo.lock, crates/) onto native ext4 inside WSL2 ma-sandbox
+[windows]
+wsl-sync distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action sync -Distro "{{distro}}"
+
+# Sync, test Linux crates, and atomically reinstall /usr/local/bin/micro-agents inside WSL2 ma-sandbox
+[windows]
+wsl-rebuild-cli distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action rebuild-cli -Distro "{{distro}}"
+
+# Sync, build musl guest binaries, repack initramfs.cpio.gz, and install verified assets inside WSL2 ma-sandbox
+[windows]
+wsl-rebuild-guest distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action rebuild-guest -Distro "{{distro}}"
+
+# Sync and run real Firecracker /dev/kvm integration tests inside WSL2 ma-sandbox
+[windows]
+test-kvm-wsl distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action test-kvm -Distro "{{distro}}"
 
 # ---------------------------------------------------------------------------
 # Combined & remote CI workflows

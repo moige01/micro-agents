@@ -59,8 +59,17 @@ if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $TargetDir = "~/manifests/$LeafName"
 }
 
-if ($TargetDir -match '^/mnt/') {
-    Write-Error "TargetDir '$TargetDir' resides on WSL2 DrvFs (/mnt/*). Choose a native Linux ext4 path such as ~/manifests/$LeafName."
+# PowerShell `-File` expands leading `~` to Windows `$HOME` (`C:\Users\...`); restore WSL `~/`.
+$WinHomeFwd = ($HOME -replace '\\', '/').TrimEnd('/')
+$TargetFwd = $TargetDir -replace '\\', '/'
+if ($TargetFwd -eq $WinHomeFwd) {
+    $TargetDir = "~"
+} elseif ($TargetFwd.StartsWith("$WinHomeFwd/", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $TargetDir = "~/" + $TargetFwd.Substring($WinHomeFwd.Length + 1)
+}
+
+if ($TargetDir -match '^/mnt/' -or $TargetDir -match '^[A-Za-z]:') {
+    Write-Error "TargetDir '$TargetDir' is not a native Linux WSL path. Choose a native Linux ext4 path such as ~/manifests/$LeafName."
     exit 1
 }
 
@@ -72,11 +81,21 @@ if ($ExistingDistros -notcontains $Distro) {
     exit 1
 }
 
-# 4. Convert Windows source path to WSL path
-$WslSource = (wsl.exe -d $Distro -- wslpath -a -u $ResolvedSource).Trim()
+# 4. Convert Windows source path to WSL path (use forward slashes so wsl.exe argv never eats backslashes)
+$ResolvedForward = $ResolvedSource -replace '\\', '/'
+$WslSource = (wsl.exe -d $Distro -- wslpath -a -u $ResolvedForward).Trim()
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($WslSource)) {
     Write-Error "Failed to resolve WSL path for '$ResolvedSource'."
     exit 1
+}
+
+# Avoid PowerShell 7 tilde expansion on native command arguments (`wsl.exe`) by encoding leading `~` as `@HOME`.
+$WslTargetArg = if ($TargetDir -eq "~") {
+    "@HOME"
+} elseif ($TargetDir.StartsWith("~/")) {
+    "@HOME/" + $TargetDir.Substring(2)
+} else {
+    $TargetDir
 }
 
 # 5. Copy bundle onto native ext4 and normalize YAML/TOML line endings to LF
@@ -85,6 +104,9 @@ set -euo pipefail
 SRC="$1"
 RAW_DST="$2"
 case "$RAW_DST" in
+  "@HOME") DST="$HOME" ;;
+  "@HOME/"*) DST="$HOME/${RAW_DST#@HOME/}" ;;
+  "~") DST="$HOME" ;;
   "~/"*) DST="$HOME/${RAW_DST#~/}" ;;
   *) DST="$RAW_DST" ;;
 esac
@@ -110,15 +132,27 @@ fi
 find "$DST" -type f \( -name '*.yaml' -o -name '*.yml' -o -name '*.toml' \) -exec sed -i 's/\r$//' {} +
 
 FS_TYPE="$(df -T "$DST" | awk 'NR==2 {print $2}')"
+if [ "$FS_TYPE" = "9p" ]; then
+  echo "ERROR: Destination '$DST' resides on WSL2 DrvFs (9p); expected native Linux ext4." >&2
+  exit 1
+fi
 echo "Synced to: $DST (filesystem: $FS_TYPE)"
 find "$DST" -maxdepth 2 -type f | sort
 '@
 
 $CopyScriptLf = $CopyScript -replace "`r`n", "`n"
-& wsl.exe -d $Distro -- bash -lc $CopyScriptLf -- $WslSource $TargetDir
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Failed syncing manifest bundle into '${Distro}:$TargetDir'."
-    exit $LASTEXITCODE
+$TmpCopy = [System.IO.Path]::GetTempFileName()
+try {
+    [System.IO.File]::WriteAllText($TmpCopy, $CopyScriptLf, [System.Text.UTF8Encoding]::new($false))
+    $TmpCopyFwd = $TmpCopy -replace '\\', '/'
+    $WslTmpCopy = (wsl.exe -d $Distro -- wslpath -a -u $TmpCopyFwd).Trim()
+    & wsl.exe -d $Distro -- bash $WslTmpCopy $WslSource $WslTargetArg
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Failed syncing manifest bundle into '${Distro}:$TargetDir'."
+        exit $LASTEXITCODE
+    }
+} finally {
+    Remove-Item -LiteralPath $TmpCopy -Force -ErrorAction SilentlyContinue
 }
 
 # 6. Optional validation inside WSL2
@@ -129,6 +163,8 @@ set -euo pipefail
 RAW_DST="$1"
 DEV_FLAG="$2"
 case "$RAW_DST" in
+  "@HOME") DST="$HOME" ;;
+  "@HOME/"*) DST="$HOME/${RAW_DST#@HOME/}" ;;
   "~") DST="$HOME" ;;
   "~/"*) DST="$HOME/${RAW_DST#~/}" ;;
   *) DST="$RAW_DST" ;;
@@ -151,8 +187,16 @@ fi
 micro-agents "${ARGS[@]}"
 '@
     $ValidateScriptLf = $ValidateScript -replace "`r`n", "`n"
-    & wsl.exe -d $Distro -- bash -lc $ValidateScriptLf -- $TargetDir $DevFlag
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    $TmpVal = [System.IO.Path]::GetTempFileName()
+    try {
+        [System.IO.File]::WriteAllText($TmpVal, $ValidateScriptLf, [System.Text.UTF8Encoding]::new($false))
+        $TmpValFwd = $TmpVal -replace '\\', '/'
+        $WslTmpVal = (wsl.exe -d $Distro -- wslpath -a -u $TmpValFwd).Trim()
+        & wsl.exe -d $Distro -- bash $WslTmpVal $WslTargetArg $DevFlag
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Remove-Item -LiteralPath $TmpVal -Force -ErrorAction SilentlyContinue
     }
 }

@@ -44,10 +44,15 @@ if [[ -z "$IMAGE" ]]; then
 fi
 
 if [[ -z "$CONTAINER_CLI" ]]; then
-  if command -v docker >/dev/null 2>&1; then
+  DOCKER_BIN="$(command -v docker 2>/dev/null || true)"
+  PODMAN_BIN="$(command -v podman 2>/dev/null || true)"
+  # In WSL2, ignore Windows DrvFs Docker Desktop interop (/mnt/*) when native podman is available.
+  if [[ -n "$DOCKER_BIN" && "$DOCKER_BIN" != /mnt/* ]]; then
     CONTAINER_CLI="docker"
-  elif command -v podman >/dev/null 2>&1; then
+  elif [[ -n "$PODMAN_BIN" ]]; then
     CONTAINER_CLI="podman"
+  elif [[ -n "$DOCKER_BIN" ]]; then
+    CONTAINER_CLI="docker"
   else
     echo "Error: neither docker nor podman found in PATH." >&2
     exit 1

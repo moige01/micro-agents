@@ -350,13 +350,86 @@ async fn startup_orphan_reaper_sweeps_leftover_dirs_and_stale_leases_and_emits_a
     assert!(queue_store.list_leases().unwrap().is_empty());
 
     let alerts = state.list_alerts(None, 50).await.unwrap().items;
-    assert!(alerts.iter().any(|a| a.code == "orphan_reaped"));
+    let orphan_alert = alerts
+        .iter()
+        .find(|a| a.code == "orphan_reaped")
+        .expect("orphan_reaped alert must be emitted");
+    assert!(
+        orphan_alert.message.contains(stale_sbx.as_str()),
+        "alert message '{}' must identify reaped lease sandbox '{}'",
+        orphan_alert.message,
+        stale_sbx
+    );
+    assert!(
+        orphan_alert.message.contains("sbx_stray_leftover"),
+        "alert message '{}' must identify reaped stray dir",
+        orphan_alert.message
+    );
 
     // Verify FailInterrupted policy marks interrupted queue rows failed without re-enqueueing.
     let queued_rows = queue_store
         .list_by_statuses(&[QueueItemStatus::Queued])
         .unwrap();
     assert!(queued_rows.is_empty());
+
+    scheduler.shutdown_handle().drain().await.unwrap();
+}
+
+#[tokio::test]
+async fn orphan_reaper_with_extra_active_spares_live_external_sandboxes() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("state/runtime.db");
+    let state = Arc::new(SqliteStateStore::open(&db_path).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let probe = Arc::new(FakeResourceProbe::with_capacity(4096, 4, 8192));
+    let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario::default()));
+
+    let scheduler = SandboxScheduler::start(SchedulerDeps {
+        runtime_dir: tmp.path().to_path_buf(),
+        state_db_path: db_path,
+        scheduler_config: SchedulerConfig::default(),
+        vmm_config: VmmConfig::default(),
+        backend,
+        probe,
+        state: Arc::clone(&state) as Arc<dyn StateStore>,
+        objects,
+        preparer: Arc::new(NoopPreparer),
+        breaker_cooldown: Duration::from_secs(5),
+        dispatch_poll_interval: Duration::from_millis(20),
+        max_sandboxes_per_flow: None,
+    })
+    .unwrap();
+
+    let live_flow_sbx = SandboxId::new();
+    let stale_sbx = SandboxId::new();
+    let live_dir = tmp.path().join("sandboxes").join(live_flow_sbx.as_str());
+    let stale_dir = tmp.path().join("sandboxes").join(stale_sbx.as_str());
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::create_dir_all(&stale_dir).unwrap();
+
+    let live_for_provider = live_flow_sbx.clone();
+    let reaper = scheduler.orphan_reaper_with_active(Arc::new(move || {
+        let mut ids = BTreeSet::new();
+        ids.insert(live_for_provider.clone());
+        ids
+    }));
+
+    let report = reaper.reap_once().await.unwrap();
+    assert_eq!(report.dirs_removed, 1);
+    assert_eq!(
+        report.reaped_sandbox_ids,
+        vec![stale_sbx.as_str().to_owned()]
+    );
+    assert!(
+        live_dir.exists(),
+        "live FlowRunner sandbox directory must be spared by periodic reaper"
+    );
+    assert!(
+        !stale_dir.exists(),
+        "stale sandbox directory must be reaped"
+    );
 
     scheduler.shutdown_handle().drain().await.unwrap();
 }

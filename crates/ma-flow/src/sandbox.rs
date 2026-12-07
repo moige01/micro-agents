@@ -227,6 +227,19 @@ pub(crate) struct SandboxRunContext<'a> {
     pub(crate) cancel_code_fn: &'a (dyn Fn() -> FailureCode + Send + Sync),
 }
 
+struct ActiveSandboxSlotGuard<'a> {
+    active: Option<&'a DashMap<SandboxId, ActiveSandboxHandle>>,
+    sandbox_id: SandboxId,
+}
+
+impl Drop for ActiveSandboxSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.active {
+            active.remove(&self.sandbox_id);
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "orchestrates full 5-port Sandbox lifecycle with concurrent Port 5002 proxy and Port 5003 consultation loops"
@@ -279,6 +292,25 @@ pub(crate) async fn run_sandbox_invocation(
         sandbox_dir: ctx.sandboxes_dir.join(ctx.sandbox_id.as_str()),
     };
 
+    // Register before `backend.spawn()` so periodic orphan reaping never races with VM startup.
+    if let Some(active) = ctx.active_sandboxes {
+        active.insert(
+            ctx.sandbox_id.clone(),
+            ActiveSandboxHandle {
+                sandbox_id: ctx.sandbox_id.clone(),
+                invocation_id: inv.id.clone(),
+                agent_name: ctx.agent.name.clone(),
+                flow_name: ctx.flow_name.to_owned(),
+                pid: None,
+                proxy: ctx.proxy.cloned(),
+            },
+        );
+    }
+    let active_slot_guard = ActiveSandboxSlotGuard {
+        active: ctx.active_sandboxes,
+        sandbox_id: ctx.sandbox_id.clone(),
+    };
+
     let handle_box = tokio::select! {
         biased;
         () = ctx.cancel.cancelled() => {
@@ -312,18 +344,10 @@ pub(crate) async fn run_sandbox_invocation(
     };
     let handle: Arc<dyn SandboxHandle> = Arc::from(handle_box);
 
-    if let Some(active) = ctx.active_sandboxes {
-        active.insert(
-            ctx.sandbox_id.clone(),
-            ActiveSandboxHandle {
-                sandbox_id: ctx.sandbox_id.clone(),
-                invocation_id: inv.id.clone(),
-                agent_name: ctx.agent.name.clone(),
-                flow_name: ctx.flow_name.to_owned(),
-                pid: handle.pid(),
-                proxy: ctx.proxy.cloned(),
-            },
-        );
+    if let Some(active) = ctx.active_sandboxes
+        && let Some(mut entry) = active.get_mut(ctx.sandbox_id)
+    {
+        entry.pid = handle.pid();
     }
 
     let port_stop = CancellationToken::new();
@@ -422,9 +446,7 @@ pub(crate) async fn run_sandbox_invocation(
     let _ = handle.destroy().await;
     inv.phase_timings.teardown_ms = Some(elapsed_ms(teardown_start));
 
-    if let Some(active) = ctx.active_sandboxes {
-        active.remove(ctx.sandbox_id);
-    }
+    drop(active_slot_guard);
     if let (Some(totals), Some(proxy)) = (ctx.completed_proxy_totals, ctx.proxy) {
         totals.add(proxy.counters_snapshot());
     }

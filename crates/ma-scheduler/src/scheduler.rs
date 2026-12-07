@@ -33,7 +33,7 @@ use crate::prep::{PreReservationPreparer, PrepFailure, PrepInput, PreparedSandbo
 use crate::queue_store::{
     DurableLeaseRow, EnqueueOutcome, EnqueueParams, QueueItemStatus, SchedulerQueueStore,
 };
-use crate::reaper::OrphanReaper;
+use crate::reaper::{ActiveSandboxProvider, OrphanReaper};
 
 /// Request submitted to [`SandboxScheduler::submit`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,15 +343,24 @@ impl SandboxScheduler {
     /// Creates an [`OrphanReaper`] wired to this scheduler's active Sandbox registry.
     #[must_use]
     pub fn orphan_reaper(&self) -> OrphanReaper {
+        self.orphan_reaper_with_active(Arc::new(BTreeSet::new))
+    }
+
+    /// Creates an [`OrphanReaper`] wired to the union of this scheduler's active Sandbox registry
+    /// and an additional live-sandbox source (such as `FlowRunner::active_sandboxes`).
+    #[must_use]
+    pub fn orphan_reaper_with_active(&self, extra_active: ActiveSandboxProvider) -> OrphanReaper {
         let inner = Arc::clone(&self.inner);
         let provider = Arc::new(move || -> BTreeSet<SandboxId> {
-            inner
+            let mut ids: BTreeSet<SandboxId> = inner
                 .core
                 .lock()
                 .active
                 .values()
                 .map(|a| a.sandbox_id.clone())
-                .collect()
+                .collect();
+            ids.extend(extra_active());
+            ids
         });
         OrphanReaper::new(
             self.inner.runtime_dir.clone(),
