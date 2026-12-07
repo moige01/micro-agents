@@ -2,16 +2,21 @@
 //! bidirectional byte streams to Host Port `5002`.
 
 use std::fmt::{self, Debug, Formatter};
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ma_proto::PORT_EGRESS_PROXY;
 
 use crate::error::SupervisorError;
 use crate::transport::{HostStream, HostTransport};
+
+const PIPE_BUF_BYTES: usize = 16 * 1024;
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const HALF_CLOSE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 
 /// Active loopback TCP listener forwarding each connection 1:1 to Host Port `5002`.
 pub struct LoopbackProxyForwarder {
@@ -107,12 +112,82 @@ fn pipe_connection(mut client_read: TcpStream, transport: &dyn HostTransport) {
         return;
     };
 
+    let _ = client_read.set_read_timeout(Some(PIPE_POLL_INTERVAL));
+    let _ = host_read.set_read_timeout(Some(PIPE_POLL_INTERVAL));
+
+    let client_eof = Arc::new(AtomicBool::new(false));
+    let host_eof = Arc::new(AtomicBool::new(false));
+    let client_eof_c2h = Arc::clone(&client_eof);
+    let host_eof_c2h = Arc::clone(&host_eof);
+
     let c2h = thread::spawn(move || {
-        let _ = io::copy(&mut client_read, &mut host_write);
+        let mut buf = [0_u8; PIPE_BUF_BYTES];
+        let mut host_eof_since: Option<Instant> = None;
+        loop {
+            match client_read.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if host_write.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    if host_eof_since.is_some() {
+                        host_eof_since = Some(Instant::now());
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::WouldBlock
+                        || err.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if host_eof_c2h.load(Ordering::Acquire) {
+                        let since = *host_eof_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= HALF_CLOSE_DRAIN_GRACE {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         let _ = HostStream::shutdown_write(host_write.as_ref());
+        client_eof_c2h.store(true, Ordering::Release);
     });
 
-    let _ = io::copy(&mut host_read, &mut client_write);
+    let mut buf = [0_u8; PIPE_BUF_BYTES];
+    let mut client_eof_since: Option<Instant> = None;
+    loop {
+        match host_read.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if client_write.write_all(&buf[..n]).is_err() {
+                    // Guest client already closed its read half; tear down the vsock stream
+                    // immediately so the host proxy releases its connection permit.
+                    let _ = host_read.shutdown_both();
+                    break;
+                }
+                if client_eof_since.is_some() {
+                    client_eof_since = Some(Instant::now());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                if client_eof.load(Ordering::Acquire) {
+                    let since = *client_eof_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= HALF_CLOSE_DRAIN_GRACE {
+                        // Firecracker's virtio-vsock CSM does not forward one-way SHUT_WR to the
+                        // host UDS; close both halves once no further host bytes arrive.
+                        let _ = host_read.shutdown_both();
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    host_eof.store(true, Ordering::Release);
     let _ = client_write.shutdown(Shutdown::Write);
 
     let _ = c2h.join();

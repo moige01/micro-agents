@@ -4,6 +4,9 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 use crate::error::SupervisorError;
 
@@ -25,6 +28,22 @@ pub trait HostStream: Read + Write + Send {
     ///
     /// Returns [`io::Error`] if shutting down the write half fails.
     fn shutdown_write(&self) -> io::Result<()>;
+
+    /// Signals bidirectional shutdown (`SHUT_RDWR`) on the stream so transports that do not
+    /// propagate one-way half-close (such as Firecracker's `virtio-vsock` bridge) tear down
+    /// the peer stream immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if shutting down both halves fails.
+    fn shutdown_both(&self) -> io::Result<()>;
+
+    /// Configures a read timeout on this stream (`None` restores blocking reads).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if configuring the read timeout fails.
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
 }
 
 impl HostStream for TcpStream {
@@ -34,6 +53,14 @@ impl HostStream for TcpStream {
 
     fn shutdown_write(&self) -> io::Result<()> {
         self.shutdown(Shutdown::Write)
+    }
+
+    fn shutdown_both(&self) -> io::Result<()> {
+        self.shutdown(Shutdown::Both)
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        Self::set_read_timeout(self, timeout)
     }
 }
 
@@ -111,12 +138,34 @@ impl LinuxVsockTransport {
 #[cfg(target_os = "linux")]
 struct LinuxVsockStream {
     fd: std::os::fd::OwnedFd,
+    /// Optional read timeout in milliseconds (`-1` means blocking with no timeout).
+    read_timeout_ms: AtomicI32,
 }
 
 #[cfg(target_os = "linux")]
 impl Read for LinuxVsockStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
+
+        let timeout_ms = self.read_timeout_ms.load(Ordering::Relaxed);
+        if timeout_ms >= 0 {
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a single valid `pollfd` referencing our open socket FD.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "vsock stream read timed out",
+                ));
+            }
+        }
 
         // SAFETY: `self.fd` is an open socket FD and `buf` is a valid writable slice.
         let n = unsafe {
@@ -166,6 +215,7 @@ impl HostStream for LinuxVsockStream {
     fn try_clone_stream(&self) -> io::Result<Box<dyn HostStream>> {
         Ok(Box::new(Self {
             fd: self.fd.try_clone()?,
+            read_timeout_ms: AtomicI32::new(self.read_timeout_ms.load(Ordering::Relaxed)),
         }))
     }
 
@@ -178,6 +228,25 @@ impl HostStream for LinuxVsockStream {
         }
         Ok(())
     }
+
+    fn shutdown_both(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        // SAFETY: `self.fd` is an open socket FD.
+        if unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let ms = match timeout {
+            None => -1,
+            Some(dur) => i32::try_from(dur.as_millis().max(1)).unwrap_or(i32::MAX),
+        };
+        self.read_timeout_ms.store(ms, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -186,7 +255,6 @@ impl HostTransport for LinuxVsockTransport {
         use std::mem::zeroed;
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::thread;
-        use std::time::Duration;
 
         // Retry briefly during early kernel boot while virtio-vsock transport settles.
         const MAX_CONNECT_ATTEMPTS: usize = 50;
@@ -222,7 +290,10 @@ impl HostTransport for LinuxVsockTransport {
                 )
             };
             if rc == 0 {
-                return Ok(Box::new(LinuxVsockStream { fd }));
+                return Ok(Box::new(LinuxVsockStream {
+                    fd,
+                    read_timeout_ms: AtomicI32::new(-1),
+                }));
             }
 
             last_err = io::Error::last_os_error();

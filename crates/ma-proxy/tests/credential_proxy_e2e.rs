@@ -994,3 +994,112 @@ async fn zero_buffer_sse_streams_chunks_incrementally_extracts_tokens_enforces_q
     assert!(!artifact_text.contains(sentinel.expose_str()));
     assert!(!artifact_text.contains("NEVER_STORED_PROMPT_OR_COMPLETION"));
 }
+
+#[tokio::test]
+async fn selective_mitm_reaps_idle_keep_alive_connections_and_logs_authority_on_quota_denial() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+
+    let (upstream_addr, upstream_ca_pem) = spawn_https_server("openrouter.ai", |_req| async {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"ok")))
+            .unwrap()
+    })
+    .await;
+
+    let sentinel = SentinelToken::generate();
+    let policy = EffectiveEgressPolicy::builder()
+        .credential(CredentialBinding {
+            sentinel: sentinel.clone(),
+            secret_name: "openrouter_api_key".to_owned(),
+            allowed_hosts: vec!["openrouter.ai".to_owned()],
+            header: Some("authorization".to_owned()),
+            prefix: Some("Bearer ".to_owned()),
+        })
+        .quotas(EgressQuotas {
+            max_concurrent_connections: 1,
+            idle_timeout: std::time::Duration::from_millis(150),
+            ..EgressQuotas::default()
+        })
+        .build()
+        .expect("policy");
+
+    let proxy = CredentialProxy::new(CredentialProxyConfig {
+        flow_run_id: FlowRunId::new(),
+        invocation_id: InvocationId::new(),
+        policy,
+        secrets: Arc::new(InMemorySecretProvider::with_secret(
+            "openrouter_api_key",
+            "sk-or-real-secret",
+        )),
+        dialer: Arc::new(OverrideDialer::new().with_route("openrouter.ai", upstream_addr)),
+        audit_store: Arc::clone(&audit) as Arc<dyn AuditStore>,
+        state_store: None,
+        upstream_tls_config: Some(tls_client_config_trusting_pem(&upstream_ca_pem)),
+    })
+    .expect("proxy");
+
+    let guest_tls = tls_client_config_trusting_pem(proxy.ca_pem().unwrap());
+
+    // 1. Open a Selective-MITM tunnel, complete one POST, and hold the client connection idle.
+    let (code1, tunnel1) = open_connect_tunnel(&proxy, "openrouter.ai:443").await;
+    assert_eq!(code1, 200);
+    let tls1 = TlsConnector::from(Arc::clone(&guest_tls))
+        .connect(
+            ServerName::try_from("openrouter.ai".to_owned()).unwrap(),
+            tunnel1,
+        )
+        .await
+        .expect("tls1");
+    let (mut sender1, conn1) = hyper::client::conn::http1::handshake(TokioIo::new(tls1))
+        .await
+        .expect("http1");
+    let _conn1_task = tokio::spawn(conn1);
+
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/chat/completions")
+        .header("host", "openrouter.ai")
+        .header("authorization", format!("Bearer {}", sentinel.expose_str()))
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp1 = sender1.send_request(req1).await.expect("resp1");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let _body1 = resp1.into_body().collect().await.expect("body1");
+    assert_eq!(proxy.counters_snapshot().active_connections, 1);
+
+    // 2. While tunnel #1 is active, a 2nd concurrent CONNECT exceeds quota=1 and MUST record
+    //    the real host:port (`openrouter.ai:443`), never `:0`.
+    let (code2, _tunnel2) = open_connect_tunnel(&proxy, "openrouter.ai:443").await;
+    assert_eq!(code2, 429);
+    assert_eq!(
+        proxy.recent_egress_denials(),
+        vec!["openrouter.ai:443 (quota_connections_exceeded)".to_owned()]
+    );
+
+    // 3. Keep `sender1` alive in the idle keep-alive pool past `idle_timeout` (150ms).
+    //    Selective-MITM MUST reap the idle tunnel and release its connection permit without
+    //    recording a false-positive egress denial.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(proxy.counters_snapshot().active_connections, 0);
+    assert_eq!(
+        proxy.recent_egress_denials(),
+        vec!["openrouter.ai:443 (quota_connections_exceeded)".to_owned()]
+    );
+    drop(sender1);
+
+    // 4. Subsequent request over a new CONNECT tunnel succeeds now that the slot was released.
+    let req3 = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/chat/completions")
+        .header("host", "openrouter.ai")
+        .header("authorization", format!("Bearer {}", sentinel.expose_str()))
+        .body(Full::new(Bytes::from_static(b"{}")))
+        .unwrap();
+    let resp3 =
+        https_request_through_proxy(&proxy, "openrouter.ai", "openrouter.ai", guest_tls, req3)
+            .await
+            .expect("request 3 succeeds after idle reap");
+    assert_eq!(resp3.status(), StatusCode::OK);
+}
