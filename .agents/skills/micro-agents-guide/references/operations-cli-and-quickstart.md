@@ -81,6 +81,7 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 | Command | Usage & Purpose |
 | --- | --- |
 | `init` | `micro-agents init [--service] [--platform linux\|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]` — Initializes `<runtime_dir>`, `runtime.toml`, SHA-256-verified assets, and optional `systemd` (`Delegate=yes`, `DelegateSubgroup=daemon`) / `launchd` service units. |
+| `assets` | `micro-agents assets init [--platform linux\|macos] [--search-dir <dir>]... [--firecracker\|--jailer\|--vmlinux\|--initramfs\|--vz-helper <path>] [--url-mode auto\|relative\|file \| --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]` — Offline discovery of local guest/VMM assets (`firecracker`, optional `jailer`, `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`), SHA-256 hashing, and atomic `assets.json` generation for `micro-agents init --assets-manifest`. |
 | `doctor` | `micro-agents doctor [--platform linux\|macos] [--kvm-device <path>]` — Preflight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset checksums, and `runtime.toml` security checks. |
 | `validate` | `micro-agents validate [dir] [--dev] [--export-schemas <out_dir>]` — Validates `runtime.toml` and YAML manifests or exports JSON Schemas. |
 | `publish` | `micro-agents publish [dir] [--dev]` — Validates, publishes, and activates an immutable manifest bundle atomically. |
@@ -108,7 +109,7 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 | `1` | Operational, I/O, or server error (`5xx`). |
 | `2` | Usage, argument, syntax, or validation error (`400`, `422`). |
 | `3` | Daemon unreachable, missing socket, or not ready (`503`). |
-| `4` | Auth, authorization, conflict, or policy error (`401`, `403`, `409`, or remote `secrets set`). |
+| `4` | Auth, authorization, conflict, or policy error (`401`, `403`, `409`, existing `--output` without `--force` on `assets init`, or remote `secrets set`). |
 
 ### Remote Contexts (`~/.config/micro-agents/cli.toml`)
 

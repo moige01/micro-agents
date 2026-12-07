@@ -17,7 +17,7 @@ Always consult [`references/cli-reference.md`](./references/cli-reference.md) be
 
 Read [`references/cli-reference.md`](./references/cli-reference.md) and map the user's intent against:
 
-- The 19 supported `micro-agents` subcommands and global flags.
+- The 20 supported `micro-agents` subcommands and global flags.
 - Required entity ID prefixes (`run_`, `inv_`, `art_`, `act_`, `alt_`, `dlq_`, `sha256:<64hex>`).
 - Transport and policy boundaries (local-only `secrets set|delete|rotate-key`, local-store `publish`/`bundles`, prohibited `--all` on `approve`/`reject`).
 - The non-translatable operations table.

@@ -2,6 +2,7 @@
 //! SHA-256 verification, and Linux `systemd` / macOS `launchd` service template generation.
 
 use std::collections::BTreeMap;
+use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +62,15 @@ impl TargetPlatform {
         #[cfg(not(target_os = "macos"))]
         {
             Self::Linux
+        }
+    }
+}
+
+impl Display for TargetPlatform {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Linux => f.write_str("linux"),
+            Self::Macos => f.write_str("macos"),
         }
     }
 }
@@ -525,7 +535,7 @@ fn set_asset_permissions(_path: &Path, _executable: bool) -> Result<()> {
     Ok(())
 }
 
-fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         if dest.exists() {
