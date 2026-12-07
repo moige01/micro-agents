@@ -72,9 +72,9 @@ build-release:
 test:
     {{cargo}} test --workspace --all-features --locked
 
-# Run tests for a single crate (e.g. `just test-crate ma-vmm`)
-test-crate crate:
-    {{cargo}} test -p {{crate}} --all-features --locked
+# Run tests for a single crate with optional cargo test args (e.g. `just test-crate ma-cli --test assets_init_e2e`)
+test-crate crate *args:
+    {{cargo}} test -p {{crate}} --all-features --locked {{args}}
 
 # ---------------------------------------------------------------------------
 # Dashboard recipes
@@ -124,7 +124,7 @@ check-linux:
 check-macos:
     @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
 
-# Run formatting + clippy checks across Windows, Linux, and macOS targets
+# Run fmt + clippy across Windows, Linux, and macOS (pure-Rust cross-targets; use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
 check-all-os: fmt-check check-windows check-linux check-macos
 
 # ---------------------------------------------------------------------------

@@ -20,7 +20,7 @@ Global flags (valid before or after the subcommand):
 
 ---
 
-## Supported Subcommands (20)
+## Supported Subcommands
 
 ### Setup, Diagnostics & Validation
 

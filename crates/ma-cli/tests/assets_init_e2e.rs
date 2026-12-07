@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -11,10 +13,7 @@ use ma_cli::cli::init::{
 };
 use ma_cli::cli::run_cli_with_exit;
 use tempfile::TempDir;
-use tokio::process::Command;
 use url::Url;
-
-const MICRO_AGENTS_BIN: &str = env!("CARGO_BIN_EXE_micro-agents");
 
 #[derive(Debug, Default)]
 struct FakeDiscoveryEnv {
@@ -584,9 +583,8 @@ async fn run_assets_bin_isolated(
     work_dir: &std::path::Path,
     args: &[&str],
 ) -> (i32, String, String) {
-    let output = Command::new(MICRO_AGENTS_BIN)
+    let output = common::micro_agents_command()
         .current_dir(work_dir)
-        .env("PATH", "")
         .args(args)
         .output()
         .await

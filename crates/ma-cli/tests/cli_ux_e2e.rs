@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
@@ -13,19 +15,10 @@ use ma_secrets::MasterKey;
 use ma_vmm::FakeSandboxBackend;
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::process::Command;
-
-const MICRO_AGENTS_BIN: &str = env!("CARGO_BIN_EXE_micro-agents");
 
 async fn run_bin(args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {
-    let mut cmd = Command::new(MICRO_AGENTS_BIN);
+    let mut cmd = common::micro_agents_command();
     cmd.args(args);
-    // Clear inherited env vars that could interfere with context resolution
-    cmd.env_remove("MICRO_AGENTS_CONTEXT");
-    cmd.env_remove("MICRO_AGENTS_CLI_CONFIG");
-    cmd.env_remove("MICRO_AGENTS_MASTER_KEY");
-    cmd.env_remove("MICRO_AGENTS_MASTER_KEY_FILE");
-    cmd.env_remove("CREDENTIALS_DIRECTORY");
     for (k, v) in envs {
         cmd.env(k, v);
     }
