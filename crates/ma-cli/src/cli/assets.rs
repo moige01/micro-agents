@@ -1,5 +1,7 @@
-//! `micro-agents assets init` offline discovery of local guest/VMM assets, SHA-256 hashing,
-//! and atomic `AssetManifest` (`assets.json`) generation.
+//! Offline guest/VMM asset discovery and `AssetManifest` (`assets.json`) generation.
+//!
+//! Discovers local Firecracker or macOS `vz` assets, computes lowercase SHA-256 digests, and
+//! atomically writes an `assets.json` consumable by `micro-agents init --assets-manifest`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -16,7 +18,7 @@ use crate::cli::context::CliError;
 use crate::cli::init::{AssetManifest, AssetSpec, TargetPlatform, atomic_replace_file};
 
 /// Default output filename for `micro-agents assets init`.
-pub const DEFAULT_ASSETS_MANIFEST_FILENAME: &str = "./assets.json";
+pub const DEFAULT_MANIFEST_FILENAME: &str = "./assets.json";
 
 /// Arguments for `micro-agents assets`.
 #[derive(Debug, Clone, Args)]
@@ -80,7 +82,7 @@ pub struct AssetsInitArgs {
     #[arg(long)]
     pub allow_partial: bool,
     /// Destination path for the generated `assets.json` manifest.
-    #[arg(long, default_value = DEFAULT_ASSETS_MANIFEST_FILENAME)]
+    #[arg(long, default_value = DEFAULT_MANIFEST_FILENAME)]
     pub output: PathBuf,
     /// Overwrite an existing `--output` manifest file.
     #[arg(long)]
@@ -129,10 +131,17 @@ pub struct AssetsInitReport {
     pub missing_assets: Vec<String>,
 }
 
-/// Chunk size used when streaming local asset files into SHA-256.
+/// 64 KiB read buffer for streaming SHA-256 hashing of guest/VMM assets.
+///
+/// Chosen to amortize read syscalls on multi-megabyte `vmlinux` and `initramfs.cpio.gz` files
+/// while keeping transient per-call heap usage small; larger buffers yield negligible speedup.
 const HASH_BUFFER_BYTES: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy)]
+/// Maximum non-asset lines in [`format_assets_init_report`]: 1 summary header line,
+/// plus up to 1 omitted-optional-assets line and 1 missing-required-assets line.
+const REPORT_EXTRA_LINES: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssetKind {
     Firecracker,
     Jailer,
@@ -141,11 +150,59 @@ enum AssetKind {
     Initramfs,
 }
 
+const ALL_ASSET_KINDS: [AssetKind; 5] = [
+    AssetKind::Firecracker,
+    AssetKind::Jailer,
+    AssetKind::VzHelper,
+    AssetKind::Vmlinux,
+    AssetKind::Initramfs,
+];
+
+impl AssetKind {
+    const fn flag_name(self) -> &'static str {
+        match self {
+            Self::Firecracker => "--firecracker",
+            Self::Jailer => "--jailer",
+            Self::VzHelper => "--vz-helper",
+            Self::Vmlinux => "--vmlinux",
+            Self::Initramfs => "--initramfs",
+        }
+    }
+
+    const fn required_platform(self) -> Option<TargetPlatform> {
+        match self {
+            Self::Firecracker | Self::Jailer => Some(TargetPlatform::Linux),
+            Self::VzHelper => Some(TargetPlatform::Macos),
+            Self::Vmlinux | Self::Initramfs => None,
+        }
+    }
+
+    fn override_path(self, args: &AssetsInitArgs) -> Option<&Path> {
+        match self {
+            Self::Firecracker => args.firecracker.as_deref(),
+            Self::Jailer => args.jailer.as_deref(),
+            Self::VzHelper => args.vz_helper.as_deref(),
+            Self::Vmlinux => args.vmlinux.as_deref(),
+            Self::Initramfs => args.initramfs.as_deref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FallbackSearch {
     None,
     PathOnly,
     PathAndExeSibling,
+}
+
+impl FallbackSearch {
+    const fn searches_path(self) -> bool {
+        matches!(self, Self::PathOnly | Self::PathAndExeSibling)
+    }
+
+    const fn searches_exe_sibling(self) -> bool {
+        matches!(self, Self::PathAndExeSibling)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -219,24 +276,14 @@ const fn catalog_for_platform(platform: TargetPlatform) -> &'static [CatalogEntr
     }
 }
 
-fn explicit_override(args: &AssetsInitArgs, kind: AssetKind) -> Option<&Path> {
-    match kind {
-        AssetKind::Firecracker => args.firecracker.as_deref(),
-        AssetKind::Jailer => args.jailer.as_deref(),
-        AssetKind::VzHelper => args.vz_helper.as_deref(),
-        AssetKind::Vmlinux => args.vmlinux.as_deref(),
-        AssetKind::Initramfs => args.initramfs.as_deref(),
-    }
-}
-
 fn discover_asset(
     entry: CatalogEntry,
     args: &AssetsInitArgs,
     search_dirs: &[PathBuf],
-    env: &dyn AssetDiscoveryEnvironment,
+    env: &impl AssetDiscoveryEnvironment,
 ) -> Option<PathBuf> {
     // Priority 1: explicit per-asset CLI override.
-    if let Some(path) = explicit_override(args, entry.kind) {
+    if let Some(path) = entry.kind.override_path(args) {
         return Some(path.to_path_buf());
     }
 
@@ -250,15 +297,13 @@ fn discover_asset(
     }
 
     // Priority 3: executable-only fallback (`PATH`, plus current-executable sibling for vz-helper).
-    if matches!(
-        entry.fallback,
-        FallbackSearch::PathOnly | FallbackSearch::PathAndExeSibling
-    ) && let Some(path) = env.find_in_path(entry.name)
+    if entry.fallback.searches_path()
+        && let Some(path) = env.find_in_path(entry.name)
         && is_regular_file(&path)
     {
         return Some(path);
     }
-    if entry.fallback == FallbackSearch::PathAndExeSibling
+    if entry.fallback.searches_exe_sibling()
         && let Some(exe_dir) = env.current_exe_dir()
     {
         let sibling = exe_dir.join(entry.name);
@@ -270,78 +315,75 @@ fn discover_asset(
     None
 }
 
+struct ValidatedInputs {
+    manifest_version: String,
+    url_mode: UrlMode,
+    trimmed_base_url: Option<String>,
+}
+
 fn validate_args(
     args: &AssetsInitArgs,
     platform: TargetPlatform,
-) -> std::result::Result<(), CliError> {
+) -> std::result::Result<ValidatedInputs, CliError> {
     if args.url_mode.is_some() && args.base_url.is_some() {
         return Err(CliError::validation(
             "--url-mode and --base-url are mutually exclusive",
         ));
     }
 
-    if let Some(version) = &args.manifest_version
-        && version.trim().is_empty()
-    {
-        return Err(CliError::validation(
-            "--manifest-version must not be empty or whitespace-only",
-        ));
-    }
-
-    if let Some(base_url) = &args.base_url {
-        let trimmed = base_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() {
-            return Err(CliError::validation(
-                "--base-url must not be empty or whitespace-only",
-            ));
-        }
-    }
-
-    match platform {
-        TargetPlatform::Linux => {
-            if args.vz_helper.is_some() {
+    let manifest_version = match &args.manifest_version {
+        Some(version) => {
+            let trimmed = version.trim();
+            if trimmed.is_empty() {
                 return Err(CliError::validation(
-                    "--vz-helper is only valid when --platform is macos",
+                    "--manifest-version must not be empty or whitespace-only",
                 ));
             }
+            trimmed.to_owned()
         }
-        TargetPlatform::Macos => {
-            if args.firecracker.is_some() {
-                return Err(CliError::validation(
-                    "--firecracker is only valid when --platform is linux",
-                ));
-            }
-            if args.jailer.is_some() {
-                return Err(CliError::validation(
-                    "--jailer is only valid when --platform is linux",
-                ));
-            }
-        }
-    }
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
 
-    let overrides: [(&str, Option<&Path>); 5] = [
-        ("--firecracker", args.firecracker.as_deref()),
-        ("--jailer", args.jailer.as_deref()),
-        ("--vmlinux", args.vmlinux.as_deref()),
-        ("--initramfs", args.initramfs.as_deref()),
-        ("--vz-helper", args.vz_helper.as_deref()),
-    ];
-    for (flag, path_opt) in overrides {
-        if let Some(path) = path_opt {
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_file() => {}
-                Ok(_) => {
-                    return Err(CliError::validation(format!(
-                        "{flag} path '{}' is not a regular file",
-                        path.display()
-                    )));
-                }
-                Err(err) => {
-                    return Err(CliError::validation(format!(
-                        "{flag} path '{}' is not accessible: {err}",
-                        path.display()
-                    )));
-                }
+    let trimmed_base_url = match &args.base_url {
+        Some(base_url) => {
+            let trimmed = base_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(CliError::validation(
+                    "--base-url must not be empty or whitespace-only",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+
+    for kind in ALL_ASSET_KINDS {
+        let Some(path) = kind.override_path(args) else {
+            continue;
+        };
+        if let Some(expected_platform) = kind.required_platform()
+            && expected_platform != platform
+        {
+            return Err(CliError::validation(format!(
+                "{} is only valid when --platform is {expected_platform}",
+                kind.flag_name()
+            )));
+        }
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(CliError::validation(format!(
+                    "{} path '{}' is not a regular file",
+                    kind.flag_name(),
+                    path.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CliError::validation(format!(
+                    "{} path '{}' is not accessible: {err}",
+                    kind.flag_name(),
+                    path.display()
+                )));
             }
         }
     }
@@ -371,30 +413,32 @@ fn validate_args(
         )));
     }
 
-    Ok(())
+    Ok(ValidatedInputs {
+        manifest_version,
+        url_mode: args.url_mode.unwrap_or_default(),
+        trimmed_base_url,
+    })
 }
 
 fn format_searched_locations(
     search_dirs: &[PathBuf],
     missing_entries: &[CatalogEntry],
-    env: &dyn AssetDiscoveryEnvironment,
+    env: &impl AssetDiscoveryEnvironment,
 ) -> String {
     let mut locations: Vec<String> = search_dirs
         .iter()
         .map(|dir| dir.display().to_string())
         .collect();
 
-    if missing_entries.iter().any(|entry| {
-        matches!(
-            entry.fallback,
-            FallbackSearch::PathOnly | FallbackSearch::PathAndExeSibling
-        )
-    }) {
+    if missing_entries
+        .iter()
+        .any(|entry| entry.fallback.searches_path())
+    {
         locations.push("PATH".to_owned());
     }
     if missing_entries
         .iter()
-        .any(|entry| entry.fallback == FallbackSearch::PathAndExeSibling)
+        .any(|entry| entry.fallback.searches_exe_sibling())
     {
         if let Some(exe_dir) = env.current_exe_dir() {
             locations.push(format!("executable sibling dir '{}'", exe_dir.display()));
@@ -411,11 +455,10 @@ fn encode_asset_url(
     discovered: &Path,
     output: &Path,
     url_mode: UrlMode,
-    base_url: Option<&str>,
+    trimmed_base_url: Option<&str>,
 ) -> std::result::Result<String, CliError> {
-    if let Some(base) = base_url {
-        let trimmed = base.trim().trim_end_matches('/');
-        return Ok(format!("{trimmed}/{canonical_name}"));
+    if let Some(base) = trimmed_base_url {
+        return Ok(format!("{base}/{canonical_name}"));
     }
 
     match url_mode {
@@ -435,10 +478,10 @@ fn encode_asset_url(
 /// - `4` (`AuthOrPolicy`) when `--output` already exists and `--force` is not set.
 pub fn generate_assets_manifest(
     args: &AssetsInitArgs,
-    env: &dyn AssetDiscoveryEnvironment,
+    env: &impl AssetDiscoveryEnvironment,
 ) -> std::result::Result<AssetsInitReport, CliError> {
     let platform = args.platform.unwrap_or_else(TargetPlatform::host_default);
-    validate_args(args, platform)?;
+    let validated = validate_args(args, platform)?;
 
     if !args.force && fs::symlink_metadata(&args.output).is_ok() {
         return Err(CliError::auth_or_policy(format!(
@@ -455,7 +498,6 @@ pub fn generate_assets_manifest(
     } else {
         &args.search_dirs
     };
-    let effective_url_mode = args.url_mode.unwrap_or_default();
 
     let mut specs = Vec::with_capacity(catalog.len());
     let mut sources = BTreeMap::new();
@@ -468,8 +510,8 @@ pub fn generate_assets_manifest(
                 entry.name,
                 &path,
                 &args.output,
-                effective_url_mode,
-                args.base_url.as_deref(),
+                validated.url_mode,
+                validated.trimmed_base_url.as_deref(),
             )?;
             specs.push(AssetSpec {
                 name: entry.name.to_owned(),
@@ -504,13 +546,8 @@ pub fn generate_assets_manifest(
         )));
     }
 
-    let version = args.manifest_version.as_deref().map_or_else(
-        || env!("CARGO_PKG_VERSION").to_owned(),
-        |v| v.trim().to_owned(),
-    );
-
     let manifest = AssetManifest {
-        version,
+        version: validated.manifest_version,
         assets: specs,
     };
 
@@ -626,7 +663,7 @@ fn write_manifest_atomically(
 /// Formats an [`AssetsInitReport`] as a concise human-readable summary.
 #[must_use]
 pub fn format_assets_init_report(report: &AssetsInitReport) -> String {
-    let mut lines = Vec::with_capacity(report.manifest.assets.len() + 3);
+    let mut lines = Vec::with_capacity(report.manifest.assets.len() + REPORT_EXTRA_LINES);
     lines.push(format!(
         "Wrote asset manifest to {} (version={}, platform={}, assets={})",
         report.output_path.display(),

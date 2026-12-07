@@ -459,108 +459,67 @@ fn upfront_validation_rejects_invalid_inputs_with_exit_2_and_writes_nothing() {
     fs::write(dir.join("firecracker"), b"fc").unwrap();
     fs::write(dir.join("initramfs.cpio.gz"), b"initramfs").unwrap();
 
+    let assert_validation_err = |args: &AssetsInitArgs| {
+        assert_eq!(
+            generate_assets_manifest(args, &FakeDiscoveryEnv::default())
+                .unwrap_err()
+                .exit_code(),
+            CliExitCode::Validation
+        );
+    };
+
     // 1. Platform-mismatched override flags.
     let mut bad_linux = default_args(dir.join("out1.json"));
     bad_linux.platform = Some(TargetPlatform::Linux);
     bad_linux.vz_helper = Some(valid_file.clone());
-    assert_eq!(
-        generate_assets_manifest(&bad_linux, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&bad_linux);
 
     let mut bad_macos_fc = default_args(dir.join("out2.json"));
     bad_macos_fc.platform = Some(TargetPlatform::Macos);
     bad_macos_fc.firecracker = Some(valid_file.clone());
-    assert_eq!(
-        generate_assets_manifest(&bad_macos_fc, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&bad_macos_fc);
 
     let mut bad_macos_jailer = default_args(dir.join("out3.json"));
     bad_macos_jailer.platform = Some(TargetPlatform::Macos);
     bad_macos_jailer.jailer = Some(valid_file.clone());
-    assert_eq!(
-        generate_assets_manifest(&bad_macos_jailer, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&bad_macos_jailer);
 
     // 2. Nonexistent explicit override (including optional --jailer) and directory as override.
     let mut missing_jailer = default_args(dir.join("out4.json"));
     missing_jailer.search_dirs = vec![dir.to_path_buf()];
     missing_jailer.jailer = Some(dir.join("does-not-exist"));
-    assert_eq!(
-        generate_assets_manifest(&missing_jailer, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&missing_jailer);
 
     let mut dir_as_override = default_args(dir.join("out5.json"));
     dir_as_override.vmlinux = Some(dir.to_path_buf());
-    assert_eq!(
-        generate_assets_manifest(&dir_as_override, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&dir_as_override);
 
     // 3. Nonexistent and non-directory --search-dir.
     let mut bad_search_missing = default_args(dir.join("out6.json"));
     bad_search_missing.search_dirs = vec![dir.join("no-such-dir")];
-    assert_eq!(
-        generate_assets_manifest(&bad_search_missing, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&bad_search_missing);
 
     let mut bad_search_file = default_args(dir.join("out7.json"));
     bad_search_file.search_dirs = vec![valid_file];
-    assert_eq!(
-        generate_assets_manifest(&bad_search_file, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&bad_search_file);
 
     // 4. Blank --manifest-version and --base-url.
     let mut blank_version = default_args(dir.join("out8.json"));
     blank_version.search_dirs = vec![dir.to_path_buf()];
     blank_version.manifest_version = Some("   ".to_owned());
-    assert_eq!(
-        generate_assets_manifest(&blank_version, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&blank_version);
 
     let mut blank_base_url = default_args(dir.join("out9.json"));
     blank_base_url.search_dirs = vec![dir.to_path_buf()];
     blank_base_url.base_url = Some(" \t ".to_owned());
-    assert_eq!(
-        generate_assets_manifest(&blank_base_url, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&blank_base_url);
 
     // 5. Mutually exclusive --base-url and --url-mode.
     let mut both_url_flags = default_args(dir.join("out10.json"));
     both_url_flags.search_dirs = vec![dir.to_path_buf()];
     both_url_flags.url_mode = Some(UrlMode::Relative);
     both_url_flags.base_url = Some("https://example.com".to_owned());
-    assert_eq!(
-        generate_assets_manifest(&both_url_flags, &FakeDiscoveryEnv::default())
-            .unwrap_err()
-            .exit_code(),
-        CliExitCode::Validation
-    );
+    assert_validation_err(&both_url_flags);
 
     for i in 1..=10 {
         assert!(!dir.join(format!("out{i}.json")).exists());
@@ -621,6 +580,24 @@ async fn cli_never_searches_runtime_dir_assets_and_rejects_conflicting_url_flags
     assert_eq!(conflict_err.exit_code(), CliExitCode::Validation);
 }
 
+async fn run_assets_bin_isolated(
+    work_dir: &std::path::Path,
+    args: &[&str],
+) -> (i32, String, String) {
+    let output = Command::new(MICRO_AGENTS_BIN)
+        .current_dir(work_dir)
+        .env("PATH", "")
+        .args(args)
+        .output()
+        .await
+        .expect("failed spawning micro-agents binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
 #[tokio::test]
 async fn cli_runs_offline_and_formats_human_and_json_output() {
     let tmp = TempDir::new().unwrap();
@@ -629,27 +606,29 @@ async fn cli_runs_offline_and_formats_human_and_json_output() {
     fs::write(partial_dir.join("vmlinux"), b"abc").unwrap();
     let human_out = tmp.path().join("human").join("assets.json");
 
-    let human_text = run_cli_with_exit([
-        "micro-agents",
-        "--config",
-        tmp.path()
-            .join("nonexistent-runtime.toml")
-            .to_str()
-            .unwrap(),
-        "assets",
-        "init",
-        "--platform",
-        "linux",
-        "--search-dir",
-        partial_dir.to_str().unwrap(),
-        "--allow-partial",
-        "--manifest-version",
-        "1.2.3",
-        "--output",
-        human_out.to_str().unwrap(),
-    ])
-    .await
-    .expect("offline human-formatted assets init should succeed");
+    let (code, human_text, stderr) = run_assets_bin_isolated(
+        tmp.path(),
+        &[
+            "--config",
+            tmp.path()
+                .join("nonexistent-runtime.toml")
+                .to_str()
+                .unwrap(),
+            "assets",
+            "init",
+            "--platform",
+            "linux",
+            "--search-dir",
+            partial_dir.to_str().unwrap(),
+            "--allow-partial",
+            "--manifest-version",
+            "1.2.3",
+            "--output",
+            human_out.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "offline human assets init failed: {stderr}");
 
     assert!(human_text.contains(&human_out.display().to_string()));
     assert!(human_text.contains("1.2.3"));
@@ -664,23 +643,28 @@ async fn cli_runs_offline_and_formats_human_and_json_output() {
 
     // `--json` output emits pretty-printed AssetsInitReport with all required keys.
     let json_out = tmp.path().join("json").join("assets.json");
-    let json_text = run_cli_with_exit([
-        "micro-agents",
-        "--json",
-        "assets",
-        "init",
-        "--platform",
-        "linux",
-        "--search-dir",
-        partial_dir.to_str().unwrap(),
-        "--allow-partial",
-        "--manifest-version",
-        "1.2.3",
-        "--output",
-        json_out.to_str().unwrap(),
-    ])
-    .await
-    .expect("offline json-formatted assets init should succeed");
+    let (json_code, json_text, json_stderr) = run_assets_bin_isolated(
+        tmp.path(),
+        &[
+            "--json",
+            "assets",
+            "init",
+            "--platform",
+            "linux",
+            "--search-dir",
+            partial_dir.to_str().unwrap(),
+            "--allow-partial",
+            "--manifest-version",
+            "1.2.3",
+            "--output",
+            json_out.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(
+        json_code, 0,
+        "offline json assets init failed: {json_stderr}"
+    );
 
     let raw_json: serde_json::Value = serde_json::from_str(&json_text).unwrap();
     for key in [
@@ -809,21 +793,23 @@ async fn round_trip_relative_and_macos_manifests_are_installed_and_verified_by_i
     fs::write(mirror_dir.join("initramfs.cpio.gz"), initramfs_bytes).unwrap();
 
     let rel_manifest = tmp.path().join("relative-assets.json");
-    run_cli_with_exit([
-        "micro-agents",
-        "assets",
-        "init",
-        "--platform",
-        "linux",
-        "--search-dir",
-        mirror_dir.to_str().unwrap(),
-        "--url-mode",
-        "relative",
-        "--output",
-        rel_manifest.to_str().unwrap(),
-    ])
-    .await
-    .expect("relative assets init should succeed");
+    let (rel_code, _, rel_stderr) = run_assets_bin_isolated(
+        tmp.path(),
+        &[
+            "assets",
+            "init",
+            "--platform",
+            "linux",
+            "--search-dir",
+            mirror_dir.to_str().unwrap(),
+            "--url-mode",
+            "relative",
+            "--output",
+            rel_manifest.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(rel_code, 0, "relative assets init failed: {rel_stderr}");
 
     let runtime_rel = tmp.path().join("runtime-rel");
     let mirror_url = Url::from_directory_path(&mirror_dir).unwrap().to_string();
@@ -906,53 +892,42 @@ async fn binary_assets_init_uses_cwd_defaults_and_returns_semantic_exit_codes() 
     fs::write(work_dir.join("initramfs.cpio.gz"), b"initramfs").unwrap();
 
     // Default `--search-dir .` and default `--output ./assets.json` -> exit 0.
-    let ok_out = Command::new(MICRO_AGENTS_BIN)
-        .current_dir(work_dir)
-        .args(["--json", "assets", "init", "--platform", "linux"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(ok_out.status.code(), Some(0));
+    let (ok_code, ok_stdout, ok_stderr) = run_assets_bin_isolated(
+        work_dir,
+        &["--json", "assets", "init", "--platform", "linux"],
+    )
+    .await;
+    assert_eq!(ok_code, 0, "default assets init failed: {ok_stderr}");
     assert!(work_dir.join("assets.json").is_file());
-    let report: AssetsInitReport = serde_json::from_slice(&ok_out.stdout).unwrap();
+    let report: AssetsInitReport = serde_json::from_str(&ok_stdout).unwrap();
     assert_eq!(report.manifest.assets.len(), 3);
 
     // Second run without `--force` -> exit 4 (AuthOrPolicy).
-    let conflict_out = Command::new(MICRO_AGENTS_BIN)
-        .current_dir(work_dir)
-        .args(["assets", "init", "--platform", "linux"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(conflict_out.status.code(), Some(4));
+    let (conflict_code, _, _) =
+        run_assets_bin_isolated(work_dir, &["assets", "init", "--platform", "linux"]).await;
+    assert_eq!(conflict_code, 4);
 
     // Platform-mismatched override -> exit 2 (Validation).
-    let validation_out = Command::new(MICRO_AGENTS_BIN)
-        .current_dir(work_dir)
-        .args([
+    let (validation_code, _, _) = run_assets_bin_isolated(
+        work_dir,
+        &[
             "assets",
             "init",
             "--platform",
             "linux",
             "--vz-helper",
             work_dir.join("firecracker").to_str().unwrap(),
-        ])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(validation_out.status.code(), Some(2));
+        ],
+    )
+    .await;
+    assert_eq!(validation_code, 2);
 
     // Missing required assets in an empty dir -> exit 1 (Operational).
     let empty_dir = tmp.path().join("empty");
     fs::create_dir_all(&empty_dir).unwrap();
-    let missing_out = Command::new(MICRO_AGENTS_BIN)
-        .current_dir(&empty_dir)
-        .env("PATH", "")
-        .args(["assets", "init", "--platform", "linux"])
-        .output()
-        .await
-        .unwrap();
-    assert_eq!(missing_out.status.code(), Some(1));
+    let (missing_code, _, _) =
+        run_assets_bin_isolated(&empty_dir, &["assets", "init", "--platform", "linux"]).await;
+    assert_eq!(missing_code, 1);
     assert!(!empty_dir.join("assets.json").exists());
 }
 
