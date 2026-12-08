@@ -8,7 +8,7 @@ use chrono::{TimeZone, Utc};
 use ma_core::ids::{FlowRunId, InvocationId, ObjectKey};
 use ma_core::manifest::CliProfile;
 use ma_core::traits::{
-    MetricSample, MetricsSink, ObjectMeta, ObjectStore, ObjectStoreError, StateStore, StoreError,
+    MetricSample, MetricsSink, ObjectMeta, ObjectStore, ObjectStoreError, StoreError,
 };
 use ma_obs::ObsError;
 use ma_obs::logs::{
@@ -19,7 +19,7 @@ use ma_obs::rollups::{
     DEFAULT_HISTOGRAM_BUCKETS, QuantileQuery, RollupStoreConfig, SqliteMetricsStore,
 };
 use ma_obs::service::{
-    EventBus, EventStreamItem, ObservabilityService, ObservabilityServiceConfig,
+    EventBus, EventStreamItem, ObservabilityDeps, ObservabilityService, ObservabilityServiceConfig,
 };
 use ma_proto::{LogFrame, LogStreamKind, MAX_LOG_FRAME_LEN, write_frame_limited_async};
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
@@ -378,13 +378,14 @@ fn build_service(tmp: &TempDir) -> ObservabilityService {
     let metrics =
         SqliteMetricsStore::open(tmp.path().join("telemetry"), RollupStoreConfig::default())
             .unwrap();
-    ObservabilityService::new(
-        state as Arc<dyn StateStore>,
-        objects as Arc<dyn ObjectStore>,
-        probe as Arc<_>,
+    ObservabilityService::builder(ObservabilityDeps {
+        state,
+        objects,
+        probe,
         metrics,
-        ObservabilityServiceConfig::default(),
-    )
+    })
+    .config(ObservabilityServiceConfig::default())
+    .build()
 }
 
 #[tokio::test]
@@ -396,11 +397,11 @@ async fn readyz_probes_object_store_without_listing() {
 }
 
 #[tokio::test]
-async fn health_signals_are_shared_with_clones_after_with_component() {
+async fn health_signals_are_shared_with_clones() {
     let tmp = TempDir::new().unwrap();
     let original = build_service(&tmp);
-    let forked = original.clone().with_event_bus(EventBus::new(4, 4));
-    forked.set_vmm_health(false, Some("vmm down".to_owned()));
+    let clone = original.clone();
+    clone.set_vmm_health(false, Some("vmm down".to_owned()));
     let report = original.evaluate_readyz().await;
     assert!(!report.vmm_backend.ok);
 }

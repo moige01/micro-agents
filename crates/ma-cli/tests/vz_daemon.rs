@@ -3,10 +3,10 @@ use std::sync::Arc;
 
 use ma_core::config::RuntimeConfig;
 use ma_core::ids::{InvocationId, SandboxId};
-use ma_core::traits::{ObjectStore, ResourceProbe, StateStore};
+use ma_core::traits::ResourceProbe;
 use ma_obs::ring_buffer::{ActiveSandboxMeta, ProxyCountersSnapshot};
 use ma_obs::rollups::{RollupStoreConfig, SqliteMetricsStore};
-use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
+use ma_obs::service::{ObservabilityDeps, ObservabilityService, ObservabilityServiceConfig};
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::vz::{MacosResourceProbe, RusageV6Sample};
 
@@ -42,16 +42,17 @@ async fn macos_rusage_probe_feeds_live_per_sandbox_telemetry_into_observability_
         SqliteMetricsStore::open(runtime_dir.join("telemetry"), RollupStoreConfig::default())
             .unwrap();
 
-    let obs = ObservabilityService::new(
-        state as Arc<dyn StateStore>,
-        objects as Arc<dyn ObjectStore>,
+    let obs = ObservabilityService::builder(ObservabilityDeps {
+        state,
+        objects,
         probe,
         metrics,
-        ObservabilityServiceConfig {
-            vmm_backend_name: "vz".to_owned(),
-            ..ObservabilityServiceConfig::default()
-        },
-    );
+    })
+    .config(ObservabilityServiceConfig {
+        vmm_backend_name: "vz".to_owned(),
+        ..ObservabilityServiceConfig::default()
+    })
+    .build();
 
     let _sample = obs.sample_live_once(
         &[ActiveSandboxMeta {

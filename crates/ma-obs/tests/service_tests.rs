@@ -8,12 +8,13 @@ use ma_core::domain::{
 use ma_core::ids::{BundleDigest, FlowRunId, InvocationId};
 use ma_core::traits::{MetricSample, MetricsSink, ObjectStore, StateStore};
 use ma_obs::logs::{LogBus, LogBusConfig};
+use ma_obs::otlp::{OtlpExporterConfig, OtlpHttpExporter};
 use ma_obs::prometheus::{PrometheusConfig, PrometheusRegistry};
 use ma_obs::ring_buffer::{LiveRingBuffer, ProxyCountersSnapshot};
 use ma_obs::rollups::{RollupStoreConfig, SqliteMetricsStore};
 use ma_obs::service::{
     ALERT_HOST_PRESSURE_BRAKE_ACTIVE, ALERT_SENTINEL_EXFILTRATION, ALERT_SPAWN_BREAKER_OPEN,
-    EventBus, EventStreamItem, ObservabilityService, ObservabilityServiceConfig,
+    EventBus, EventStreamItem, ObservabilityDeps, ObservabilityService, ObservabilityServiceConfig,
 };
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::probe::FakeResourceProbe;
@@ -34,20 +35,21 @@ fn build_test_service(
         SqliteMetricsStore::open(tmp.path().join("telemetry"), RollupStoreConfig::default())
             .unwrap();
 
-    let svc = ObservabilityService::new(
-        Arc::clone(&state) as Arc<dyn StateStore>,
-        Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&probe) as Arc<_>,
+    let svc = ObservabilityService::builder(ObservabilityDeps {
+        state: Arc::clone(&state) as Arc<dyn StateStore>,
+        objects: Arc::clone(&objects) as Arc<dyn ObjectStore>,
+        probe: Arc::clone(&probe) as Arc<_>,
         metrics,
-        ObservabilityServiceConfig {
-            vmm_backend_name: "fake".to_owned(),
-            ..ObservabilityServiceConfig::default()
-        },
-    )
-    .with_ring_buffer(LiveRingBuffer::default())
-    .with_prometheus(PrometheusRegistry::new(PrometheusConfig::default()))
-    .with_log_bus(LogBus::new(LogBusConfig::default()))
-    .with_event_bus(EventBus::new(4, 16));
+    })
+    .config(ObservabilityServiceConfig {
+        vmm_backend_name: "fake".to_owned(),
+        ..ObservabilityServiceConfig::default()
+    })
+    .ring_buffer(LiveRingBuffer::default())
+    .prometheus(PrometheusRegistry::new(PrometheusConfig::default()))
+    .log_bus(LogBus::new(LogBusConfig::default()))
+    .event_bus(EventBus::new(4, 16))
+    .build();
 
     (svc, state, probe)
 }
@@ -244,4 +246,91 @@ async fn readyz_evaluates_all_subsystems_and_reacts_to_breaker_pressure_and_conn
     svc.set_connector_health("github", true, None);
     let recovered = svc.evaluate_readyz().await;
     assert!(recovered.ready);
+}
+
+fn builder_deps(tmp: &TempDir) -> ObservabilityDeps {
+    let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let probe = Arc::new(FakeResourceProbe::with_capacity(8_192, 4, 20_000));
+    let metrics =
+        SqliteMetricsStore::open(tmp.path().join("telemetry"), RollupStoreConfig::default())
+            .unwrap();
+    ObservabilityDeps {
+        state,
+        objects,
+        probe,
+        metrics,
+    }
+}
+
+#[tokio::test]
+async fn builder_wires_each_provided_part_into_the_service() {
+    let tmp = TempDir::new().unwrap();
+    let ring_buffer = LiveRingBuffer::new(1024 * 1024);
+    let prometheus = PrometheusRegistry::new(PrometheusConfig::default());
+    let log_bus = LogBus::new(LogBusConfig::default());
+    let event_bus = EventBus::new(4, 16);
+    let exporter = OtlpHttpExporter::new(OtlpExporterConfig::default()).unwrap();
+
+    let svc = ObservabilityService::builder(builder_deps(&tmp))
+        .config(ObservabilityServiceConfig {
+            vmm_backend_name: "builder-vmm".to_owned(),
+            ..ObservabilityServiceConfig::default()
+        })
+        .ring_buffer(ring_buffer.clone())
+        .prometheus(prometheus.clone())
+        .log_bus(log_bus.clone())
+        .event_bus(event_bus.clone())
+        .otlp_exporter(exporter)
+        .build();
+
+    let _sample = svc.sample_live_once(&[], ProxyCountersSnapshot::default());
+    assert_eq!(
+        ring_buffer.len(),
+        1,
+        "service sampled into the provided ring buffer"
+    );
+
+    prometheus
+        .inc_counter("builder_probe_total", &BTreeMap::new(), 1)
+        .unwrap();
+    let rendered = svc.render_prometheus_metrics(0).await;
+    assert!(
+        rendered.contains("builder_probe_total"),
+        "service renders the provided registry: {rendered}"
+    );
+
+    let inv_id = InvocationId::new();
+    let _publisher = log_bus.register(inv_id.clone());
+    assert!(
+        svc.subscribe_logs(&inv_id).is_some(),
+        "service reads the provided log bus"
+    );
+
+    let _event = event_bus.publish("builder.probe", json!({}));
+    let mut sub = svc.subscribe_events(Some(0));
+    let item = sub.recv().await.unwrap();
+    assert!(
+        matches!(item, EventStreamItem::Event(ref e) if e.event_type == "builder.probe"),
+        "service replays the provided event bus: {item:?}"
+    );
+
+    assert!(svc.otlp_exporter().is_some());
+
+    let report = svc.evaluate_readyz().await;
+    assert_eq!(
+        report.vmm_backend.detail.as_deref(),
+        Some("backend=builder-vmm")
+    );
+}
+
+#[tokio::test]
+async fn builder_without_setters_uses_defaults() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ObservabilityService::builder(builder_deps(&tmp)).build();
+
+    assert!(svc.otlp_exporter().is_none());
+    let report = svc.evaluate_readyz().await;
+    assert!(report.ready, "{report:?}");
+    assert_eq!(report.vmm_backend.detail.as_deref(), Some("backend=fake"));
 }

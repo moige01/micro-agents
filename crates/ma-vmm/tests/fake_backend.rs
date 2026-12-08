@@ -296,3 +296,78 @@ async fn fake_backend_supports_spawn_error_oom_crash_and_hold_gate() {
     assert!(status.oom_killed);
     assert_eq!(oom_backend.spawn_count(), 1);
 }
+
+#[tokio::test]
+async fn fake_backend_counts_cancels_and_peak_live_sandboxes() {
+    let backend = FakeSandboxBackend::new(FakeGuestScenario {
+        hold_gate: Some(std::sync::Arc::new(tokio::sync::Notify::new())),
+        ..FakeGuestScenario::default()
+    });
+    let spec = || SandboxSpec {
+        sandbox_id: SandboxId::new(),
+        invocation_id: InvocationId::new(),
+        agent_name: "code-reviewer".to_owned(),
+        agent_version: "1.0.0".to_owned(),
+        image: "ghcr.io/acme/claude@sha256:1111".to_owned(),
+        vcpus: 1,
+        memory_mib: 512,
+        scratch_disk_mib: 512,
+        workspace_block_path: None,
+        workspace_mode: WorkspaceMode::None,
+        egress_enabled: false,
+        sandbox_dir: PathBuf::from("unused"),
+    };
+
+    let first = backend.spawn(spec()).await.unwrap();
+    let second = backend.spawn(spec()).await.unwrap();
+    assert_eq!(backend.peak_live_sandboxes(), 2);
+    assert_eq!(backend.cancel_count(), 0);
+
+    // Cancel the first guest while it is held mid-Exec.
+    let mut ctrl = first.accept_port(PORT_CONTROL).await.unwrap();
+    let _ready: GuestControlMsg = read_frame_limited_async(&mut ctrl, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap();
+    write_frame_limited_async(
+        &mut ctrl,
+        &HostControlMsg::Exec {
+            command: "claude".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            workdir: "/workspace".to_owned(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    let _logs = first.accept_port(PORT_LOGS).await.unwrap();
+    write_frame_limited_async(
+        &mut ctrl,
+        &HostControlMsg::Cancel { grace_ms: 1_000 },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    let exited: GuestControlMsg = read_frame_limited_async(&mut ctrl, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap();
+    assert!(matches!(
+        exited,
+        GuestControlMsg::Exited {
+            exit_code: None,
+            signal: Some(15)
+        }
+    ));
+    assert_eq!(backend.cancel_count(), 1);
+
+    // A guest that shut down no longer counts as live, so a new spawn keeps the peak at 2.
+    write_frame_limited_async(&mut ctrl, &HostControlMsg::Shutdown, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap();
+    first.stop(Duration::from_secs(1)).await.unwrap();
+    let third = backend.spawn(spec()).await.unwrap();
+    assert_eq!(backend.peak_live_sandboxes(), 2);
+
+    second.destroy().await.unwrap();
+    third.destroy().await.unwrap();
+}

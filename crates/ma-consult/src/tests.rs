@@ -1,32 +1,25 @@
 //! Consultation router and callee executor scenarios run against the fake Sandbox backend.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ma_core::domain::{
-    FlowRunRecord, FlowRunStatus, InvocationRecord, InvocationStatus, PhaseTimings,
-};
-use ma_core::ids::{BundleDigest, FlowRunId, InvocationId, ObjectKey};
-use ma_core::manifest::{
-    AgentConsultDecl, AgentManifest, CliConfig, CliProfile, ConsultationLimits, EgressPolicy,
-    FlowConsultationBinding, FlowManifest, FlowStep, InheritWorkspace, MANIFEST_SCHEMA_VERSION,
-    ManifestBundle, OutputMode, ResourceLimits, StepKind,
-};
-use ma_core::traits::{ObjectStore, StateStore};
+use ma_core::ids::ObjectKey;
+use ma_core::manifest::{AgentConsultDecl, AgentManifest, FlowConsultationBinding};
+use ma_core::traits::ObjectStore;
 use ma_proto::{
     ConsultRequest, ConsultResponse, MAX_CHUNK_LEN, MAX_CONSULT_FRAME_LEN,
     read_frame_limited_async, write_frame_limited_async,
 };
-use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::fake::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio_util::sync::CancellationToken;
 
-use crate::executor::{SandboxCalleeExecutor, SandboxCalleeExecutorConfig};
-use crate::policy::EffectiveConsultationPolicy;
+use crate::executor::SandboxCalleeExecutorConfig;
 use crate::router::{CallerContext, ConsultationRouter};
+use crate::test_util::{
+    ResolvedFlow, TestStores, agent, binding, pr_review_flow, reviewer_agent,
+    seed_parent_invocation, temp_stores,
+};
 
 /// Upper bound on any single scenario round trip so a hung router fails the test instead of CI.
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(20);
@@ -48,7 +41,7 @@ impl Options {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
+    _stores: TestStores,
     fake: FakeSandboxBackend,
     objects: Arc<dyn ObjectStore>,
     router: ConsultationRouter,
@@ -57,27 +50,7 @@ struct Harness {
 
 fn sheriff(consults_itself: bool) -> AgentManifest {
     AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "sheriff".to_owned(),
-        version: "1.0.0".to_owned(),
         description: "Security specialist".to_owned(),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "3".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 1,
-            memory_mib: 512,
-            scratch_disk_mib: 512,
-        },
-        timeout: Duration::from_secs(120),
-        cli: CliConfig {
-            profile: CliProfile::Claude,
-            output_mode: OutputMode::File,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
-        },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
         consults: if consults_itself {
             vec![AgentConsultDecl {
                 agent: "sheriff@^1.0".to_owned(),
@@ -86,181 +59,50 @@ fn sheriff(consults_itself: bool) -> AgentManifest {
         } else {
             Vec::new()
         },
-        input_schema: json!({ "type": "object" }),
         output_schema: json!({
             "type": "object",
             "required": ["severity"],
             "properties": { "severity": { "type": "string" } }
         }),
         prompt_template: "Audit".to_owned(),
+        ..agent("sheriff")
     }
-}
-
-fn reviewer() -> AgentManifest {
-    AgentManifest {
-        name: "code-reviewer".to_owned(),
-        description: "PR reviewer".to_owned(),
-        consults: vec![AgentConsultDecl {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: vec!["sync".to_owned()],
-        }],
-        output_schema: json!({ "type": "object" }),
-        prompt_template: "Review".to_owned(),
-        ..sheriff(false)
-    }
-}
-
-fn flow(binding_retries: u32) -> FlowManifest {
-    let mut consultations = BTreeMap::new();
-    consultations.insert(
-        "sheriff".to_owned(),
-        FlowConsultationBinding {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: vec!["sync".to_owned()],
-            inherit_workspace: InheritWorkspace::None,
-            timeout: Some(Duration::from_secs(60)),
-            retries: binding_retries,
-            secrets: BTreeMap::new(),
-            egress: None,
-        },
-    );
-    FlowManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "pr-review".to_owned(),
-        triggers: Vec::new(),
-        concurrency: None,
-        fail_fast: true,
-        consultation_limits: Some(ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 10,
-            max_concurrent_per_invocation: 4,
-            max_per_flow_run: 25,
-        }),
-        consultations,
-        steps: vec![FlowStep {
-            id: "review".to_owned(),
-            kind: StepKind::Invocation,
-            depends_on: Vec::new(),
-            when: None,
-            agent: Some("code-reviewer@^1.0".to_owned()),
-            retries: None,
-            allow_consult: vec!["sheriff".to_owned()],
-            secrets: BTreeMap::new(),
-            workspace: None,
-            inputs: BTreeMap::new(),
-            connector: None,
-            capability: None,
-            credential_by_connector: BTreeMap::new(),
-            credential: None,
-            approval: None,
-            target: BTreeMap::new(),
-            params: BTreeMap::new(),
-        }],
-    }
-}
-
-async fn seed_parent(state: &dyn StateStore) -> (FlowRunId, InvocationId) {
-    let run_id = FlowRunId::new();
-    let parent_id = InvocationId::new();
-    let now = chrono::Utc::now();
-    state
-        .insert_flow_run(FlowRunRecord {
-            id: run_id.clone(),
-            flow_name: "pr-review".to_owned(),
-            bundle_digest: BundleDigest::from_hex("a".repeat(64)).unwrap(),
-            trigger_event_id: None,
-            status: FlowRunStatus::Running,
-            concurrency_key: None,
-            input_json: json!({}),
-            output_json: None,
-            failure_class: None,
-            failure_code: None,
-            error_message: None,
-            trace_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            created_at: now,
-            started_at: Some(now),
-            finished_at: None,
-        })
-        .await
-        .unwrap();
-    state
-        .upsert_invocation(InvocationRecord {
-            id: parent_id.clone(),
-            flow_run_id: run_id.clone(),
-            parent_invocation_id: None,
-            step_id: "review".to_owned(),
-            agent_name: "code-reviewer".to_owned(),
-            agent_version: "1.0.0".to_owned(),
-            sandbox_id: None,
-            attempt: 1,
-            status: InvocationStatus::Running,
-            input_json: json!({}),
-            output_json: None,
-            exit_code: None,
-            signal: None,
-            failure_class: None,
-            failure_code: None,
-            error_message: None,
-            phase_timings: PhaseTimings::default(),
-            diagnostic_bundle_key: None,
-            llm_usage: None,
-            created_at: now,
-            started_at: Some(now),
-            finished_at: None,
-        })
-        .await
-        .unwrap();
-    (run_id, parent_id)
 }
 
 impl Harness {
     async fn new(options: Options) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let state: Arc<dyn StateStore> =
-            Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-        let objects: Arc<dyn ObjectStore> =
-            Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-        let (flow_run_id, parent_id) = seed_parent(state.as_ref()).await;
+        let stores = temp_stores();
+        let (flow_run_id, parent_id) = seed_parent_invocation(stores.state.as_ref()).await;
 
         let fake = FakeSandboxBackend::new(options.scenario);
-        let mut config = SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes"));
+        let mut config = SandboxCalleeExecutorConfig::new(stores.dir.path().join("sandboxes"));
         config.teardown_grace = Duration::from_millis(200);
-        let executor = Arc::new(SandboxCalleeExecutor::new(
-            Arc::new(fake.clone()),
-            Arc::clone(&state),
-            Arc::clone(&objects),
-            config,
-        ));
-        let router = ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor);
+        let router = stores.router_with(Arc::new(fake.clone()), config);
 
-        let flow = Arc::new(flow(options.binding_retries));
-        let bundle = Arc::new(ManifestBundle {
-            triggers: Vec::new(),
-            agents: vec![reviewer(), sheriff(options.sheriff_consults_itself)],
-            flows: vec![(*flow).clone()],
-        });
-        let policy =
-            EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-        let caller = CallerContext {
-            flow_run_id,
-            invocation_id: parent_id,
-            attempt: 1,
-            agent_name: "code-reviewer".to_owned(),
-            call_chain: vec!["code-reviewer".to_owned()],
-            depth: 0,
-            deadline: Instant::now() + Duration::from_secs(60),
-            workspace_lease: None,
-            workspace_block_path: None,
-            policy,
-            bundle,
+        let flow = pr_review_flow(
+            [(
+                "sheriff".to_owned(),
+                FlowConsultationBinding {
+                    retries: options.binding_retries,
+                    ..binding("sheriff@^1.0", &["sync"])
+                },
+            )]
+            .into(),
+            &["sheriff"],
+        );
+        let resolved = ResolvedFlow::new(
+            vec![
+                reviewer_agent(&["sync"]),
+                sheriff(options.sheriff_consults_itself),
+            ],
             flow,
-            parent_cancel: CancellationToken::new(),
-        };
+        );
+        let caller = resolved.caller(flow_run_id, parent_id);
 
         Self {
-            _dir: dir,
+            objects: Arc::clone(&stores.objects),
+            _stores: stores,
             fake,
-            objects,
             router,
             caller,
         }

@@ -19,7 +19,7 @@ WSL2 distribution name (default: ma-sandbox).
 Run `micro-agents --config <target>/runtime.toml validate <target>` inside WSL2 after syncing.
 
 .PARAMETER Dev
-Pass `--dev` to `micro-agents validate` (allows unpinned dev OCI tags).
+Pass `--dev` to `micro-agents validate` (allows unpinned dev OCI tags and `local_path` workspaces).
 #>
 [CmdletBinding()]
 param(

@@ -17,7 +17,6 @@ use ma_flow::FlowRunner;
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::{FakeExecContext, FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
@@ -481,262 +480,64 @@ async fn retries_failed_step_with_exponential_backoff_and_records_all_attempts()
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "verifies fail_fast=true sibling cancellation and fail_fast=false sibling completion using a controlled 5-port CBOR SandboxBackend"
+    reason = "verifies fail_fast=true sibling cancellation and fail_fast=false sibling completion with a gated FakeSandboxBackend"
 )]
 async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_completion() {
     use ma_core::domain::ListFilter;
-    use ma_core::ids::SandboxId;
-    use ma_core::traits::{AsyncStream, VmmExitStatus};
-    use ma_proto::{
-        GuestControlMsg, HostControlMsg, MAX_CONTROL_FRAME_LEN, MAX_TRANSFER_FRAME_LEN,
-        PORT_CONTROL, PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, TransferMsg,
-        read_frame_limited_async, write_frame_limited_async,
-    };
-    use std::sync::atomic::AtomicBool;
-    use tokio::sync::{mpsc, watch};
+    use tokio::sync::Notify;
 
-    /// Waits until `latch` is open; a latch never loses a signal sent before the wait starts.
-    async fn wait_open(latch: &watch::Sender<bool>) {
-        let mut rx = latch.subscribe();
-        let _ = rx.wait_for(|open| *open).await;
+    /// [`FakeSandboxBackend`] where `slow-sibling` pauses mid-`Exec` until released or
+    /// cancelled, and `fast-fail` exits `1` once the slow sibling has started `Exec`.
+    struct FailFastSandbox {
+        fake: FakeSandboxBackend,
+        /// Notified once the fast step has seen the slow sibling start `Exec`.
+        slow_started_seen: Arc<Notify>,
+        /// Releases the paused slow sibling (`notify_waiters`).
+        release: Arc<Notify>,
     }
 
-    #[derive(Debug, Clone)]
-    struct FailFastBackend {
-        started: Arc<watch::Sender<bool>>,
-        release: Arc<watch::Sender<bool>>,
-        cancelled: Arc<AtomicBool>,
-        completed: Arc<AtomicBool>,
-    }
-
-    struct Handle {
-        id: SandboxId,
-        ports: BTreeMap<u32, tokio::sync::Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>>,
-        task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    }
-    impl std::fmt::Debug for Handle {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("Handle")
-                .field("id", &self.id)
-                .finish_non_exhaustive()
-        }
-    }
-    #[async_trait]
-    impl SandboxHandle for Handle {
-        fn id(&self) -> &SandboxId {
-            &self.id
-        }
-        fn pid(&self) -> Option<u32> {
-            None
-        }
-        async fn accept_port(&self, port: u32) -> Result<Box<dyn AsyncStream>, VmmError> {
-            self.ports
-                .get(&port)
-                .ok_or_else(|| VmmError::invalid_input("port"))?
-                .lock()
-                .await
-                .recv()
-                .await
-                .ok_or_else(|| VmmError::backend("closed"))
-        }
-        async fn stop(&self, grace: Duration) -> Result<VmmExitStatus, VmmError> {
-            if let Some(t) = self.task.lock().await.take() {
-                let _ = tokio::time::timeout(grace, t).await;
-            }
-            Ok(VmmExitStatus {
-                exit_code: Some(0),
-                signal: None,
-                oom_killed: false,
-            })
-        }
-        async fn destroy(&self) -> Result<(), VmmError> {
-            if let Some(t) = self.task.lock().await.take() {
-                t.abort();
-            }
-            Ok(())
-        }
-    }
-
-    #[async_trait]
-    impl SandboxBackend for FailFastBackend {
-        fn name(&self) -> &'static str {
-            "failfast-fake"
-        }
-        #[expect(
-            clippy::too_many_lines,
-            reason = "test sandbox implementing 5-port CBOR handshake for fail_fast verification"
-        )]
-        async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
-            let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-            let (logs_tx, logs_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-            let (xfer_tx, xfer_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-            let mut ports = BTreeMap::new();
-            ports.insert(PORT_CONTROL, tokio::sync::Mutex::new(ctrl_rx));
-            ports.insert(PORT_LOGS, tokio::sync::Mutex::new(logs_rx));
-            ports.insert(PORT_TRANSFER, tokio::sync::Mutex::new(xfer_rx));
-
-            let is_slow = spec.agent_name == "slow-sibling";
-            let me = self.clone();
-            let task = tokio::spawn(async move {
-                let (h_ctrl, mut g_ctrl) = tokio::io::duplex(64 * 1024);
-                let _ = ctrl_tx.send(Box::new(h_ctrl));
-                let _ = write_frame_limited_async(
-                    &mut g_ctrl,
-                    &GuestControlMsg::Ready {
-                        protocol_version: PROTOCOL_VERSION,
-                        uptime_ms: 1,
-                    },
-                    MAX_CONTROL_FRAME_LEN,
-                )
-                .await;
-                while let Ok(msg) = read_frame_limited_async::<_, HostControlMsg>(
-                    &mut g_ctrl,
-                    MAX_CONTROL_FRAME_LEN,
-                )
-                .await
-                {
-                    match msg {
-                        HostControlMsg::Prepare { .. } => {
-                            let _ = write_frame_limited_async(
-                                &mut g_ctrl,
-                                &GuestControlMsg::Prepared { proxy_port: None },
-                                MAX_CONTROL_FRAME_LEN,
-                            )
-                            .await;
-                        }
-                        HostControlMsg::Stage { .. } => {
-                            let (hx, mut gx) = tokio::io::duplex(64 * 1024);
-                            let _ = xfer_tx.send(Box::new(hx));
-                            while let Ok(t) = read_frame_limited_async::<_, TransferMsg>(
-                                &mut gx,
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
+    fn fail_fast_sandbox() -> FailFastSandbox {
+        let started = Arc::new(Notify::new());
+        let slow_started_seen = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let fake = FakeSandboxBackend::new(FakeGuestScenario::default());
+        fake.set_agent_scenario(
+            "slow-sibling",
+            FakeGuestScenario {
+                output_json: Some(br#"{"ok":true}"#.to_vec()),
+                hold_gate: Some(Arc::clone(&release)),
+                on_exec_started: Some(Arc::clone(&started)),
+                ..FakeGuestScenario::default()
+            },
+        );
+        let seen = Arc::clone(&slow_started_seen);
+        fake.set_agent_scenario(
+            "fast-fail",
+            FakeGuestScenario {
+                async_handler: Some(Arc::new(move |_ctx| {
+                    let started = Arc::clone(&started);
+                    let seen = Arc::clone(&seen);
+                    Box::pin(async move {
+                        // Fail only after the slow sibling started Exec.
+                        if tokio::time::timeout(Duration::from_secs(3), started.notified())
                             .await
-                            {
-                                if matches!(t, TransferMsg::TransferDone { .. }) {
-                                    break;
-                                }
-                            }
-                            let _ = write_frame_limited_async(
-                                &mut g_ctrl,
-                                &GuestControlMsg::Staged,
-                                MAX_CONTROL_FRAME_LEN,
-                            )
-                            .await;
+                            .is_ok()
+                        {
+                            seen.notify_one();
                         }
-                        HostControlMsg::Exec { .. } => {
-                            let (hl, gl) = tokio::io::duplex(64 * 1024);
-                            let _ = logs_tx.send(Box::new(hl));
-                            if is_slow {
-                                me.started.send_replace(true);
-                                tokio::select! {
-                                    () = wait_open(&me.release) => {
-                                        drop(gl);
-                                        me.completed.store(true, Ordering::SeqCst);
-                                        let _ = write_frame_limited_async(
-                                            &mut g_ctrl,
-                                            &GuestControlMsg::Exited { exit_code: Some(0), signal: None },
-                                            MAX_CONTROL_FRAME_LEN,
-                                        ).await;
-                                    }
-                                    frame = read_frame_limited_async::<_, HostControlMsg>(&mut g_ctrl, MAX_CONTROL_FRAME_LEN) => {
-                                        if matches!(frame, Ok(HostControlMsg::Cancel { .. })) {
-                                            me.cancelled.store(true, Ordering::SeqCst);
-                                        }
-                                        drop(gl);
-                                        let _ = write_frame_limited_async(
-                                            &mut g_ctrl,
-                                            &GuestControlMsg::Exited { exit_code: None, signal: Some(15) },
-                                            MAX_CONTROL_FRAME_LEN,
-                                        ).await;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                // Wait until slow sibling has started Exec, then fail immediately.
-                                let _ = tokio::time::timeout(
-                                    Duration::from_secs(3),
-                                    wait_open(&me.started),
-                                )
-                                .await;
-                                drop(gl);
-                                let _ = write_frame_limited_async(
-                                    &mut g_ctrl,
-                                    &GuestControlMsg::Exited {
-                                        exit_code: Some(1),
-                                        signal: None,
-                                    },
-                                    MAX_CONTROL_FRAME_LEN,
-                                )
-                                .await;
-                            }
+                        FakeGuestScenario {
+                            exit_code: Some(1),
+                            ..FakeGuestScenario::default()
                         }
-                        HostControlMsg::Harvest { .. } => {
-                            let (hx, mut gx) = tokio::io::duplex(64 * 1024);
-                            let _ = xfer_tx.send(Box::new(hx));
-                            let bytes = br#"{"ok":true}"#;
-                            let _ = write_frame_limited_async(
-                                &mut gx,
-                                &TransferMsg::HarvestFileStart {
-                                    path: "output.json".to_owned(),
-                                    size_bytes: bytes.len() as u64,
-                                },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            let _ = write_frame_limited_async(
-                                &mut gx,
-                                &TransferMsg::Chunk {
-                                    data: bytes.to_vec(),
-                                },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            let _ = write_frame_limited_async(
-                                &mut gx,
-                                &TransferMsg::FileEnd {
-                                    sha256: hex::encode(Sha256::digest(bytes)),
-                                },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            let _ = write_frame_limited_async(
-                                &mut gx,
-                                &TransferMsg::TransferDone {
-                                    file_count: 1,
-                                    total_bytes: bytes.len() as u64,
-                                },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            drop(gx);
-                            let _ = write_frame_limited_async(
-                                &mut g_ctrl,
-                                &GuestControlMsg::Harvested {
-                                    partial: false,
-                                    file_count: 1,
-                                    total_bytes: bytes.len() as u64,
-                                },
-                                MAX_CONTROL_FRAME_LEN,
-                            )
-                            .await;
-                        }
-                        HostControlMsg::Cancel { .. } => {
-                            me.cancelled.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                        HostControlMsg::Shutdown => break,
-                    }
-                }
-            });
-            Ok(Box::new(Handle {
-                id: spec.sandbox_id,
-                ports,
-                task: tokio::sync::Mutex::new(Some(task)),
-            }))
-        }
-        async fn reap_orphans(&self, _runtime_dir: &Path) -> Result<u32, VmmError> {
-            Ok(0)
+                    })
+                })),
+                ..FakeGuestScenario::default()
+            },
+        );
+        FailFastSandbox {
+            fake,
+            slow_started_seen,
+            release,
         }
     }
 
@@ -744,12 +545,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
-    let backend = Arc::new(FailFastBackend {
-        started: Arc::new(watch::Sender::new(false)),
-        release: Arc::new(watch::Sender::new(false)),
-        cancelled: Arc::new(AtomicBool::new(false)),
-        completed: Arc::new(AtomicBool::new(false)),
-    });
+    let backend = fail_fast_sandbox();
 
     let obj = json!({"type": "object"});
     let make_ff_bundle = |fail_fast: bool| ManifestBundle {
@@ -776,7 +572,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     let runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        Arc::new(backend.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes"),
     );
 
@@ -793,29 +589,30 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     assert_eq!(res_ff.flow_run.status, FlowRunStatus::Failed);
     assert_eq!(res_ff.flow_run.failure_class, Some(FailureClass::Agent));
     assert_eq!(res_ff.flow_run.failure_code, Some(FailureCode::NonZeroExit));
-    assert!(backend.cancelled.load(Ordering::SeqCst));
-    assert!(!backend.completed.load(Ordering::SeqCst));
+    assert!(backend.fake.cancel_count() > 0);
+    // The release gate is never opened here, so the slow sibling cannot have completed.
+    let slow_ff = res_ff
+        .invocations
+        .iter()
+        .find(|i| i.step_id == "slow")
+        .unwrap();
+    assert_eq!(slow_ff.status, InvocationStatus::Cancelled);
 
     // 2. fail_fast = false -> slow sibling is NOT cancelled and finishes when released.
-    let backend2 = Arc::new(FailFastBackend {
-        started: Arc::new(watch::Sender::new(false)),
-        release: Arc::new(watch::Sender::new(false)),
-        cancelled: Arc::new(AtomicBool::new(false)),
-        completed: Arc::new(AtomicBool::new(false)),
-    });
+    let backend2 = fail_fast_sandbox();
     let runner2 = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend2) as Arc<dyn SandboxBackend>,
+        Arc::new(backend2.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes2"),
     );
     let b_noff = make_ff_bundle(false);
     let d_noff = compute_bundle_digest(&b_noff).unwrap();
     let release_handle = Arc::clone(&backend2.release);
-    let started_handle = Arc::clone(&backend2.started);
+    let started_handle = Arc::clone(&backend2.slow_started_seen);
     let state_probe = Arc::clone(&state);
     tokio::spawn(async move {
-        wait_open(&started_handle).await;
+        started_handle.notified().await;
         // Release the slow sibling only after the fast step is stored Failed, so the run proves
         // a sibling failure does not cancel it when fail_fast = false.
         loop {
@@ -840,7 +637,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        release_handle.send_replace(true);
+        release_handle.notify_waiters();
     });
     let res_noff = tokio::time::timeout(
         Duration::from_secs(10),
@@ -850,8 +647,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     .expect("fail_fast = false run must finish once the slow sibling is released")
     .unwrap();
     assert_eq!(res_noff.flow_run.status, FlowRunStatus::Failed);
-    assert!(!backend2.cancelled.load(Ordering::SeqCst));
-    assert!(backend2.completed.load(Ordering::SeqCst));
+    assert_eq!(backend2.fake.cancel_count(), 0);
     let slow_inv = res_noff
         .invocations
         .iter()

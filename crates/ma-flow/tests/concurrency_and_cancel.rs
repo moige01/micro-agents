@@ -1,53 +1,38 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use chrono::Utc;
 use ma_core::domain::{
     FailureClass, FailureCode, FlowRunStatus, InvocationStatus, ListFilter, TriggerEvent,
 };
-use ma_core::ids::{SandboxId, TriggerEventId};
+use ma_core::ids::TriggerEventId;
 use ma_core::manifest::{
     ActionApproval, AgentManifest, CliConfig, CliProfile, ConcurrencyConfig, ConcurrencyConflict,
     EgressPolicy, FlowManifest, FlowStep, ManifestBundle, OutputMode, ResourceLimits, StepKind,
     compute_bundle_digest,
 };
-use ma_core::traits::{
-    AsyncStream, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec, StateStore, VmmError,
-    VmmExitStatus,
-};
+use ma_core::traits::{ObjectStore, SandboxBackend, StateStore};
 use ma_flow::FlowRunner;
-use ma_proto::{
-    GuestControlMsg, HostControlMsg, MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN, MAX_TRANSFER_FRAME_LEN,
-    PORT_CONTROL, PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, TransferMsg,
-    read_frame_limited_async, write_frame_limited_async,
-};
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
+use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::{Barrier, Notify, mpsc};
+use tokio::sync::{Barrier, Notify};
 
-/// Deterministic in-process [`SandboxBackend`] speaking the exact 5-port CBOR protocol,
-/// pausing selected invocations mid-`Exec` until released or cancelled via `HostControlMsg::Cancel`.
-#[derive(Debug, Clone)]
-struct ControlledSandboxBackend {
-    mode: ControlMode,
+/// [`FakeSandboxBackend`] whose guests can pause mid-`Exec` until released or cancelled.
+struct ControlledSandbox {
+    fake: FakeSandboxBackend,
+    /// Notified when a paused guest starts `Exec`.
     started_notify: Arc<Notify>,
+    /// Releases every paused guest (`notify_waiters`).
     release_notify: Arc<Notify>,
-    cancel_received: Arc<AtomicBool>,
-    spawn_count: Arc<AtomicUsize>,
-    active_count: Arc<AtomicUsize>,
-    max_concurrent: Arc<AtomicUsize>,
-    barrier: Option<Arc<Barrier>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlMode {
-    /// Pause the first spawned sandbox mid-Exec until released or cancelled; subsequent sandboxes finish immediately.
+    /// Pause the first `Exec` until released or cancelled; later sandboxes finish immediately.
     PauseFirstOnly,
     /// Pause every sandbox mid-Exec until released or cancelled.
     PauseAll,
@@ -55,288 +40,58 @@ enum ControlMode {
     BarrierTwo,
 }
 
-impl ControlledSandboxBackend {
+/// Guest that exits `0` and harvests an `output.json` satisfying the worker's output schema.
+fn ok_scenario() -> FakeGuestScenario {
+    FakeGuestScenario {
+        output_json: Some(br#"{"ok":true}"#.to_vec()),
+        ..FakeGuestScenario::default()
+    }
+}
+
+impl ControlledSandbox {
     fn new(mode: ControlMode) -> Self {
-        Self {
-            mode,
-            started_notify: Arc::new(Notify::new()),
-            release_notify: Arc::new(Notify::new()),
-            cancel_received: Arc::new(AtomicBool::new(false)),
-            spawn_count: Arc::new(AtomicUsize::new(0)),
-            active_count: Arc::new(AtomicUsize::new(0)),
-            max_concurrent: Arc::new(AtomicUsize::new(0)),
-            barrier: (mode == ControlMode::BarrierTwo).then(|| Arc::new(Barrier::new(2))),
-        }
-    }
-}
-
-struct ControlledHandle {
-    id: SandboxId,
-    ports: BTreeMap<u32, tokio::sync::Mutex<mpsc::UnboundedReceiver<Box<dyn AsyncStream>>>>,
-    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
-
-impl std::fmt::Debug for ControlledHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ControlledHandle")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
-    }
-}
-
-#[async_trait]
-impl SandboxHandle for ControlledHandle {
-    fn id(&self) -> &SandboxId {
-        &self.id
-    }
-
-    fn pid(&self) -> Option<u32> {
-        None
-    }
-
-    async fn accept_port(&self, port: u32) -> Result<Box<dyn AsyncStream>, VmmError> {
-        let rx_mtx = self
-            .ports
-            .get(&port)
-            .ok_or_else(|| VmmError::invalid_input(format!("unsupported port {port}")))?;
-        rx_mtx
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| VmmError::backend(format!("port {port} closed")))
-    }
-
-    async fn stop(&self, grace: Duration) -> Result<VmmExitStatus, VmmError> {
-        if let Some(handle) = self.task.lock().await.take() {
-            let _ = tokio::time::timeout(grace, handle).await;
-        }
-        Ok(VmmExitStatus {
-            exit_code: Some(0),
-            signal: None,
-            oom_killed: false,
-        })
-    }
-
-    async fn destroy(&self) -> Result<(), VmmError> {
-        if let Some(handle) = self.task.lock().await.take() {
-            handle.abort();
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl SandboxBackend for ControlledSandboxBackend {
-    fn name(&self) -> &'static str {
-        "controlled-fake"
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "deterministic test sandbox speaking the full 5-port CBOR handshake with pause/cancel control"
-    )]
-    async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
-        let idx = self.spawn_count.fetch_add(1, Ordering::SeqCst);
-        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-        let (logs_tx, logs_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-        let (xfer_tx, xfer_rx) = mpsc::unbounded_channel::<Box<dyn AsyncStream>>();
-
-        let mut ports = BTreeMap::new();
-        ports.insert(PORT_CONTROL, tokio::sync::Mutex::new(ctrl_rx));
-        ports.insert(PORT_LOGS, tokio::sync::Mutex::new(logs_rx));
-        ports.insert(PORT_TRANSFER, tokio::sync::Mutex::new(xfer_rx));
-
-        let backend = self.clone();
-        let should_pause = match self.mode {
-            ControlMode::PauseFirstOnly => idx == 0,
-            ControlMode::PauseAll => true,
-            ControlMode::BarrierTwo => false,
+        let started_notify = Arc::new(Notify::new());
+        let release_notify = Arc::new(Notify::new());
+        let paused = FakeGuestScenario {
+            hold_gate: Some(Arc::clone(&release_notify)),
+            on_exec_started: Some(Arc::clone(&started_notify)),
+            ..ok_scenario()
         };
-
-        let task = tokio::spawn(async move {
-            let cur = backend.active_count.fetch_add(1, Ordering::SeqCst) + 1;
-            backend.max_concurrent.fetch_max(cur, Ordering::SeqCst);
-
-            let (host_ctrl, mut guest_ctrl) = tokio::io::duplex(64 * 1024);
-            if ctrl_tx.send(Box::new(host_ctrl)).is_err() {
-                backend.active_count.fetch_sub(1, Ordering::SeqCst);
-                return;
-            }
-            let _ = write_frame_limited_async(
-                &mut guest_ctrl,
-                &GuestControlMsg::Ready {
-                    protocol_version: PROTOCOL_VERSION,
-                    uptime_ms: 1,
-                },
-                MAX_CONTROL_FRAME_LEN,
-            )
-            .await;
-
-            loop {
-                let Ok(msg) = read_frame_limited_async::<_, HostControlMsg>(
-                    &mut guest_ctrl,
-                    MAX_CONTROL_FRAME_LEN,
-                )
-                .await
-                else {
-                    break;
-                };
-                match msg {
-                    HostControlMsg::Prepare { .. } => {
-                        let _ = write_frame_limited_async(
-                            &mut guest_ctrl,
-                            &GuestControlMsg::Prepared { proxy_port: None },
-                            MAX_CONTROL_FRAME_LEN,
-                        )
-                        .await;
-                    }
-                    HostControlMsg::Stage { .. } => {
-                        let (host_tx, mut guest_tx) = tokio::io::duplex(64 * 1024);
-                        if xfer_tx.send(Box::new(host_tx)).is_err() {
-                            break;
-                        }
-                        while let Ok(tmsg) = read_frame_limited_async::<_, TransferMsg>(
-                            &mut guest_tx,
-                            MAX_TRANSFER_FRAME_LEN,
-                        )
-                        .await
-                        {
-                            if matches!(tmsg, TransferMsg::TransferDone { .. }) {
-                                break;
-                            }
-                        }
-                        let _ = write_frame_limited_async(
-                            &mut guest_ctrl,
-                            &GuestControlMsg::Staged,
-                            MAX_CONTROL_FRAME_LEN,
-                        )
-                        .await;
-                    }
-                    HostControlMsg::Exec { .. } => {
-                        let (host_logs, guest_logs) = tokio::io::duplex(64 * 1024);
-                        if logs_tx.send(Box::new(host_logs)).is_err() {
-                            break;
-                        }
-                        if let Some(barrier) = &backend.barrier {
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(3), barrier.wait()).await;
-                        }
-                        if should_pause {
-                            backend.started_notify.notify_waiters();
-                            tokio::select! {
-                                () = backend.release_notify.notified() => {
-                                    drop(guest_logs);
-                                    let _ = write_frame_limited_async(
-                                        &mut guest_ctrl,
-                                        &GuestControlMsg::Exited { exit_code: Some(0), signal: None },
-                                        MAX_CONTROL_FRAME_LEN,
-                                    ).await;
-                                }
-                                frame = read_frame_limited_async::<_, HostControlMsg>(&mut guest_ctrl, MAX_CONTROL_FRAME_LEN) => {
-                                    if matches!(frame, Ok(HostControlMsg::Cancel { .. })) {
-                                        backend.cancel_received.store(true, Ordering::SeqCst);
-                                    }
-                                    drop(guest_logs);
-                                    let _ = write_frame_limited_async(
-                                        &mut guest_ctrl,
-                                        &GuestControlMsg::Exited { exit_code: None, signal: Some(15) },
-                                        MAX_CONTROL_FRAME_LEN,
-                                    ).await;
-                                    break;
-                                }
-                            }
+        let scenario = match mode {
+            ControlMode::PauseAll => paused,
+            ControlMode::PauseFirstOnly => {
+                let execs = AtomicUsize::new(0);
+                FakeGuestScenario {
+                    dynamic_handler: Some(Arc::new(move |_ctx| {
+                        if execs.fetch_add(1, Ordering::SeqCst) == 0 {
+                            paused.clone()
                         } else {
-                            drop(guest_logs);
-                            let _ = write_frame_limited_async(
-                                &mut guest_ctrl,
-                                &GuestControlMsg::Exited {
-                                    exit_code: Some(0),
-                                    signal: None,
-                                },
-                                MAX_CONTROL_FRAME_LEN,
-                            )
-                            .await;
+                            ok_scenario()
                         }
-                    }
-                    HostControlMsg::Harvest { include_output, .. } => {
-                        let (host_tx, mut guest_tx) = tokio::io::duplex(64 * 1024);
-                        if xfer_tx.send(Box::new(host_tx)).is_err() {
-                            break;
-                        }
-                        let mut file_count = 0;
-                        let mut total_bytes = 0;
-                        if include_output {
-                            let bytes = br#"{"ok":true}"#.to_vec();
-                            let sha = hex::encode(Sha256::digest(&bytes));
-                            let _ = write_frame_limited_async(
-                                &mut guest_tx,
-                                &TransferMsg::HarvestFileStart {
-                                    path: "output.json".to_owned(),
-                                    size_bytes: bytes.len() as u64,
-                                },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            for chunk in bytes.chunks(MAX_CHUNK_LEN) {
-                                let _ = write_frame_limited_async(
-                                    &mut guest_tx,
-                                    &TransferMsg::Chunk {
-                                        data: chunk.to_vec(),
-                                    },
-                                    MAX_TRANSFER_FRAME_LEN,
-                                )
-                                .await;
-                            }
-                            let _ = write_frame_limited_async(
-                                &mut guest_tx,
-                                &TransferMsg::FileEnd { sha256: sha },
-                                MAX_TRANSFER_FRAME_LEN,
-                            )
-                            .await;
-                            file_count = 1;
-                            total_bytes = bytes.len() as u64;
-                        }
-                        let _ = write_frame_limited_async(
-                            &mut guest_tx,
-                            &TransferMsg::TransferDone {
-                                file_count,
-                                total_bytes,
-                            },
-                            MAX_TRANSFER_FRAME_LEN,
-                        )
-                        .await;
-                        drop(guest_tx);
-                        let _ = write_frame_limited_async(
-                            &mut guest_ctrl,
-                            &GuestControlMsg::Harvested {
-                                partial: false,
-                                file_count,
-                                total_bytes,
-                            },
-                            MAX_CONTROL_FRAME_LEN,
-                        )
-                        .await;
-                    }
-                    HostControlMsg::Cancel { .. } => {
-                        backend.cancel_received.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    HostControlMsg::Shutdown => break,
+                    })),
+                    ..ok_scenario()
                 }
             }
-            backend.active_count.fetch_sub(1, Ordering::SeqCst);
-        });
-
-        Ok(Box::new(ControlledHandle {
-            id: spec.sandbox_id,
-            ports,
-            task: tokio::sync::Mutex::new(Some(task)),
-        }))
-    }
-
-    async fn reap_orphans(&self, _runtime_dir: &Path) -> Result<u32, VmmError> {
-        Ok(0)
+            ControlMode::BarrierTwo => {
+                let barrier = Arc::new(Barrier::new(2));
+                FakeGuestScenario {
+                    async_handler: Some(Arc::new(move |_ctx| {
+                        let barrier = Arc::clone(&barrier);
+                        Box::pin(async move {
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(3), barrier.wait()).await;
+                            ok_scenario()
+                        })
+                    })),
+                    ..ok_scenario()
+                }
+            }
+        };
+        Self {
+            fake: FakeSandboxBackend::new(scenario),
+            started_notify,
+            release_notify,
+        }
     }
 }
 
@@ -448,12 +203,12 @@ async fn cancel_in_progress_cancels_active_sandbox_and_waiting_approval_runs() {
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
-    let backend = Arc::new(ControlledSandboxBackend::new(ControlMode::PauseFirstOnly));
+    let backend = ControlledSandbox::new(ControlMode::PauseFirstOnly);
 
     let runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        Arc::new(backend.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes"),
     );
 
@@ -497,7 +252,7 @@ async fn cancel_in_progress_cancels_active_sandbox_and_waiting_approval_runs() {
         .unwrap();
 
     assert!(
-        backend.cancel_received.load(Ordering::SeqCst),
+        backend.fake.cancel_count() > 0,
         "active Sandbox must receive HostControlMsg::Cancel"
     );
     assert_eq!(run1_res.flow_run.status, FlowRunStatus::Cancelled);
@@ -554,12 +309,12 @@ async fn queue_concurrency_serializes_runs_in_same_group() {
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
-    let backend = Arc::new(ControlledSandboxBackend::new(ControlMode::PauseFirstOnly));
+    let backend = ControlledSandbox::new(ControlMode::PauseFirstOnly);
 
     let runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        Arc::new(backend.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes"),
     );
 
@@ -621,14 +376,14 @@ async fn queue_concurrency_serializes_runs_in_same_group() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(backend.spawn_count.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.fake.spawn_count(), 1);
 
     // Release Run 1 -> Run 1 finishes, then Run 2 acquires the group lock and succeeds.
     backend.release_notify.notify_waiters();
     let (res1, res2) = tokio::join!(t1, t2);
     assert_eq!(res1.unwrap().flow_run.status, FlowRunStatus::Succeeded);
     assert_eq!(res2.unwrap().flow_run.status, FlowRunStatus::Succeeded);
-    assert_eq!(backend.max_concurrent.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.fake.peak_live_sandboxes(), 1);
 }
 
 #[tokio::test]
@@ -636,12 +391,12 @@ async fn allow_concurrency_runs_overlapping_runs_in_parallel() {
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
-    let backend = Arc::new(ControlledSandboxBackend::new(ControlMode::BarrierTwo));
+    let backend = ControlledSandbox::new(ControlMode::BarrierTwo);
 
     let runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        Arc::new(backend.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes"),
     );
 
@@ -667,7 +422,7 @@ async fn allow_concurrency_runs_overlapping_runs_in_parallel() {
 
     assert_eq!(r1.unwrap().flow_run.status, FlowRunStatus::Succeeded);
     assert_eq!(r2.unwrap().flow_run.status, FlowRunStatus::Succeeded);
-    assert_eq!(backend.max_concurrent.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.fake.peak_live_sandboxes(), 2);
 }
 
 #[tokio::test]
@@ -675,12 +430,12 @@ async fn explicit_cancel_flow_run_cascades_to_active_sandbox_with_user_cancelled
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
-    let backend = Arc::new(ControlledSandboxBackend::new(ControlMode::PauseAll));
+    let backend = ControlledSandbox::new(ControlMode::PauseAll);
 
     let runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
-        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        Arc::new(backend.fake.clone()) as Arc<dyn SandboxBackend>,
         tmp.path().join("sandboxes"),
     );
 
@@ -729,7 +484,7 @@ async fn explicit_cancel_flow_run_cascades_to_active_sandbox_with_user_cancelled
         .await
         .expect("run should abort promptly on explicit cancel")
         .unwrap();
-    assert!(backend.cancel_received.load(Ordering::SeqCst));
+    assert!(backend.fake.cancel_count() > 0);
     assert_eq!(res.flow_run.status, FlowRunStatus::Cancelled);
     assert_eq!(res.flow_run.failure_code, Some(FailureCode::UserCancelled));
 }

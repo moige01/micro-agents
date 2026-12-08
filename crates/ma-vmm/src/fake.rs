@@ -246,6 +246,9 @@ pub struct FakeSandboxBackend {
     spawn_count: Arc<AtomicUsize>,
     destroy_count: Arc<AtomicUsize>,
     reap_orphan_count: Arc<AtomicUsize>,
+    cancel_count: Arc<AtomicUsize>,
+    live_sandboxes: Arc<AtomicUsize>,
+    peak_live_sandboxes: Arc<AtomicUsize>,
 }
 
 impl FakeSandboxBackend {
@@ -260,6 +263,9 @@ impl FakeSandboxBackend {
             spawn_count: Arc::new(AtomicUsize::new(0)),
             destroy_count: Arc::new(AtomicUsize::new(0)),
             reap_orphan_count: Arc::new(AtomicUsize::new(0)),
+            cancel_count: Arc::new(AtomicUsize::new(0)),
+            live_sandboxes: Arc::new(AtomicUsize::new(0)),
+            peak_live_sandboxes: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -307,6 +313,21 @@ impl FakeSandboxBackend {
         self.destroy_count.load(Ordering::SeqCst)
     }
 
+    /// Returns total number of `HostControlMsg::Cancel` frames received across every Sandbox.
+    #[must_use]
+    pub fn cancel_count(&self) -> usize {
+        self.cancel_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns the highest number of fake guests that were alive at the same time.
+    ///
+    /// A guest is alive from a successful [`SandboxBackend::spawn`] until its guest task ends
+    /// (after `HostControlMsg::Shutdown`, a closed control stream, or `stop()`/`destroy()`).
+    #[must_use]
+    pub fn peak_live_sandboxes(&self) -> usize {
+        self.peak_live_sandboxes.load(Ordering::SeqCst)
+    }
+
     /// Configures a synthetic orphan count reported by the next [`SandboxBackend::reap_orphans`] call.
     pub fn set_reap_orphan_count(&self, count: usize) {
         self.reap_orphan_count.store(count, Ordering::SeqCst);
@@ -317,6 +338,23 @@ impl FakeSandboxBackend {
             return found.clone();
         }
         self.default_scenario.read().clone()
+    }
+}
+
+/// Decrements the live-guest counter when a fake guest task ends or is aborted.
+struct LiveGuest(Arc<AtomicUsize>);
+
+impl LiveGuest {
+    fn enter(live: &Arc<AtomicUsize>, peak: &AtomicUsize) -> Self {
+        let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for LiveGuest {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -377,6 +415,8 @@ impl SandboxBackend for FakeSandboxBackend {
         let oom_killed = Arc::new(AtomicBool::new(false));
         let oom_flag = Arc::clone(&oom_killed);
         let destroy_count = Arc::clone(&self.destroy_count);
+        let cancel_count = Arc::clone(&self.cancel_count);
+        let live = LiveGuest::enter(&self.live_sandboxes, &self.peak_live_sandboxes);
 
         let channels = PortChannels {
             control: control_tx,
@@ -387,7 +427,16 @@ impl SandboxBackend for FakeSandboxBackend {
         };
 
         let guest_task = tokio::spawn(async move {
-            run_fake_guest(spec, scenario, channels, staged_history, oom_flag).await;
+            let _live = live;
+            run_fake_guest(
+                spec,
+                scenario,
+                channels,
+                staged_history,
+                oom_flag,
+                cancel_count,
+            )
+            .await;
         });
 
         Ok(Box::new(FakeSandboxHandle {
@@ -477,6 +526,7 @@ async fn run_fake_guest(
     channels: PortChannels,
     staged_history: StagedHistory,
     oom_flag: Arc<AtomicBool>,
+    cancel_count: Arc<AtomicUsize>,
 ) {
     let egress_tx = channels.egress;
     let consult_tx = channels.consult;
@@ -568,6 +618,7 @@ async fn run_fake_guest(
                 &channels.logs,
                 &mut guest_ctrl,
                 &oom_flag,
+                &cancel_count,
             )
             .await
             .is_ok(),
@@ -586,6 +637,7 @@ async fn run_fake_guest(
                 .await
             }
             HostControlMsg::Cancel { .. } => {
+                cancel_count.fetch_add(1, Ordering::SeqCst);
                 if active_scenario.ignore_cancel_until_kill {
                     std::future::pending::<()>().await;
                 }
@@ -699,6 +751,7 @@ async fn handle_fake_exec(
     logs_tx: &mpsc::UnboundedSender<Box<dyn AsyncStream>>,
     guest_ctrl: &mut tokio::io::DuplexStream,
     oom_flag: &Arc<AtomicBool>,
+    cancel_count: &AtomicUsize,
 ) -> Result<(), ()> {
     // Open Port 5004 immediately before running async guest logic, mirroring Guest Supervisor PID 1.
     let (host_logs, mut guest_logs) = tokio::io::duplex(DUPLEX_BUF_BYTES);
@@ -786,7 +839,13 @@ async fn handle_fake_exec(
     }
 
     if !active_scenario.exec_delay.is_zero() || active_scenario.hold_gate.is_some() {
-        let cancelled = wait_during_exec(active_scenario, gate_wait.as_mut(), guest_ctrl).await?;
+        let cancelled = wait_during_exec(
+            active_scenario,
+            gate_wait.as_mut(),
+            guest_ctrl,
+            cancel_count,
+        )
+        .await?;
         if cancelled {
             return write_frame_limited_async(
                 &mut *guest_ctrl,
@@ -825,6 +884,7 @@ async fn wait_during_exec(
     scenario: &FakeGuestScenario,
     gate: Pin<&mut Option<Notified<'_>>>,
     guest_ctrl: &mut tokio::io::DuplexStream,
+    cancel_count: &AtomicUsize,
 ) -> Result<bool, ()> {
     let deadline = if scenario.exec_delay.is_zero() {
         None
@@ -882,6 +942,7 @@ async fn wait_during_exec(
             ctrl_res = read_frame_limited_async::<_, HostControlMsg>(&mut *guest_ctrl, MAX_CONTROL_FRAME_LEN) => {
                 match ctrl_res {
                     Ok(HostControlMsg::Cancel { .. }) => {
+                        cancel_count.fetch_add(1, Ordering::SeqCst);
                         if !scenario.ignore_cancel_until_kill {
                             return Ok(true);
                         }

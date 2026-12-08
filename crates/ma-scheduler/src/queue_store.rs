@@ -261,6 +261,33 @@ impl SchedulerQueueStore {
         })
     }
 
+    /// Runs `op` against this store on tokio's blocking pool, so async callers never wait for
+    /// SQLite (busy timeout, WAL checkpoint, slow disk) on a runtime worker thread.
+    ///
+    /// The connection mutex is taken only inside `op`, on the blocking thread. The operation runs
+    /// to completion even if the returned future is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from `op`, or a shutting-down [`SchedulerError`] if the runtime cancelled
+    /// the blocking task before it ran.
+    ///
+    /// # Panics
+    ///
+    /// Re-raises a panic from `op` on the calling task.
+    pub(crate) async fn run_blocking<T, F>(&self, op: F) -> Result<T, SchedulerError>
+    where
+        F: FnOnce(&Self) -> Result<T, SchedulerError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        match tokio::task::spawn_blocking(move || op(&store)).await {
+            Ok(res) => res,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(_cancelled) => Err(SchedulerError::shutting_down()),
+        }
+    }
+
     /// Atomically evaluates `concurrency.group` (`cancel_in_progress`) BEFORE checking
     /// `max_queue_depth`, persisting either `queued` or `rejected_capacity`.
     ///

@@ -1778,6 +1778,7 @@ dependencies = [
  "dashmap",
  "hex",
  "jsonschema",
+ "ma-consult",
  "ma-core",
  "ma-obs",
  "ma-proto",
@@ -1802,7 +1803,6 @@ dependencies = [
 name = "ma-consult-bin"
 version = "0.2.1"
 dependencies = [
- "chrono",
  "clap",
  "hex",
  "humantime",
@@ -1810,7 +1810,6 @@ dependencies = [
  "ma-consult",
  "ma-core",
  "ma-proto",
- "ma-store",
  "ma-vmm",
  "ma-workspace",
  "serde",

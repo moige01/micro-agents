@@ -1,16 +1,15 @@
+#[path = "common/mock_vcs.rs"]
+mod mock_vcs;
 #[path = "common/webhook_sig.rs"]
 mod webhook_sig;
 
+use mock_vcs::{MockVcsState, spawn_mock_vcs_server};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use webhook_sig::sign_hmac;
 
-use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use ma_cli::cli::context::CliExitCode;
 use ma_cli::cli::run_cli_with_exit;
 use ma_cli::server::start_daemon_with_connectors;
@@ -27,73 +26,6 @@ use ma_store::{BundleStore, LocalFsObjectStore};
 use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-
-#[derive(Default)]
-struct MockProviderState {
-    gh_reviews: Vec<Value>,
-    gl_notes: Vec<Value>,
-    gl_approvals: usize,
-}
-
-async fn spawn_mock_providers(state: Arc<Mutex<MockProviderState>>) -> String {
-    async fn gh_list(State(state): State<Arc<Mutex<MockProviderState>>>) -> Json<Value> {
-        Json(Value::Array(state.lock().unwrap().gh_reviews.clone()))
-    }
-    async fn gh_post(
-        State(state): State<Arc<Mutex<MockProviderState>>>,
-        Json(body): Json<Value>,
-    ) -> Response {
-        let mut g = state.lock().unwrap();
-        let rec = json!({
-            "id": g.gh_reviews.len() + 1,
-            "body": body.get("body").cloned().unwrap_or(json!("")),
-            "event": body.get("event").cloned().unwrap_or(json!("COMMENT"))
-        });
-        g.gh_reviews.push(rec.clone());
-        (StatusCode::OK, Json(rec)).into_response()
-    }
-    async fn gl_list(State(state): State<Arc<Mutex<MockProviderState>>>) -> Json<Value> {
-        Json(Value::Array(state.lock().unwrap().gl_notes.clone()))
-    }
-    async fn gl_post(
-        State(state): State<Arc<Mutex<MockProviderState>>>,
-        Json(body): Json<Value>,
-    ) -> Response {
-        let mut g = state.lock().unwrap();
-        let rec = json!({
-            "id": g.gl_notes.len() + 1,
-            "body": body.get("body").cloned().unwrap_or(json!(""))
-        });
-        g.gl_notes.push(rec.clone());
-        (StatusCode::CREATED, Json(rec)).into_response()
-    }
-    async fn gl_approve(State(state): State<Arc<Mutex<MockProviderState>>>) -> Response {
-        state.lock().unwrap().gl_approvals += 1;
-        (StatusCode::CREATED, Json(json!({ "approved": true }))).into_response()
-    }
-
-    let app = Router::new()
-        .route(
-            "/repos/{owner}/{repo}/pulls/{pr}/reviews",
-            get(gh_list).post(gh_post),
-        )
-        .route(
-            "/projects/{project}/merge_requests/{iid}/notes",
-            get(gl_list).post(gl_post),
-        )
-        .route(
-            "/projects/{project}/merge_requests/{iid}/approve",
-            post(gl_approve),
-        )
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
 
 #[expect(
     clippy::too_many_lines,
@@ -354,8 +286,8 @@ async fn daemon_webhook_actions_approve_reject_resubmit_and_409_on_supersede_e2e
         .await
         .unwrap();
 
-    let mock_state = Arc::new(Mutex::new(MockProviderState::default()));
-    let mock_url = spawn_mock_providers(Arc::clone(&mock_state)).await;
+    let mock_state = Arc::new(Mutex::new(MockVcsState::default()));
+    let mock_url = spawn_mock_vcs_server(Arc::clone(&mock_state)).await;
     let mut registry = ConnectorRegistry::new();
     registry.register(Arc::new(
         GithubConnector::new().with_api_base_url(&mock_url),

@@ -58,7 +58,7 @@ Ask the user for any missing details in one concise batch (omit questions the us
    - How downstream steps or Actions consume `steps.<id>.output.*` (if multi-step).
 5. **Secrets & Egress**:
    - Logical secret slots needed by each agent (e.g., `llm_api_key` -> env var `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) and any trigger/workspace/action credentials (webhook HMAC/token, GitHub App, GitLab PAT).
-   - Backing `runtime.toml` `[credentials.<profile>]` type (`static_header`, `hmac_secret`, `static_token`, `github_app`, `gitlab_token`), secret store provider (`encrypted_file` default or `env_file`), and any extra `egress.allow` domains (default `[]` = Credential Profile hosts only).
+   - Backing `runtime.toml` `[credentials.<profile>]` type (`static_header`, `hmac_secret`, `static_token`, `github_app`, `gitlab_token`), secret store provider (`encrypted_file` default or `env_file`), and any extra `egress.allow` hosts (default `[]` = Credential Profile hosts only; a bare host allows `443` only, other ports need `host:port`).
 
 **Done when:** Purpose/triggers/flow steps, image/CLI, input schema + CEL mapping, output schema, and secrets/credential profiles are all explicitly confirmed.
 
@@ -112,7 +112,7 @@ Enforce all static invariants while writing:
     -Validate
   ```
 
-  Append `-Dev` only when the user explicitly opted into an unpinned dev image tag in Step 3.
+  Append `-Dev` only for a **dev bundle**: one with an unpinned dev image tag the user accepted in Step 3, or a `local_path` workspace (strict validation rejects it with `local_path_workspace_not_allowed`).
 
 - **Linux or macOS**:
   Run validation directly:
@@ -121,7 +121,7 @@ Enforce all static invariants while writing:
   micro-agents --config "<bundle-dir>/runtime.toml" validate "<bundle-dir>"
   ```
 
-  Append `--dev` only when the user explicitly opted into an unpinned dev image tag.
+  Append `--dev` only for a dev bundle (see above).
 
 - **Windows without `ma-sandbox`** (user declined in Step 1):
   Validate locally if `micro-agents` is available, or verify every field manually against [`references/manifest-schemas.md`](./references/manifest-schemas.md) and note that full Linux runtime validation awaits `ma-sandbox`.
@@ -139,5 +139,5 @@ Report concisely to the user:
 3. Validation result (`micro-agents validate` strict vs `--dev`).
 4. Exact next commands to populate secrets and run the workflow:
    - One `micro-agents --config <runtime.toml> secrets set <secret_name> --from-env <ENV_VAR>` command per secret referenced in `[credentials.*]` (prefixed with `wsl -d ma-sandbox --` on Windows).
-   - Dev run command: `micro-agents --config <runtime.toml> dev --manifests <bundle-dir> --backend firecracker` (or `--backend fake` for dry-run testing).
-   - Manual run / trigger command: `micro-agents run <flow-name> --input '{...}'` or `micro-agents trigger <trigger-name> --payload '{...}'`.
+   - Dev run command: `micro-agents --config <runtime.toml> dev --manifests <bundle-dir> --backend firecracker` (or `--backend fake` for dry-run testing). A dev bundle runs only this way.
+   - Manual run / trigger command (strict bundles): `micro-agents run <flow-name> --input '{...}'` or `micro-agents trigger <trigger-name> --payload '{...}'`.

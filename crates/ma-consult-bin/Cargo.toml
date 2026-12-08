@@ -24,10 +24,8 @@ sha2.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
-ma-consult.workspace = true
+ma-consult = { workspace = true, features = ["test-util"] }
 ma-core.workspace = true
-ma-store.workspace = true
 ma-vmm.workspace = true
 ma-workspace.workspace = true
 tempfile.workspace = true

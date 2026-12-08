@@ -3,7 +3,6 @@
     reason = "end-to-end consultation guardrail test scenarios"
 )]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -12,23 +11,19 @@ use async_trait::async_trait;
 use ma_consult::executor::{CalleeExecutor, CalleeLaunchRequest, CalleeOutcome};
 use ma_consult::policy::EffectiveConsultationPolicy;
 use ma_consult::router::{CallerContext, ConsultationRouter};
-use ma_core::domain::{FlowRunRecord, FlowRunStatus};
-use ma_core::ids::{BundleDigest, FlowRunId, InvocationId};
+use ma_consult::test_util::{
+    ResolvedFlow, TestStores, agent, binding, default_limits, pr_review_flow, rpc, seed_flow_run,
+    temp_stores,
+};
+use ma_core::ids::InvocationId;
 use ma_core::manifest::{
-    AgentConsultDecl, AgentManifest, CliConfig, CliProfile, ConsultationLimits, EgressPolicy,
-    FlowConsultationBinding, FlowManifest, FlowStep, InheritWorkspace, MANIFEST_SCHEMA_VERSION,
-    ManifestBundle, OutputMode, ResourceLimits, StepKind,
+    AgentConsultDecl, AgentManifest, CliConfig, ConsultationLimits, FlowConsultationBinding,
+    FlowManifest, OutputMode,
 };
-use ma_core::traits::{ObjectStore, StateStore};
-use ma_proto::{
-    ConsultRequest, ConsultResponse, MAX_CONSULT_FRAME_LEN, read_frame_limited_async,
-    write_frame_limited_async,
-};
-use ma_store::{LocalFsObjectStore, SqliteStateStore};
+use ma_proto::{ConsultRequest, ConsultResponse, MAX_CONSULT_FRAME_LEN, read_frame_limited_async};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 
 struct RecordingExecutor {
     calls: AtomicUsize,
@@ -102,191 +97,70 @@ impl CalleeExecutor for RecordingExecutor {
 }
 
 fn make_agent(name: &str, consults: Vec<AgentConsultDecl>, input_schema: Value) -> AgentManifest {
+    let base = agent(name);
     AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: name.to_owned(),
-        version: "1.0.0".to_owned(),
         description: format!("{name} specialist"),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "2".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 1,
-            memory_mib: 512,
-            scratch_disk_mib: 512,
-        },
-        timeout: Duration::from_secs(120),
         cli: CliConfig {
-            profile: CliProfile::Claude,
             output_mode: OutputMode::StdoutJson,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
+            ..base.cli.clone()
         },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
         consults,
         input_schema,
-        output_schema: json!({ "type": "object" }),
-        prompt_template: "Run".to_owned(),
+        ..base
     }
 }
 
 fn make_flow(
     limits: ConsultationLimits,
-    allow_consult: Vec<String>,
-    sheriff_modes: Vec<String>,
+    allow_consult: &[&str],
+    sheriff_modes: &[&str],
 ) -> FlowManifest {
-    let mut consultations = BTreeMap::new();
-    consultations.insert(
-        "sheriff".to_owned(),
-        FlowConsultationBinding {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: sheriff_modes,
-            inherit_workspace: InheritWorkspace::None,
-            timeout: Some(Duration::from_secs(90)),
-            retries: 0,
-            secrets: BTreeMap::new(),
-            egress: None,
-        },
-    );
-    consultations.insert(
-        "code-reviewer".to_owned(),
-        FlowConsultationBinding {
-            agent: "code-reviewer@^1.0".to_owned(),
-            modes: vec!["sync".to_owned()],
-            inherit_workspace: InheritWorkspace::None,
-            timeout: Some(Duration::from_secs(90)),
-            retries: 0,
-            secrets: BTreeMap::new(),
-            egress: None,
-        },
-    );
-
+    let binding_90s = |agent_ref: &str, modes: &[&str]| FlowConsultationBinding {
+        timeout: Some(Duration::from_secs(90)),
+        ..binding(agent_ref, modes)
+    };
     FlowManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "pr-review".to_owned(),
-        triggers: Vec::new(),
-        concurrency: None,
-        fail_fast: true,
         consultation_limits: Some(limits),
-        consultations,
-        steps: vec![FlowStep {
-            id: "review".to_owned(),
-            kind: StepKind::Invocation,
-            depends_on: Vec::new(),
-            when: None,
-            agent: Some("code-reviewer@^1.0".to_owned()),
-            retries: None,
+        ..pr_review_flow(
+            [
+                (
+                    "sheriff".to_owned(),
+                    binding_90s("sheriff@^1.0", sheriff_modes),
+                ),
+                (
+                    "code-reviewer".to_owned(),
+                    binding_90s("code-reviewer@^1.0", &["sync"]),
+                ),
+            ]
+            .into(),
             allow_consult,
-            secrets: BTreeMap::new(),
-            workspace: None,
-            inputs: BTreeMap::new(),
-            connector: None,
-            capability: None,
-            credential_by_connector: BTreeMap::new(),
-            credential: None,
-            approval: None,
-            target: BTreeMap::new(),
-            params: BTreeMap::new(),
-        }],
+        )
     }
-}
-
-fn setup_stores() -> (tempfile::TempDir, Arc<dyn StateStore>, Arc<dyn ObjectStore>) {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    (dir, state, objects)
-}
-
-async fn seed_flow_run(state: &dyn StateStore) -> FlowRunId {
-    let run_id = FlowRunId::new();
-    let now = chrono::Utc::now();
-    state
-        .insert_flow_run(FlowRunRecord {
-            id: run_id.clone(),
-            flow_name: "pr-review".to_owned(),
-            bundle_digest: BundleDigest::from_hex("a".repeat(64)).unwrap(),
-            trigger_event_id: None,
-            status: FlowRunStatus::Running,
-            concurrency_key: None,
-            input_json: json!({}),
-            output_json: None,
-            failure_class: None,
-            failure_code: None,
-            error_message: None,
-            trace_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            created_at: now,
-            started_at: Some(now),
-            finished_at: None,
-        })
-        .await
-        .unwrap();
-    run_id
-}
-
-async fn rpc(
-    router: &ConsultationRouter,
-    caller: CallerContext,
-    req: &ConsultRequest,
-) -> ConsultResponse {
-    let (mut client, server) = tokio::io::duplex(64 * 1024);
-    let router_clone = router.clone();
-    let handle = tokio::spawn(async move {
-        router_clone.handle_stream(caller, Box::new(server)).await;
-    });
-    write_frame_limited_async(&mut client, req, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    let resp: ConsultResponse = read_frame_limited_async(&mut client, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    handle.await.unwrap();
-    resp
 }
 
 #[tokio::test]
 async fn immediately_rejects_port_5003_stream_when_zero_targets_authorized() {
-    let (_dir, state, objects) = setup_stores();
+    let TestStores {
+        dir: _dir,
+        state,
+        objects,
+    } = temp_stores();
     let flow_run_id = seed_flow_run(state.as_ref()).await;
     let exec = Arc::new(RecordingExecutor::new());
     let router = ConsultationRouter::new(state, objects, exec);
 
-    let flow = Arc::new(make_flow(
-        ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 10,
-            max_concurrent_per_invocation: 4,
-            max_per_flow_run: 25,
-        },
-        Vec::new(),
-        vec!["sync".to_owned()],
-    ));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![
+    let resolved = ResolvedFlow::new(
+        vec![
             make_agent("code-reviewer", Vec::new(), json!({"type": "object"})),
             make_agent("sheriff", Vec::new(), json!({"type": "object"})),
         ],
-        flows: vec![(*flow).clone()],
-    });
-
+        make_flow(default_limits(), &[], &["sync"]),
+    );
     let caller = CallerContext {
-        flow_run_id,
-        invocation_id: InvocationId::new(),
-        attempt: 1,
         agent_name: "sheriff".to_owned(),
         call_chain: vec!["sheriff".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
         policy: EffectiveConsultationPolicy::empty(),
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
+        ..resolved.caller(flow_run_id, InvocationId::new())
     };
 
     let (mut client, server) = tokio::io::duplex(4096);
@@ -301,7 +175,11 @@ async fn immediately_rejects_port_5003_stream_when_zero_targets_authorized() {
 
 #[tokio::test]
 async fn enforces_allowlist_mode_schema_cycle_depth_and_timeout_clamping() {
-    let (_dir, state, objects) = setup_stores();
+    let TestStores {
+        dir: _dir,
+        state,
+        objects,
+    } = temp_stores();
     let flow_run_id = seed_flow_run(state.as_ref()).await;
     let exec = Arc::new(RecordingExecutor::new());
     let router =
@@ -333,38 +211,13 @@ async fn enforces_allowlist_mode_schema_cycle_depth_and_timeout_clamping() {
             }
         }),
     );
-    let flow = Arc::new(make_flow(
-        ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 10,
-            max_concurrent_per_invocation: 4,
-            max_per_flow_run: 25,
-        },
-        vec!["sheriff".to_owned(), "code-reviewer".to_owned()],
-        vec!["sync".to_owned()],
-    ));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer, sheriff],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-
+    let resolved = ResolvedFlow::new(
+        vec![reviewer, sheriff],
+        make_flow(default_limits(), &["sheriff", "code-reviewer"], &["sync"]),
+    );
     let base_caller = CallerContext {
-        flow_run_id,
-        invocation_id: InvocationId::new(),
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
         deadline: Instant::now() + Duration::from_secs(40),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy,
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
+        ..resolved.caller(flow_run_id, InvocationId::new())
     };
 
     // 1. ListTargets returns sheriff & code-reviewer schemas.
@@ -511,7 +364,11 @@ async fn enforces_allowlist_mode_schema_cycle_depth_and_timeout_clamping() {
 
 #[tokio::test]
 async fn enforces_invocation_concurrency_flow_budgets_and_idempotency_dedup() {
-    let (_dir, state, objects) = setup_stores();
+    let TestStores {
+        dir: _dir,
+        state,
+        objects,
+    } = temp_stores();
     let flow_run_id = seed_flow_run(state.as_ref()).await;
     let gate = Arc::new(Notify::new());
     let started = Arc::new(Notify::new());
@@ -531,39 +388,17 @@ async fn enforces_invocation_concurrency_flow_budgets_and_idempotency_dedup() {
         json!({ "type": "object" }),
     );
     let sheriff = make_agent("sheriff", Vec::new(), json!({ "type": "object" }));
-    let flow = Arc::new(make_flow(
-        ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 2,
-            max_concurrent_per_invocation: 1,
-            max_per_flow_run: 3,
-        },
-        vec!["sheriff".to_owned()],
-        vec!["sync".to_owned()],
-    ));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer, sheriff],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-
-    let caller1 = CallerContext {
-        flow_run_id: flow_run_id.clone(),
-        invocation_id: InvocationId::new(),
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy: policy.clone(),
-        bundle: Arc::clone(&bundle),
-        flow: Arc::clone(&flow),
-        parent_cancel: CancellationToken::new(),
+    let limits = ConsultationLimits {
+        max_depth: 2,
+        max_per_invocation: 2,
+        max_concurrent_per_invocation: 1,
+        max_per_flow_run: 3,
     };
+    let resolved = ResolvedFlow::new(
+        vec![reviewer, sheriff],
+        make_flow(limits, &["sheriff"], &["sync"]),
+    );
+    let caller1 = resolved.caller(flow_run_id.clone(), InvocationId::new());
 
     // Start first call (held on gate) so concurrency == 1.
     let r1 = router.clone();

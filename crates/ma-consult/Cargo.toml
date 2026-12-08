@@ -7,6 +7,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Test-only fixtures (`ma_consult::test_util`): temporary stores, seeded runs, manifests, RPC helpers.
+test-util = ["dep:ma-store", "dep:tempfile"]
+
 [dependencies]
 ma-proto = { workspace = true, features = ["tokio"] }
 ma-core.workspace = true
@@ -30,11 +35,13 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+ma-store = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
-ma-store.workspace = true
+# Self dev-dependency: enables `test-util` (and its optional deps) for unit and integration tests.
+ma-consult = { path = ".", features = ["test-util"] }
 ma-vmm.workspace = true
-tempfile.workspace = true
 
 [lints]
 workspace = true

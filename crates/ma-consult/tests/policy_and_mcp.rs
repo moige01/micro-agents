@@ -5,37 +5,22 @@ use ma_consult::mcp_config::{
     GUEST_CONSULT_BIN_PATH, GUEST_MCP_CONFIG_PATH, build_mcp_runtime_config,
 };
 use ma_consult::policy::{ConsultMode, EffectiveConsultationPolicy};
+use ma_consult::test_util::{agent, binding, pr_review_flow};
 use ma_core::manifest::{
-    AgentConsultDecl, AgentManifest, CliConfig, CliProfile, ConsultationLimits, EgressPolicy,
-    FlowConsultationBinding, FlowManifest, FlowStep, InheritWorkspace, MANIFEST_SCHEMA_VERSION,
-    ManifestBundle, OutputMode, ResourceLimits, StepKind,
+    AgentConsultDecl, AgentManifest, CliConfig, CliProfile, EgressPolicy, FlowConsultationBinding,
+    FlowManifest, InheritWorkspace, ManifestBundle, OutputMode,
 };
 use serde_json::json;
 
 fn sheriff_agent() -> AgentManifest {
+    let base = agent("sheriff");
     AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "sheriff".to_owned(),
-        version: "1.0.0".to_owned(),
         description: "Performs focused security audits.".to_owned(),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "1".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 1,
-            memory_mib: 512,
-            scratch_disk_mib: 512,
-        },
         timeout: Duration::from_secs(180),
         cli: CliConfig {
-            profile: CliProfile::Claude,
             output_mode: OutputMode::StdoutJson,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
+            ..base.cli.clone()
         },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
-        consults: Vec::new(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
@@ -57,95 +42,34 @@ fn sheriff_agent() -> AgentManifest {
             }
         }),
         prompt_template: "Audit {{ input.concern }}".to_owned(),
+        ..base
     }
 }
 
 fn reviewer_agent(consults: Vec<AgentConsultDecl>) -> AgentManifest {
     AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "code-reviewer".to_owned(),
-        version: "1.0.0".to_owned(),
         description: "Reviews PR diffs.".to_owned(),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "1".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 2,
-            memory_mib: 1024,
-            scratch_disk_mib: 1024,
-        },
-        timeout: Duration::from_secs(600),
-        cli: CliConfig {
-            profile: CliProfile::Claude,
-            output_mode: OutputMode::File,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
-        },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
         consults,
-        input_schema: json!({ "type": "object" }),
-        output_schema: json!({ "type": "object" }),
-        prompt_template: "Review".to_owned(),
+        ..ma_consult::test_util::reviewer_agent(&[])
     }
 }
 
 fn sample_flow(
-    allow_consult: Vec<String>,
-    binding_modes: Vec<String>,
+    allow_consult: &[&str],
+    binding_modes: &[&str],
     binding_timeout: Option<Duration>,
 ) -> FlowManifest {
-    let mut consultations = BTreeMap::new();
-    let mut secrets = BTreeMap::new();
-    secrets.insert("llm_api_key".to_owned(), "anthropic-prod".to_owned());
-    consultations.insert(
-        "sheriff".to_owned(),
-        FlowConsultationBinding {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: binding_modes,
-            inherit_workspace: InheritWorkspace::ReadOnlyBase,
-            timeout: binding_timeout,
-            retries: 1,
-            secrets,
-            egress: Some(EgressPolicy {
-                allow: vec!["api.anthropic.com".to_owned()],
-            }),
-        },
-    );
-
-    FlowManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "pr-review".to_owned(),
-        triggers: Vec::new(),
-        concurrency: None,
-        fail_fast: true,
-        consultation_limits: Some(ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 10,
-            max_concurrent_per_invocation: 4,
-            max_per_flow_run: 25,
+    let sheriff = FlowConsultationBinding {
+        inherit_workspace: InheritWorkspace::ReadOnlyBase,
+        timeout: binding_timeout,
+        retries: 1,
+        secrets: BTreeMap::from([("llm_api_key".to_owned(), "anthropic-prod".to_owned())]),
+        egress: Some(EgressPolicy {
+            allow: vec!["api.anthropic.com".to_owned()],
         }),
-        consultations,
-        steps: vec![FlowStep {
-            id: "review".to_owned(),
-            kind: StepKind::Invocation,
-            depends_on: Vec::new(),
-            when: None,
-            agent: Some("code-reviewer@^1.0".to_owned()),
-            retries: None,
-            allow_consult,
-            secrets: BTreeMap::new(),
-            workspace: None,
-            inputs: BTreeMap::new(),
-            connector: None,
-            capability: None,
-            credential_by_connector: BTreeMap::new(),
-            credential: None,
-            approval: None,
-            target: BTreeMap::new(),
-            params: BTreeMap::new(),
-        }],
-    }
+        ..binding("sheriff@^1.0", binding_modes)
+    };
+    pr_review_flow([("sheriff".to_owned(), sheriff)].into(), allow_consult)
 }
 
 #[test]
@@ -155,11 +79,7 @@ fn computes_two_layer_intersection_and_binds_callee_settings() {
         modes: vec!["sync".to_owned(), "async".to_owned()],
     }]);
     let sheriff = sheriff_agent();
-    let flow = sample_flow(
-        vec!["sheriff".to_owned()],
-        vec!["sync".to_owned()],
-        Some(Duration::from_secs(120)),
-    );
+    let flow = sample_flow(&["sheriff"], &["sync"], Some(Duration::from_secs(120)));
     let bundle = ManifestBundle {
         triggers: Vec::new(),
         agents: vec![reviewer, sheriff],
@@ -204,7 +124,7 @@ fn enforces_default_deny_when_either_layer_omits_target_or_modes_disjoint() {
 
     // Case 1: Flow allows sheriff, but caller agent does NOT declare it.
     let reviewer_no_consults = reviewer_agent(Vec::new());
-    let flow_allows = sample_flow(vec!["sheriff".to_owned()], vec!["sync".to_owned()], None);
+    let flow_allows = sample_flow(&["sheriff"], &["sync"], None);
     let bundle1 = ManifestBundle {
         triggers: Vec::new(),
         agents: vec![reviewer_no_consults, sheriff.clone()],
@@ -223,7 +143,7 @@ fn enforces_default_deny_when_either_layer_omits_target_or_modes_disjoint() {
         agent: "sheriff@^1.0".to_owned(),
         modes: vec!["sync".to_owned()],
     }]);
-    let flow_denies = sample_flow(Vec::new(), vec!["sync".to_owned()], None);
+    let flow_denies = sample_flow(&[], &["sync"], None);
     let bundle2 = ManifestBundle {
         triggers: Vec::new(),
         agents: vec![reviewer_declares.clone(), sheriff.clone()],
@@ -238,7 +158,7 @@ fn enforces_default_deny_when_either_layer_omits_target_or_modes_disjoint() {
     assert!(policy2.is_empty());
 
     // Case 3: Disjoint modes (caller wants sync, flow only allows async).
-    let flow_async_only = sample_flow(vec!["sheriff".to_owned()], vec!["async".to_owned()], None);
+    let flow_async_only = sample_flow(&["sheriff"], &["async"], None);
     let bundle3 = ManifestBundle {
         triggers: Vec::new(),
         agents: vec![reviewer_declares, sheriff],
@@ -261,8 +181,8 @@ fn validates_callee_input_schema_and_clamps_timeouts() {
     }]);
     let sheriff = sheriff_agent(); // callee timeout = 180s
     let flow = sample_flow(
-        vec!["sheriff".to_owned()],
-        vec!["sync".to_owned()],
+        &["sheriff"],
+        &["sync"],
         Some(Duration::from_secs(120)), // binding timeout = 120s
     );
     let bundle = ManifestBundle {
@@ -336,7 +256,7 @@ fn mcp_config_builder_omits_when_zero_targets_and_emits_for_each_cli_profile() {
         modes: vec!["sync".to_owned()],
     }]);
     let sheriff = sheriff_agent();
-    let flow = sample_flow(vec!["sheriff".to_owned()], vec!["sync".to_owned()], None);
+    let flow = sample_flow(&["sheriff"], &["sync"], None);
     let bundle = ManifestBundle {
         triggers: Vec::new(),
         agents: vec![reviewer, sheriff],

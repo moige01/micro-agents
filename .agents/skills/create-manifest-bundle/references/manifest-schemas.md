@@ -15,7 +15,7 @@ Schema-exact reference derived from `crates/ma-core/src/manifest.rs`, `crates/ma
 | `webhook_credential` | string | optional | Credential Profile name in `runtime.toml` (for push webhooks). |
 | `poll_credential` | string | optional | Credential Profile name in `runtime.toml` (for polling). |
 | `poll_interval` | humantime string | optional | e.g. `"60s"`, `"5m"` (for `poll` / `push_or_poll`). |
-| `schedule` | string | optional | UTC 5-field cron expression (for `connector: cron`). |
+| `schedule` | string | cron only | UTC 5-field cron expression; required and parsed for `connector: cron` (`invalid_cron_schedule`). |
 | `repos` | `string[]` | optional | Repo allowlist / poller targets (globs supported, e.g. `"acme/*"`). |
 | `events` | `string[]` | optional | Accepted canonical event types (e.g. `vcs.pr.opened`, `http.webhook`, `cron.tick`). |
 
@@ -71,11 +71,11 @@ events:
 | `description` | string | optional | Human-readable summary. |
 | `image` | string | yes | Pinned `<repo>@sha256:<64-lowercase-hex>` in strict mode (`--dev` relaxes). |
 | `resources` | object | yes | `{ vcpus (>0), memory_mib (>0), scratch_disk_mib }`. |
-| `timeout` | humantime string | yes | Max execution time, e.g. `"5m"`, `"10m"`. |
+| `timeout` | humantime string | yes | Max execution time, e.g. `"5m"`, `"10m"`; greater than zero and at most `7d` (`invalid_timeout`). |
 | `cli` | object | yes | `{ profile, output_mode?, command?, args?, workdir? }`. |
 | `secrets` | map | optional | `<logical_slot>: { env: <ENV_VAR> }` receiving `ma_sec_*` Sentinel Token. |
 | `env` | map | optional | Static env vars (`Runtime > manifest > OCI`). |
-| `egress` | object | optional | `{ allow: [] }` (empty = Credential Profile hosts only). |
+| `egress` | object | optional | `{ allow: [] }` (empty = Credential Profile hosts only). See **Egress ports** below. |
 | `consults` | list | optional | `[{ agent: "name@^1.0", modes: [sync, async] }]`. |
 | `input_schema` | object | yes | JSON Schema Draft 2020-12 object validating `/run/input.json`. |
 | `output_schema` | object | yes | JSON Schema Draft 2020-12 object validating output JSON. |
@@ -83,6 +83,7 @@ events:
 
 - **`cli.profile`**: `claude` | `codex` | `opencode` | `custom`.
 - **`cli.output_mode`**: `file` (default; writes `/run/output.json`) | `stdout_json` (extracts structured JSON from stdout).
+- **Egress ports**: an `egress.allow` entry or Credential Profile `hosts` entry without a port permits TLS on `443` only. Spell any other port as `host:port` (e.g. `registry.example.com:8443`); plaintext HTTP needs an explicit `host:80`.
 
 ### Template
 
@@ -161,9 +162,9 @@ Common: `id` (unique), `kind` (`invocation` | `action`), `depends_on` (`string[]
 
 - **`kind: invocation`**:
   - `agent` (required): semver ref, e.g. `"my-agent@^1.0"`.
-  - `retries`: `{ max: u32, backoff: fixed | exponential }`.
+  - `retries`: `{ max: 0..=100, backoff: fixed | exponential }`.
   - `allow_consult`: keys declared under `flow.consultations`.
-  - `secrets`: `{ <agent_slot>: <credential_profile_name> }`.
+  - `secrets`: `{ <agent_slot>: <credential_profile_name> }`; every slot must be declared in the agent's `secrets` (`unknown_secret_slot`).
   - `workspace`: `{ source: git | local_path, connector?, credential_by_connector?, credential?, repo?, clone_url?, head_sha?, base_sha?, path?, mode: read_only | read_write, depth?, submodules?, lfs?, sparse_paths? }`. `local_path` is a `micro-agents dev` capability: strict validation rejects it with `local_path_workspace_not_allowed`.
   - `inputs`: map of `<input_key>: '<CEL expression>'`.
 - **`kind: action`**:
@@ -308,9 +309,10 @@ host = "gitlab.com"
 2. Unique trigger names, unique `(agent.name, agent.version)` pairs, unique flow names, unique step IDs per flow.
 3. Valid semver on `agent.version` and resolvable `name@constraint` references.
 4. Pinned `@sha256:<64-lowercase-hex>` on `agent.image` in strict mode (relaxed only with `--dev`).
-5. `resources.vcpus > 0` and `resources.memory_mib > 0`.
+5. `resources.vcpus > 0`, `resources.memory_mib > 0`, `0 < timeout <= 7d`, `retries.max <= 100`, and a parseable `schedule` on cron triggers.
 6. Valid JSON Schema Draft 2020-12 objects in `input_schema` and `output_schema`.
 7. Valid MiniJinja syntax in `prompt_template`.
 8. Valid CEL expressions in `filter`, `concurrency.group`, `when`, `inputs`, `workspace.*`, `connector`, `target`, and `params`.
 9. Acyclic flow step DAG (`cyclic_flow_dag`) and acyclic static consultation graph (`cyclic_consultation_graph`).
-10. Every referenced Credential Profile exists in `runtime.toml`, and `credential_by_connector` covers every trigger connector whenever `connector: 'event.connector'` is used.
+10. Every referenced Credential Profile exists in `runtime.toml`, every step `secrets` slot is declared by its agent, and `credential_by_connector` covers every trigger connector whenever `connector: 'event.connector'` is used.
+11. No `workspace.source: local_path` outside `--dev` (`local_path_workspace_not_allowed`); such bundles run only under `micro-agents dev`.

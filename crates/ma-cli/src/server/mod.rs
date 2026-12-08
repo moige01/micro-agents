@@ -39,7 +39,7 @@ use ma_obs::otlp::{OtlpExporterConfig, OtlpHttpExporter};
 use ma_obs::rollups::{
     DEFAULT_1H_TTL_DAYS, DEFAULT_1M_TTL_DAYS, RollupStoreConfig, SqliteMetricsStore,
 };
-use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
+use ma_obs::service::{ObservabilityDeps, ObservabilityService, ObservabilityServiceConfig};
 use ma_proxy::audit::{DEFAULT_AUDIT_TTL_DAYS, SqliteAuditStore};
 use ma_proxy::ssrf::Dialer;
 use ma_scheduler::breaker::BreakerState;
@@ -740,16 +740,16 @@ fn build_app_state(
     } else {
         Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir))
     };
-    let mut observability = ObservabilityService::new(
-        Arc::clone(&state_store) as Arc<dyn StateStore>,
-        Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
-        Arc::clone(&probe),
-        metrics_store,
-        ObservabilityServiceConfig {
-            vmm_backend_name: backend.name().to_owned(),
-            ..ObservabilityServiceConfig::default()
-        },
-    );
+    let mut obs_builder = ObservabilityService::builder(ObservabilityDeps {
+        state: Arc::clone(&state_store) as Arc<dyn StateStore>,
+        objects: Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
+        probe: Arc::clone(&probe),
+        metrics: metrics_store,
+    })
+    .config(ObservabilityServiceConfig {
+        vmm_backend_name: backend.name().to_owned(),
+        ..ObservabilityServiceConfig::default()
+    });
     if let Some(otlp_endpoint) = env_vars
         .get("MICRO_AGENTS_OTLP_ENDPOINT")
         .map(|s| s.trim())
@@ -760,8 +760,9 @@ fn build_app_state(
             ..OtlpExporterConfig::default()
         })
         .context("failed initializing opt-in OTLP/HTTP trace exporter")?;
-        observability = observability.with_otlp_exporter(exporter);
+        obs_builder = obs_builder.otlp_exporter(exporter);
     }
+    let observability = obs_builder.build();
 
     let mut ws_cfg = WorkspaceCacheConfig::from_runtime_config(
         config.runtime_dir.join("workspaces"),

@@ -1,164 +1,15 @@
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
-use axum::response::Response;
-use axum::routing::get;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use ma_workspace::block_builder::{ArchiveBlockBuilder, extract_archive_image};
 use ma_workspace::oci::{OciCacheConfig, OciImageCache, OciImageRef};
-use serde_json::json;
-use sha2::{Digest, Sha256};
+use registry::{MockRegistry, build_gzip_layer, compress_layer, make_manifest};
 use tempfile::TempDir;
-
-#[derive(Clone)]
-struct MockRegistryState {
-    manifests: Arc<BTreeMap<String, Vec<u8>>>,
-    blobs: Arc<BTreeMap<String, Vec<u8>>>,
-    manifest_fetches: Arc<AtomicUsize>,
-    blob_fetches: Arc<AtomicUsize>,
-    in_flight_now: Arc<AtomicUsize>,
-    max_observed_concurrency: Arc<AtomicUsize>,
-    fail_once: Arc<AtomicBool>,
-    delay: Duration,
-}
-
-impl MockRegistryState {
-    fn new(manifests: BTreeMap<String, Vec<u8>>, blobs: BTreeMap<String, Vec<u8>>) -> Self {
-        Self {
-            manifests: Arc::new(manifests),
-            blobs: Arc::new(blobs),
-            manifest_fetches: Arc::new(AtomicUsize::new(0)),
-            blob_fetches: Arc::new(AtomicUsize::new(0)),
-            in_flight_now: Arc::new(AtomicUsize::new(0)),
-            max_observed_concurrency: Arc::new(AtomicUsize::new(0)),
-            fail_once: Arc::new(AtomicBool::new(false)),
-            delay: Duration::ZERO,
-        }
-    }
-}
-
-async fn start_mock_registry(state: MockRegistryState) -> SocketAddr {
-    let app = Router::new()
-        .route("/v2/{*rest}", get(handle_v2))
-        .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    addr
-}
-
-async fn handle_v2(State(state): State<MockRegistryState>, Path(rest): Path<String>) -> Response {
-    let cur = state.in_flight_now.fetch_add(1, Ordering::SeqCst) + 1;
-    state
-        .max_observed_concurrency
-        .fetch_max(cur, Ordering::SeqCst);
-
-    if !state.delay.is_zero() {
-        tokio::time::sleep(state.delay).await;
-    }
-
-    let response = if let Some((_, digest)) = rest.rsplit_once("/manifests/") {
-        state.manifest_fetches.fetch_add(1, Ordering::SeqCst);
-        if state.fail_once.swap(false, Ordering::SeqCst) {
-            Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(Body::from("transient registry error"))
-                .unwrap()
-        } else if let Some(bytes) = state.manifests.get(digest) {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    header::CONTENT_TYPE,
-                    "application/vnd.oci.image.manifest.v1+json",
-                )
-                .body(Body::from(bytes.clone()))
-                .unwrap()
-        } else {
-            Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::empty())
-                .unwrap()
-        }
-    } else if let Some((_, digest)) = rest.rsplit_once("/blobs/") {
-        state.blob_fetches.fetch_add(1, Ordering::SeqCst);
-        if let Some(bytes) = state.blobs.get(digest) {
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/octet-stream")
-                .body(Body::from(bytes.clone()))
-                .unwrap()
-        } else {
-            Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .body(Body::empty())
-                .unwrap()
-        }
-    } else {
-        Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Body::empty())
-            .unwrap()
-    };
-
-    state.in_flight_now.fetch_sub(1, Ordering::SeqCst);
-    response
-}
-
-fn build_gzip_layer(files: &[(&str, &[u8])]) -> (String, Vec<u8>) {
-    let mut tar_bytes = Vec::new();
-    let mut builder = tar::Builder::new(&mut tar_bytes);
-    for (path, content) in files {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(content.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder.append_data(&mut header, *path, *content).unwrap();
-    }
-    builder.finish().unwrap();
-    drop(builder);
-    compress_layer(&tar_bytes)
-}
-
-fn compress_layer(tar_bytes: &[u8]) -> (String, Vec<u8>) {
-    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-    gz.write_all(tar_bytes).unwrap();
-    let compressed = gz.finish().unwrap();
-    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
-    (digest, compressed)
-}
-
-fn make_manifest(layers: &[(&str, usize)]) -> (String, Vec<u8>) {
-    let layer_vals: Vec<_> = layers
-        .iter()
-        .map(|(digest, size)| {
-            json!({
-                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-                "digest": digest,
-                "size": size
-            })
-        })
-        .collect();
-    let bytes = serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "layers": layer_vals
-    }))
-    .unwrap();
-    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-    (digest, bytes)
-}
 
 #[test]
 fn rejects_unpinned_or_malformed_oci_image_refs() {
@@ -194,8 +45,8 @@ async fn pulls_verifies_and_caches_oci_image_from_mock_registry() {
     blobs.insert(l1_digest, l1_bytes);
     blobs.insert(l2_digest, l2_bytes);
 
-    let state = MockRegistryState::new(manifests, blobs);
-    let addr = start_mock_registry(state.clone()).await;
+    let state = MockRegistry::new(manifests, blobs);
+    let addr = state.serve().await;
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = OciCacheConfig::new(tmp.path().join("images"));
@@ -253,9 +104,9 @@ async fn coalesces_concurrent_pulls_of_same_digest_and_limits_distinct_concurren
     blobs.insert(l3_digest, l3_bytes);
     blobs.insert(l4_digest, l4_bytes);
 
-    let mut state = MockRegistryState::new(manifests, blobs);
+    let mut state = MockRegistry::new(manifests, blobs);
     state.delay = Duration::from_millis(60);
-    let addr = start_mock_registry(state.clone()).await;
+    let addr = state.serve().await;
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = OciCacheConfig::new(tmp.path().join("images"));
@@ -312,8 +163,8 @@ async fn rejects_corrupted_layer_digest_traversal_and_devices_without_corrupting
     let mut blobs = BTreeMap::new();
     blobs.insert(good_digest, b"tampered-layer-bytes".to_vec());
 
-    let state = MockRegistryState::new(manifests, blobs);
-    let addr = start_mock_registry(state).await;
+    let state = MockRegistry::new(manifests, blobs);
+    let addr = state.serve().await;
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = OciCacheConfig::new(tmp.path().join("images"));
@@ -354,7 +205,7 @@ async fn rejects_corrupted_layer_digest_traversal_and_devices_without_corrupting
     manifests2.insert(dev_m_digest.clone(), dev_m_bytes);
     let mut blobs2 = BTreeMap::new();
     blobs2.insert(dev_layer_digest, dev_layer_bytes);
-    let addr2 = start_mock_registry(MockRegistryState::new(manifests2, blobs2)).await;
+    let addr2 = MockRegistry::new(manifests2, blobs2).serve().await;
 
     let dev_ref = format!("{addr2}/acme/dev@{dev_m_digest}");
     let dev_err = cache
@@ -389,7 +240,7 @@ async fn rejects_corrupted_layer_digest_traversal_and_devices_without_corrupting
     manifests3.insert(trav_m_digest.clone(), trav_m_bytes);
     let mut blobs3 = BTreeMap::new();
     blobs3.insert(trav_layer_digest, trav_layer_bytes);
-    let addr3 = start_mock_registry(MockRegistryState::new(manifests3, blobs3)).await;
+    let addr3 = MockRegistry::new(manifests3, blobs3).serve().await;
 
     let trav_ref = format!("{addr3}/acme/trav@{trav_m_digest}");
     let trav_err = cache
@@ -408,9 +259,9 @@ async fn transient_pull_failure_is_not_cached_and_retry_succeeds() {
     let mut blobs = BTreeMap::new();
     blobs.insert(l_digest, l_bytes);
 
-    let state = MockRegistryState::new(manifests, blobs);
+    let state = MockRegistry::new(manifests, blobs);
     state.fail_once.store(true, Ordering::SeqCst);
-    let addr = start_mock_registry(state.clone()).await;
+    let addr = state.serve().await;
 
     let tmp = TempDir::new().unwrap();
     let mut cfg = OciCacheConfig::new(tmp.path().join("images"));

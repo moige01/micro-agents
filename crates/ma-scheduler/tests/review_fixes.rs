@@ -365,7 +365,7 @@ async fn cancel_during_prep_replies_cancelled_and_persists_status() {
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
         .unwrap();
-    handle.cancel(CancelReason::UserCancelled);
+    handle.cancel(CancelReason::UserCancelled).await;
     gate.notify_one();
 
     let result = tokio::time::timeout(Duration::from_secs(5), handle.wait())
@@ -423,5 +423,46 @@ async fn recovery_requeues_preparing_rows_and_fails_undecodable_rows() {
         status_of(&queue_store, &preparing_id).0,
         QueueItemStatus::Preparing
     );
+    scheduler.shutdown_handle().drain().await.unwrap();
+}
+
+/// On a single-threaded runtime, a `submit` waiting for a locked `state/runtime.db` must leave
+/// the worker thread free, so the task holding the lock can still run and release it.
+#[tokio::test(flavor = "current_thread")]
+async fn submit_waiting_on_locked_queue_db_does_not_stall_the_runtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("state/runtime.db");
+    let state = Arc::new(SqliteStateStore::open(&db_path).unwrap());
+    let scheduler = start_scheduler(
+        tmp.path(),
+        &state,
+        Arc::new(ma_scheduler::prep::NoopPreparer),
+    );
+    let run_id = insert_run(&state).await;
+
+    let blocker = rusqlite::Connection::open(&db_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let submitter = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move {
+            entered_tx.send(()).unwrap();
+            scheduler.submit(make_request(run_id, "locked-agent")).await
+        }
+    });
+    entered_rx.await.unwrap();
+    // Reached while `submit` is in flight only if it yielded instead of blocking the worker.
+    blocker.execute_batch("COMMIT").unwrap();
+
+    let handle = submitter
+        .await
+        .unwrap()
+        .expect("submit must wait out the lock rather than time out on a stalled worker");
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.invocation.status, InvocationStatus::Succeeded);
     scheduler.shutdown_handle().drain().await.unwrap();
 }

@@ -1,5 +1,7 @@
 //! Atomic local filesystem (`file://`) implementation of [`ma_core::traits::ObjectStore`].
 
+use std::error::Error;
+use std::fmt::Display;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -28,10 +30,10 @@ impl LocalFsObjectStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, ObjectStoreError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root).map_err(|err| {
-            ObjectStoreError::backend(format!(
-                "failed creating object store root '{}': {err}",
-                root.display()
-            ))
+            backend_err(
+                format_args!("failed creating object store root '{}'", root.display()),
+                err,
+            )
         })?;
         Ok(Self { root })
     }
@@ -58,7 +60,7 @@ impl ObjectStore for LocalFsObjectStore {
         let key_clone = key.clone();
         tokio::task::spawn_blocking(move || atomic_write_bytes(&dest, &key_clone, &data))
             .await
-            .map_err(|err| ObjectStoreError::backend(format!("object write task failed: {err}")))?
+            .map_err(|err| backend_err("object write task failed", err))?
     }
 
     async fn put_stream(
@@ -72,18 +74,18 @@ impl ObjectStore for LocalFsObjectStore {
             ObjectStoreError::invalid_input(format!("object key '{key}' has no parent dir"))
         })?;
         tokio::fs::create_dir_all(parent).await.map_err(|err| {
-            ObjectStoreError::backend(format!(
-                "failed creating parent directory '{}': {err}",
-                parent.display()
-            ))
+            backend_err(
+                format_args!("failed creating parent directory '{}'", parent.display()),
+                err,
+            )
         })?;
 
         let tmp_path = parent.join(format!(".tmp.{}", Ulid::new()));
         let file = tokio::fs::File::create(&tmp_path).await.map_err(|err| {
-            ObjectStoreError::backend(format!(
-                "failed creating temp file '{}': {err}",
-                tmp_path.display()
-            ))
+            backend_err(
+                format_args!("failed creating temp file '{}'", tmp_path.display()),
+                err,
+            )
         })?;
 
         let outcome = copy_hashed(reader, file, key, max_bytes).await;
@@ -97,10 +99,10 @@ impl ObjectStore for LocalFsObjectStore {
 
         if let Err(err) = tokio::fs::rename(&tmp_path, &dest).await {
             let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(ObjectStoreError::backend(format!(
-                "atomic rename failed for '{}': {err}",
-                dest.display()
-            )));
+            return Err(backend_err(
+                format_args!("atomic rename failed for '{}'", dest.display()),
+                err,
+            ));
         }
 
         Ok(ObjectMeta {
@@ -118,12 +120,13 @@ impl ObjectStore for LocalFsObjectStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(
                 ObjectStoreError::not_found(format!("object '{key_str}' does not exist")),
             ),
-            Err(err) => Err(ObjectStoreError::backend(format!(
-                "failed reading object '{key_str}': {err}"
-            ))),
+            Err(err) => Err(backend_err(
+                format_args!("failed reading object '{key_str}'"),
+                err,
+            )),
         })
         .await
-        .map_err(|err| ObjectStoreError::backend(format!("object read task failed: {err}")))?
+        .map_err(|err| backend_err("object read task failed", err))?
     }
 
     async fn head(&self, key: &ObjectKey) -> Result<Option<ObjectMeta>, ObjectStoreError> {
@@ -139,12 +142,13 @@ impl ObjectStore for LocalFsObjectStore {
                 }))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(ObjectStoreError::backend(format!(
-                "failed inspecting object '{key_clone}': {err}"
-            ))),
+            Err(err) => Err(backend_err(
+                format_args!("failed inspecting object '{key_clone}'"),
+                err,
+            )),
         })
         .await
-        .map_err(|err| ObjectStoreError::backend(format!("object head task failed: {err}")))?
+        .map_err(|err| backend_err("object head task failed", err))?
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectKey>, ObjectStoreError> {
@@ -153,9 +157,7 @@ impl ObjectStore for LocalFsObjectStore {
         tokio::task::spawn_blocking(move || {
             let mut keys = Vec::new();
             for entry_res in WalkDir::new(&root) {
-                let entry = entry_res.map_err(|err| {
-                    ObjectStoreError::backend(format!("directory walk failed: {err}"))
-                })?;
+                let entry = entry_res.map_err(|err| backend_err("directory walk failed", err))?;
                 if !entry.file_type().is_file() {
                     continue;
                 }
@@ -184,7 +186,7 @@ impl ObjectStore for LocalFsObjectStore {
             Ok(keys)
         })
         .await
-        .map_err(|err| ObjectStoreError::backend(format!("object list task failed: {err}")))?
+        .map_err(|err| backend_err("object list task failed", err))?
     }
 
     async fn delete(&self, key: &ObjectKey) -> Result<(), ObjectStoreError> {
@@ -193,13 +195,25 @@ impl ObjectStore for LocalFsObjectStore {
         tokio::task::spawn_blocking(move || match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(ObjectStoreError::backend(format!(
-                "failed deleting object '{key_str}': {err}"
-            ))),
+            Err(err) => Err(backend_err(
+                format_args!("failed deleting object '{key_str}'"),
+                err,
+            )),
         })
         .await
-        .map_err(|err| ObjectStoreError::backend(format!("object delete task failed: {err}")))?
+        .map_err(|err| backend_err("object delete task failed", err))?
     }
+}
+
+/// Builds a backend error that names the failed operation and keeps `source` as its cause.
+///
+/// The cause text is repeated in the message because the canonical error's `Display` shows only
+/// the message, and callers commonly log that alone.
+fn backend_err(
+    context: impl Display,
+    source: impl Error + Send + Sync + 'static,
+) -> ObjectStoreError {
+    ObjectStoreError::backend(format!("{context}: {source}")).with_source(source)
 }
 
 /// Read buffer for streamed uploads: large enough to amortize syscalls on multi-MiB artifacts,
@@ -216,9 +230,10 @@ async fn copy_hashed(
     let mut total_bytes: u64 = 0;
     let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
     loop {
-        let n = reader.read(&mut buf).await.map_err(|err| {
-            ObjectStoreError::backend(format!("stream read failed for '{key}': {err}"))
-        })?;
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|err| backend_err(format_args!("stream read failed for '{key}'"), err))?;
         if n == 0 {
             break;
         }
@@ -229,13 +244,13 @@ async fn copy_hashed(
             )));
         }
         hasher.update(&buf[..n]);
-        file.write_all(&buf[..n]).await.map_err(|err| {
-            ObjectStoreError::backend(format!("stream write failed for '{key}': {err}"))
-        })?;
+        file.write_all(&buf[..n])
+            .await
+            .map_err(|err| backend_err(format_args!("stream write failed for '{key}'"), err))?;
     }
     file.sync_all()
         .await
-        .map_err(|err| ObjectStoreError::backend(format!("fsync failed for '{key}': {err}")))?;
+        .map_err(|err| backend_err(format_args!("fsync failed for '{key}'"), err))?;
     Ok((hasher, total_bytes))
 }
 
@@ -248,44 +263,44 @@ fn atomic_write_bytes(
         ObjectStoreError::invalid_input(format!("object key '{key}' has no parent dir"))
     })?;
     fs::create_dir_all(parent).map_err(|err| {
-        ObjectStoreError::backend(format!(
-            "failed creating parent dir '{}': {err}",
-            parent.display()
-        ))
+        backend_err(
+            format_args!("failed creating parent dir '{}'", parent.display()),
+            err,
+        )
     })?;
 
     let tmp_path = parent.join(format!(".tmp.{}", Ulid::new()));
     let mut file = fs::File::create(&tmp_path).map_err(|err| {
-        ObjectStoreError::backend(format!(
-            "failed creating temp file '{}': {err}",
-            tmp_path.display()
-        ))
+        backend_err(
+            format_args!("failed creating temp file '{}'", tmp_path.display()),
+            err,
+        )
     })?;
 
     if let Err(err) = file.write_all(data) {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
-        return Err(ObjectStoreError::backend(format!(
-            "failed writing temp file '{}': {err}",
-            tmp_path.display()
-        )));
+        return Err(backend_err(
+            format_args!("failed writing temp file '{}'", tmp_path.display()),
+            err,
+        ));
     }
     if let Err(err) = file.sync_all() {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
-        return Err(ObjectStoreError::backend(format!(
-            "failed fsyncing temp file '{}': {err}",
-            tmp_path.display()
-        )));
+        return Err(backend_err(
+            format_args!("failed fsyncing temp file '{}'", tmp_path.display()),
+            err,
+        ));
     }
     drop(file);
 
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(ObjectStoreError::backend(format!(
-            "failed atomic rename to '{}': {err}",
-            dest.display()
-        )));
+        return Err(backend_err(
+            format_args!("failed atomic rename to '{}'", dest.display()),
+            err,
+        ));
     }
 
     Ok(ObjectMeta {

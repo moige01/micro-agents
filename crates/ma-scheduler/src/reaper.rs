@@ -101,7 +101,10 @@ impl OrphanReaper {
         };
 
         // 2. List candidates first, then snapshot the live set.
-        let leases = self.queue_store.list_leases()?;
+        let leases = self
+            .queue_store
+            .run_blocking(SchedulerQueueStore::list_leases)
+            .await?;
         let sandboxes_dir = self.runtime_dir.join("sandboxes");
         let dir_entries = tokio::task::spawn_blocking(move || list_sandbox_entries(&sandboxes_dir))
             .await
@@ -118,9 +121,14 @@ impl OrphanReaper {
                 continue;
             }
             remove_path(lease.sandbox_dir.clone()).await;
-            self.queue_store.delete_lease(&lease.sandbox_id)?;
+            let (sandbox_id, invocation_id) =
+                (lease.sandbox_id.clone(), lease.invocation_id.clone());
             self.queue_store
-                .update_status_keep_retries(&lease.invocation_id, QueueItemStatus::Interrupted)?;
+                .run_blocking(move |q| {
+                    q.delete_lease(&sandbox_id)?;
+                    q.update_status_keep_retries(&invocation_id, QueueItemStatus::Interrupted)
+                })
+                .await?;
             self.interrupt_invocation(&lease.invocation_id).await;
 
             report.stale_leases_cleared = report.stale_leases_cleared.saturating_add(1);

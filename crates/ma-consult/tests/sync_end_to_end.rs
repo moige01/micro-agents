@@ -3,34 +3,27 @@
     reason = "end-to-end sync consultation scenarios against FakeSandboxBackend and WorkspaceCache"
 )]
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use ma_consult::executor::{SandboxCalleeExecutor, SandboxCalleeExecutorConfig};
-use ma_consult::policy::EffectiveConsultationPolicy;
-use ma_consult::router::{CallerContext, ConsultationRouter};
-use ma_core::domain::{
-    FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationRecord, InvocationStatus,
-    PhaseTimings,
+use ma_consult::router::CallerContext;
+use ma_consult::test_util::{
+    ResolvedFlow, agent, binding, exchange, pr_review_flow, reviewer_agent, rpc,
+    seed_parent_invocation, temp_stores,
 };
-use ma_core::ids::{BundleDigest, FlowRunId, InvocationId};
+use ma_core::domain::{FailureClass, FailureCode, InvocationStatus};
+use ma_core::ids::InvocationId;
 use ma_core::manifest::{
-    AgentConsultDecl, AgentManifest, CliConfig, CliProfile, ConsultationLimits, EgressPolicy,
-    FlowConsultationBinding, FlowManifest, FlowStep, InheritWorkspace, MANIFEST_SCHEMA_VERSION,
-    ManifestBundle, OutputMode, ResourceLimits, StepKind,
+    AgentManifest, CliConfig, FlowConsultationBinding, InheritWorkspace, OutputMode,
 };
-use ma_core::traits::{
-    ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec, StateStore, VmmError,
-};
+use ma_core::traits::{SandboxBackend, SandboxHandle, SandboxSpec, VmmError};
 use ma_proto::{
     ConsultRequest, ConsultResponse, MAX_CHUNK_LEN, MAX_CONSULT_FRAME_LEN, WorkspaceMode,
     read_frame_limited_async, write_frame_limited_async,
 };
-use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::fake::{FakeGuestScenario, FakeSandboxBackend};
 use ma_workspace::block_builder::{ArchiveBlockBuilder, BlockImageBuilder};
 use ma_workspace::workspace::{
@@ -41,7 +34,6 @@ use parking_lot::Mutex;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 
 struct SpySandboxBackend {
     inner: FakeSandboxBackend,
@@ -97,29 +89,13 @@ impl SandboxBackend for SpySandboxBackend {
 }
 
 fn sheriff_manifest(output_mode: OutputMode) -> AgentManifest {
+    let base = agent("sheriff");
     AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "sheriff".to_owned(),
-        version: "1.0.0".to_owned(),
         description: "Security specialist".to_owned(),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "3".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 1,
-            memory_mib: 512,
-            scratch_disk_mib: 512,
-        },
-        timeout: Duration::from_secs(120),
         cli: CliConfig {
-            profile: CliProfile::Claude,
             output_mode,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
+            ..base.cli.clone()
         },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
-        consults: Vec::new(),
         input_schema: json!({
             "type": "object",
             "required": ["suspect_paths", "concern"],
@@ -138,153 +114,27 @@ fn sheriff_manifest(output_mode: OutputMode) -> AgentManifest {
             }
         }),
         prompt_template: "Audit {{ input.concern }}".to_owned(),
+        ..base
     }
 }
 
-fn reviewer_manifest() -> AgentManifest {
-    AgentManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "code-reviewer".to_owned(),
-        version: "1.0.0".to_owned(),
-        description: "PR reviewer".to_owned(),
-        image: format!("ghcr.io/acme/claude@sha256:{}", "3".repeat(64)),
-        resources: ResourceLimits {
-            vcpus: 2,
-            memory_mib: 1024,
-            scratch_disk_mib: 1024,
-        },
-        timeout: Duration::from_secs(600),
-        cli: CliConfig {
-            profile: CliProfile::Claude,
-            output_mode: OutputMode::File,
-            command: None,
-            args: Vec::new(),
-            workdir: None,
-        },
-        secrets: BTreeMap::new(),
-        env: BTreeMap::new(),
-        egress: EgressPolicy::default(),
-        consults: vec![AgentConsultDecl {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: vec!["sync".to_owned()],
-        }],
-        input_schema: json!({ "type": "object" }),
-        output_schema: json!({ "type": "object" }),
-        prompt_template: "Review".to_owned(),
-    }
-}
-
-fn make_flow(inherit_workspace: InheritWorkspace) -> FlowManifest {
-    let mut consultations = BTreeMap::new();
-    consultations.insert(
-        "sheriff".to_owned(),
-        FlowConsultationBinding {
-            agent: "sheriff@^1.0".to_owned(),
-            modes: vec!["sync".to_owned()],
-            inherit_workspace,
-            timeout: Some(Duration::from_secs(60)),
-            retries: 0,
-            secrets: BTreeMap::new(),
-            egress: None,
-        },
-    );
-    FlowManifest {
-        schema_version: MANIFEST_SCHEMA_VERSION.to_owned(),
-        name: "pr-review".to_owned(),
-        triggers: Vec::new(),
-        concurrency: None,
-        fail_fast: true,
-        consultation_limits: Some(ConsultationLimits {
-            max_depth: 2,
-            max_per_invocation: 10,
-            max_concurrent_per_invocation: 4,
-            max_per_flow_run: 25,
-        }),
-        consultations,
-        steps: vec![FlowStep {
-            id: "review".to_owned(),
-            kind: StepKind::Invocation,
-            depends_on: Vec::new(),
-            when: None,
-            agent: Some("code-reviewer@^1.0".to_owned()),
-            retries: None,
-            allow_consult: vec!["sheriff".to_owned()],
-            secrets: BTreeMap::new(),
-            workspace: None,
-            inputs: BTreeMap::new(),
-            connector: None,
-            capability: None,
-            credential_by_connector: BTreeMap::new(),
-            credential: None,
-            approval: None,
-            target: BTreeMap::new(),
-            params: BTreeMap::new(),
-        }],
-    }
-}
-
-async fn seed_parent_run(state: &dyn StateStore) -> (FlowRunId, InvocationId) {
-    let run_id = FlowRunId::new();
-    let parent_id = InvocationId::new();
-    let now = chrono::Utc::now();
-    state
-        .insert_flow_run(FlowRunRecord {
-            id: run_id.clone(),
-            flow_name: "pr-review".to_owned(),
-            bundle_digest: BundleDigest::from_hex("a".repeat(64)).unwrap(),
-            trigger_event_id: None,
-            status: FlowRunStatus::Running,
-            concurrency_key: None,
-            input_json: json!({}),
-            output_json: None,
-            failure_class: None,
-            failure_code: None,
-            error_message: None,
-            trace_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            created_at: now,
-            started_at: Some(now),
-            finished_at: None,
-        })
-        .await
-        .unwrap();
-    state
-        .upsert_invocation(InvocationRecord {
-            id: parent_id.clone(),
-            flow_run_id: run_id.clone(),
-            parent_invocation_id: None,
-            step_id: "review".to_owned(),
-            agent_name: "code-reviewer".to_owned(),
-            agent_version: "1.0.0".to_owned(),
-            sandbox_id: None,
-            attempt: 1,
-            status: InvocationStatus::Running,
-            input_json: json!({}),
-            output_json: None,
-            exit_code: None,
-            signal: None,
-            failure_class: None,
-            failure_code: None,
-            error_message: None,
-            phase_timings: PhaseTimings::default(),
-            diagnostic_bundle_key: None,
-            llm_usage: None,
-            created_at: now,
-            started_at: Some(now),
-            finished_at: None,
-        })
-        .await
-        .unwrap();
-    (run_id, parent_id)
+/// Resolves the reviewer + sheriff bundle whose sync `sheriff` binding uses `inherit_workspace`.
+fn resolve(inherit_workspace: InheritWorkspace, sheriff_output: OutputMode) -> ResolvedFlow {
+    let sheriff = FlowConsultationBinding {
+        inherit_workspace,
+        ..binding("sheriff@^1.0", &["sync"])
+    };
+    ResolvedFlow::new(
+        vec![reviewer_agent(&["sync"]), sheriff_manifest(sheriff_output)],
+        pr_review_flow([("sheriff".to_owned(), sheriff)].into(), &["sheriff"]),
+    )
 }
 
 #[tokio::test]
 async fn sync_consultation_shares_ro_workspace_zero_copy_and_scrubs_stdout_json() {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    let (flow_run_id, parent_id) = seed_parent_run(state.as_ref()).await;
+    let stores = temp_stores();
+    let (dir, state) = (stores.dir.path(), &stores.state);
+    let (flow_run_id, parent_id) = seed_parent_invocation(state.as_ref()).await;
 
     // Seed a deterministic RO Workspace block image in WorkspaceCache so prepare() returns a real
     // ref-counted WorkspaceLease without requiring an external git network server.
@@ -300,10 +150,10 @@ async fn sync_consultation_shares_ro_workspace_zero_copy_and_scrubs_stdout_json(
         sparse_paths: Vec::new(),
         credential_profile: None,
     };
-    let workspaces_dir = dir.path().join("workspaces");
+    let workspaces_dir = dir.join("workspaces");
     let snapshots_dir = workspaces_dir.join("snapshots");
     std::fs::create_dir_all(&snapshots_dir).unwrap();
-    let src_dir = dir.path().join("repo-tree");
+    let src_dir = dir.join("repo-tree");
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::write(
         src_dir.join("auth.rs"),
@@ -358,40 +208,13 @@ async fn sync_consultation_shares_ro_workspace_zero_copy_and_scrubs_stdout_json(
     });
     let spy = Arc::new(SpySandboxBackend::new(fake.clone()));
 
-    let executor = Arc::new(SandboxCalleeExecutor::new(
-        Arc::clone(&spy) as Arc<dyn SandboxBackend>,
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router = ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor);
+    let router = stores.router(Arc::clone(&spy) as Arc<dyn SandboxBackend>);
 
-    let flow = Arc::new(make_flow(InheritWorkspace::ReadOnlyBase));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![
-            reviewer_manifest(),
-            sheriff_manifest(OutputMode::StdoutJson),
-        ],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
+    let resolved = resolve(InheritWorkspace::ReadOnlyBase, OutputMode::StdoutJson);
 
     let caller = CallerContext {
-        flow_run_id: flow_run_id.clone(),
-        invocation_id: parent_id.clone(),
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
         workspace_lease: Some(parent_lease.clone()),
-        workspace_block_path: None,
-        policy,
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
+        ..resolved.caller(flow_run_id.clone(), parent_id.clone())
     };
 
     let (mut client, server) = tokio::io::duplex(64 * 1024);
@@ -478,12 +301,9 @@ async fn sync_consultation_shares_ro_workspace_zero_copy_and_scrubs_stdout_json(
 
 #[tokio::test]
 async fn streams_multi_chunk_attachments_and_downloads_callee_artifacts_via_fetch_artifact() {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    let (flow_run_id, parent_id) = seed_parent_run(state.as_ref()).await;
+    let stores = temp_stores();
+    let state = &stores.state;
+    let (flow_run_id, parent_id) = seed_parent_invocation(state.as_ref()).await;
 
     // Large > 256 KiB attachment & artifact to exercise multi-chunk CBOR streaming!
     let attach_bytes: Vec<u8> = (0..(MAX_CHUNK_LEN + 40_000))
@@ -509,37 +329,10 @@ async fn streams_multi_chunk_attachments_and_downloads_callee_artifacts_via_fetc
         ..FakeGuestScenario::default()
     });
     let spy = Arc::new(SpySandboxBackend::new(fake.clone()));
-    let executor = Arc::new(SandboxCalleeExecutor::new(
-        Arc::clone(&spy) as Arc<dyn SandboxBackend>,
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router = ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor);
+    let router = stores.router(Arc::clone(&spy) as Arc<dyn SandboxBackend>);
 
-    let flow = Arc::new(make_flow(InheritWorkspace::None));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer_manifest(), sheriff_manifest(OutputMode::File)],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-    let caller = CallerContext {
-        flow_run_id,
-        invocation_id: parent_id,
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy,
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
-    };
+    let resolved = resolve(InheritWorkspace::None, OutputMode::File);
+    let caller = resolved.caller(flow_run_id, parent_id);
 
     // 1. InvokeSync with multi-chunk attachment.
     let (mut client, server) = tokio::io::duplex(256 * 1024);
@@ -662,12 +455,9 @@ async fn streams_multi_chunk_attachments_and_downloads_callee_artifacts_via_fetc
 
 #[tokio::test]
 async fn stream_eof_on_invoke_sync_immediately_cancels_child_invocation() {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    let (flow_run_id, parent_id) = seed_parent_run(state.as_ref()).await;
+    let stores = temp_stores();
+    let state = &stores.state;
+    let (flow_run_id, parent_id) = seed_parent_invocation(state.as_ref()).await;
 
     let started = Arc::new(Notify::new());
     let hold_gate = Arc::new(Notify::new());
@@ -676,37 +466,10 @@ async fn stream_eof_on_invoke_sync_immediately_cancels_child_invocation() {
         on_exec_started: Some(Arc::clone(&started)),
         ..FakeGuestScenario::default()
     });
-    let executor = Arc::new(SandboxCalleeExecutor::new(
-        Arc::new(fake.clone()),
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router = ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor);
+    let router = stores.router(Arc::new(fake.clone()));
 
-    let flow = Arc::new(make_flow(InheritWorkspace::None));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer_manifest(), sheriff_manifest(OutputMode::File)],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-    let caller = CallerContext {
-        flow_run_id: flow_run_id.clone(),
-        invocation_id: parent_id.clone(),
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy,
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
-    };
+    let resolved = resolve(InheritWorkspace::None, OutputMode::File);
+    let caller = resolved.caller(flow_run_id.clone(), parent_id.clone());
 
     let (mut client, server) = tokio::io::duplex(64 * 1024);
     let r = router.clone();
@@ -750,12 +513,9 @@ async fn stream_eof_on_invoke_sync_immediately_cancels_child_invocation() {
 
 #[tokio::test]
 async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non_fatal_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    let (flow_run_id, parent_id) = seed_parent_run(state.as_ref()).await;
+    let stores = temp_stores();
+    let state = &stores.state;
+    let (flow_run_id, parent_id) = seed_parent_invocation(state.as_ref()).await;
 
     // 1. First spawn fails with transient infra fault; max_infra_retries=1 retries transparently!
     let fake_ok = FakeSandboxBackend::new(FakeGuestScenario {
@@ -767,45 +527,14 @@ async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non
         ..FakeGuestScenario::default()
     });
     let spy_retry = Arc::new(SpySandboxBackend::with_transient_spawn_failures(fake_ok, 1));
-    let executor_retry = Arc::new(SandboxCalleeExecutor::new(
-        Arc::clone(&spy_retry) as Arc<dyn SandboxBackend>,
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router_retry =
-        ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor_retry);
+    let router_retry = stores.router(Arc::clone(&spy_retry) as Arc<dyn SandboxBackend>);
 
-    let flow = Arc::new(make_flow(InheritWorkspace::None));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer_manifest(), sheriff_manifest(OutputMode::File)],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-    let caller = CallerContext {
-        flow_run_id: flow_run_id.clone(),
-        invocation_id: parent_id.clone(),
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy: policy.clone(),
-        bundle: Arc::clone(&bundle),
-        flow: Arc::clone(&flow),
-        parent_cancel: CancellationToken::new(),
-    };
+    let resolved = resolve(InheritWorkspace::None, OutputMode::File);
+    let caller = resolved.caller(flow_run_id.clone(), parent_id.clone());
 
-    let (mut c1, s1) = tokio::io::duplex(64 * 1024);
-    let r1 = router_retry.clone();
-    let ctx1 = caller.clone();
-    let t1 = tokio::spawn(async move { r1.handle_stream(ctx1, Box::new(s1)).await });
-    write_frame_limited_async(
-        &mut c1,
+    let resp1 = rpc(
+        &router_retry,
+        caller.clone(),
         &ConsultRequest::InvokeSync {
             target: "sheriff".to_owned(),
             input_json: json!({ "suspect_paths": ["x.rs"], "concern": "retry" }).to_string(),
@@ -813,14 +542,8 @@ async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non
             timeout_ms: None,
             attachment_count: 0,
         },
-        MAX_CONSULT_FRAME_LEN,
     )
-    .await
-    .unwrap();
-    let resp1: ConsultResponse = read_frame_limited_async(&mut c1, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    t1.await.unwrap();
+    .await;
     assert!(matches!(resp1, ConsultResponse::SyncResult { .. }));
     assert_eq!(spy_retry.recorded_specs().len(), 2);
 
@@ -829,20 +552,11 @@ async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non
         exit_code: Some(2),
         ..FakeGuestScenario::default()
     });
-    let executor_fail = Arc::new(SandboxCalleeExecutor::new(
-        Arc::new(fake_fail),
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router_fail =
-        ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor_fail);
+    let router_fail = stores.router(Arc::new(fake_fail));
 
-    let (mut c2, s2) = tokio::io::duplex(64 * 1024);
-    let r2 = router_fail.clone();
-    let t2 = tokio::spawn(async move { r2.handle_stream(caller, Box::new(s2)).await });
-    write_frame_limited_async(
-        &mut c2,
+    let resp2 = rpc(
+        &router_fail,
+        caller,
         &ConsultRequest::InvokeSync {
             target: "sheriff".to_owned(),
             input_json: json!({ "suspect_paths": ["x.rs"], "concern": "fail" }).to_string(),
@@ -850,14 +564,8 @@ async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non
             timeout_ms: None,
             attachment_count: 0,
         },
-        MAX_CONSULT_FRAME_LEN,
     )
-    .await
-    .unwrap();
-    let resp2: ConsultResponse = read_frame_limited_async(&mut c2, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    t2.await.unwrap();
+    .await;
 
     let failed_id = match resp2 {
         ConsultResponse::Error {
@@ -886,12 +594,9 @@ async fn callee_infra_retry_succeeds_transparently_and_non_zero_exit_returns_non
 
 #[tokio::test]
 async fn rejects_malicious_attachments_and_unauthorized_cross_caller_artifact_fetch() {
-    let dir = tempfile::tempdir().unwrap();
-    let state: Arc<dyn StateStore> =
-        Arc::new(SqliteStateStore::open(dir.path().join("state/runtime.db")).unwrap());
-    let objects: Arc<dyn ObjectStore> =
-        Arc::new(LocalFsObjectStore::new(dir.path().join("objects")).unwrap());
-    let (flow_run_id, parent_id) = seed_parent_run(state.as_ref()).await;
+    let stores = temp_stores();
+    let state = &stores.state;
+    let (flow_run_id, parent_id) = seed_parent_invocation(state.as_ref()).await;
 
     let fake = FakeSandboxBackend::new(FakeGuestScenario {
         output_json: Some(
@@ -902,82 +607,40 @@ async fn rejects_malicious_attachments_and_unauthorized_cross_caller_artifact_fe
         artifacts: vec![("artifacts/secret.txt".to_owned(), b"classified".to_vec())],
         ..FakeGuestScenario::default()
     });
-    let executor = Arc::new(SandboxCalleeExecutor::new(
-        Arc::new(fake),
-        Arc::clone(&state),
-        Arc::clone(&objects),
-        SandboxCalleeExecutorConfig::new(dir.path().join("sandboxes")),
-    ));
-    let router = ConsultationRouter::new(Arc::clone(&state), Arc::clone(&objects), executor);
+    let router = stores.router(Arc::new(fake));
 
-    let flow = Arc::new(make_flow(InheritWorkspace::None));
-    let bundle = Arc::new(ManifestBundle {
-        triggers: Vec::new(),
-        agents: vec![reviewer_manifest(), sheriff_manifest(OutputMode::File)],
-        flows: vec![(*flow).clone()],
-    });
-    let policy =
-        EffectiveConsultationPolicy::resolve_for_step(&bundle, &flow, &flow.steps[0]).unwrap();
-    let caller = CallerContext {
-        flow_run_id,
-        invocation_id: parent_id,
-        attempt: 1,
-        agent_name: "code-reviewer".to_owned(),
-        call_chain: vec!["code-reviewer".to_owned()],
-        depth: 0,
-        deadline: Instant::now() + Duration::from_secs(60),
-        workspace_lease: None,
-        workspace_block_path: None,
-        policy,
-        bundle,
-        flow,
-        parent_cancel: CancellationToken::new(),
-    };
+    let resolved = resolve(InheritWorkspace::None, OutputMode::File);
+    let caller = resolved.caller(flow_run_id, parent_id);
 
     // 1. Path traversal attachment rejected.
-    let (mut c1, s1) = tokio::io::duplex(64 * 1024);
-    let r1 = router.clone();
-    let ctx1 = caller.clone();
-    let t1 = tokio::spawn(async move { r1.handle_stream(ctx1, Box::new(s1)).await });
-    write_frame_limited_async(
-        &mut c1,
-        &ConsultRequest::InvokeSync {
-            target: "sheriff".to_owned(),
-            input_json: json!({ "suspect_paths": ["a.rs"], "concern": "traversal" }).to_string(),
-            idempotency_key: None,
-            timeout_ms: None,
-            attachment_count: 1,
-        },
-        MAX_CONSULT_FRAME_LEN,
+    let resp1 = exchange(
+        &router,
+        caller.clone(),
+        &[
+            ConsultRequest::InvokeSync {
+                target: "sheriff".to_owned(),
+                input_json: json!({ "suspect_paths": ["a.rs"], "concern": "traversal" })
+                    .to_string(),
+                idempotency_key: None,
+                timeout_ms: None,
+                attachment_count: 1,
+            },
+            ConsultRequest::AttachStart {
+                path: "../etc/passwd".to_owned(),
+                size_bytes: 4,
+            },
+        ],
     )
-    .await
-    .unwrap();
-    write_frame_limited_async(
-        &mut c1,
-        &ConsultRequest::AttachStart {
-            path: "../etc/passwd".to_owned(),
-            size_bytes: 4,
-        },
-        MAX_CONSULT_FRAME_LEN,
-    )
-    .await
-    .unwrap();
-    let resp1: ConsultResponse = read_frame_limited_async(&mut c1, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    t1.await.unwrap();
+    .await;
     assert!(matches!(
         resp1,
         ConsultResponse::Error { ref code, .. } if code == "invalid_attachment"
     ));
 
     // 2. Successful consultation produces an artifact; a DIFFERENT caller cannot fetch it.
-    let (mut c2, s2) = tokio::io::duplex(64 * 1024);
-    let r2 = router.clone();
-    let ctx2 = caller.clone();
-    let t2 = tokio::spawn(async move { r2.handle_stream(ctx2, Box::new(s2)).await });
-    write_frame_limited_async(
-        &mut c2,
+    let resp2 = rpc(
+        &router,
+        caller.clone(),
         &ConsultRequest::InvokeSync {
             target: "sheriff".to_owned(),
             input_json: json!({ "suspect_paths": ["a.rs"], "concern": "ok" }).to_string(),
@@ -985,14 +648,8 @@ async fn rejects_malicious_attachments_and_unauthorized_cross_caller_artifact_fe
             timeout_ms: None,
             attachment_count: 0,
         },
-        MAX_CONSULT_FRAME_LEN,
     )
-    .await
-    .unwrap();
-    let resp2: ConsultResponse = read_frame_limited_async(&mut c2, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    t2.await.unwrap();
+    .await;
     let child_id = match resp2 {
         ConsultResponse::SyncResult { invocation_id, .. } => invocation_id,
         other => panic!("expected SyncResult, got {other:?}"),
@@ -1002,23 +659,15 @@ async fn rejects_malicious_attachments_and_unauthorized_cross_caller_artifact_fe
         invocation_id: InvocationId::new(),
         ..caller
     };
-    let (mut c3, s3) = tokio::io::duplex(64 * 1024);
-    let r3 = router.clone();
-    let t3 = tokio::spawn(async move { r3.handle_stream(other_caller, Box::new(s3)).await });
-    write_frame_limited_async(
-        &mut c3,
+    let resp3 = rpc(
+        &router,
+        other_caller,
         &ConsultRequest::FetchArtifact {
             invocation_id: child_id,
             artifact_id: "secret.txt".to_owned(),
         },
-        MAX_CONSULT_FRAME_LEN,
     )
-    .await
-    .unwrap();
-    let resp3: ConsultResponse = read_frame_limited_async(&mut c3, MAX_CONSULT_FRAME_LEN)
-        .await
-        .unwrap();
-    t3.await.unwrap();
+    .await;
     assert!(matches!(
         resp3,
         ConsultResponse::Error { ref code, .. } if code == "unauthorized"

@@ -1,20 +1,13 @@
+#[path = "common/registry.rs"]
+mod registry;
+
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
-use axum::http::{StatusCode, header};
-use axum::response::Response;
-use axum::routing::get;
 use chrono::Utc;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use ma_core::config::{SchedulerConfig, VmmConfig, WorkspacesConfig};
 use ma_core::domain::{FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationStatus};
 use ma_core::ids::{BundleDigest, FlowRunId, InvocationId};
@@ -33,101 +26,12 @@ use ma_workspace::block_builder::ArchiveBlockBuilder;
 use ma_workspace::oci::{OciCacheConfig, OciImageCache};
 use ma_workspace::preparer::WorkspacePreReservationPreparer;
 use ma_workspace::workspace::{WorkspaceCache, WorkspaceCacheConfig};
+use registry::{ManifestGate, MockRegistry, build_gzip_layer, make_manifest};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::{Notify, watch};
 
 /// Upper bound for any single wait in this test; generous so slow CI hosts do not flake.
 const WAIT_LIMIT: Duration = Duration::from_secs(10);
-
-#[derive(Clone)]
-struct GatedRegistryState {
-    manifests: Arc<BTreeMap<String, Vec<u8>>>,
-    blobs: Arc<BTreeMap<String, Vec<u8>>>,
-    manifest_fetches: Arc<AtomicUsize>,
-    entered: Arc<Notify>,
-    /// Latch: stays open once set, so a release can never be lost by a late subscriber.
-    release: Arc<watch::Sender<bool>>,
-}
-
-async fn start_gated_registry(state: GatedRegistryState) -> SocketAddr {
-    let app = Router::new()
-        .route("/v2/{*rest}", get(handle_registry))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    addr
-}
-
-async fn handle_registry(
-    State(state): State<GatedRegistryState>,
-    AxumPath(rest): AxumPath<String>,
-) -> Response {
-    if let Some((_, digest)) = rest.rsplit_once("/manifests/") {
-        state.manifest_fetches.fetch_add(1, Ordering::SeqCst);
-        state.entered.notify_one();
-        let mut release = state.release.subscribe();
-        let _ = release.wait_for(|open| *open).await;
-        if let Some(bytes) = state.manifests.get(digest) {
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    header::CONTENT_TYPE,
-                    "application/vnd.oci.image.manifest.v1+json",
-                )
-                .body(Body::from(bytes.clone()))
-                .unwrap();
-        }
-    } else if let Some((_, digest)) = rest.rsplit_once("/blobs/")
-        && let Some(bytes) = state.blobs.get(digest)
-    {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .body(Body::from(bytes.clone()))
-            .unwrap();
-    }
-    Response::builder()
-        .status(StatusCode::NOT_FOUND)
-        .body(Body::empty())
-        .unwrap()
-}
-
-fn build_layer_and_manifest() -> (String, Vec<u8>, String, Vec<u8>) {
-    let mut tar_bytes = Vec::new();
-    let mut builder = tar::Builder::new(&mut tar_bytes);
-    let content = b"agent rootfs\n";
-    let mut header = tar::Header::new_gnu();
-    header.set_size(content.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, "etc/rootfs.txt", &content[..])
-        .unwrap();
-    builder.finish().unwrap();
-    drop(builder);
-    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-    gz.write_all(&tar_bytes).unwrap();
-    let layer_bytes = gz.finish().unwrap();
-    let layer_digest = format!("sha256:{}", hex::encode(Sha256::digest(&layer_bytes)));
-
-    let manifest_bytes = serde_json::to_vec(&json!({
-        "schemaVersion": 2,
-        "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "layers": [{
-            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
-            "digest": layer_digest,
-            "size": layer_bytes.len()
-        }]
-    }))
-    .unwrap();
-    let manifest_digest = format!("sha256:{}", hex::encode(Sha256::digest(&manifest_bytes)));
-    (manifest_digest, manifest_bytes, layer_digest, layer_bytes)
-}
 
 fn make_exec_request(
     flow_run_id: FlowRunId,
@@ -202,23 +106,22 @@ async fn insert_run(state: &SqliteStateStore, id: &FlowRunId) {
 )]
 #[tokio::test]
 async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
-    let (m_digest, m_bytes, l_digest, l_bytes) = build_layer_and_manifest();
+    let (l_digest, l_bytes) = build_gzip_layer(&[(
+        "etc/rootfs.txt",
+        b"agent rootfs
+",
+    )]);
+    let (m_digest, m_bytes) = make_manifest(&[(&l_digest, l_bytes.len())]);
     let mut manifests = BTreeMap::new();
     manifests.insert(m_digest.clone(), m_bytes);
     let mut blobs = BTreeMap::new();
     blobs.insert(l_digest, l_bytes);
 
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(watch::Sender::new(false));
-    let manifest_fetches = Arc::new(AtomicUsize::new(0));
-    let addr = start_gated_registry(GatedRegistryState {
-        manifests: Arc::new(manifests),
-        blobs: Arc::new(blobs),
-        manifest_fetches: Arc::clone(&manifest_fetches),
-        entered: Arc::clone(&entered),
-        release: Arc::clone(&release),
-    })
-    .await;
+    let gate = ManifestGate::default();
+    let mut registry = MockRegistry::new(manifests, blobs);
+    registry.gate = Some(gate.clone());
+    let manifest_fetches = Arc::clone(&registry.manifest_fetches);
+    let addr = registry.serve().await;
 
     let tmp = TempDir::new().unwrap();
     let runtime_dir = tmp.path().join("runtime");
@@ -302,7 +205,7 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
         .unwrap();
 
     // Wait until the single-flight OCI pull reaches the mock registry.
-    tokio::time::timeout(WAIT_LIMIT, entered.notified())
+    tokio::time::timeout(WAIT_LIMIT, gate.entered.notified())
         .await
         .expect("OCI pull never reached the gated registry");
     // Wait until both invocations are in pre-reservation prep while the registry is still gated.
@@ -327,7 +230,7 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
     assert_eq!(snap.used_memory_mib, 0);
 
     // Release the mock registry so both coalesced invocations finish prep & run.
-    release.send_replace(true);
+    gate.release.send_replace(true);
 
     let res1 = tokio::time::timeout(WAIT_LIMIT, h1.wait())
         .await

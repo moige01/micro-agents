@@ -327,10 +327,179 @@ struct ServiceInner {
     event_bus: EventBus,
     otlp: Option<OtlpHttpExporter>,
     config: ObservabilityServiceConfig,
-    health: Arc<RwLock<HealthSignals>>,
+    health: RwLock<HealthSignals>,
+}
+
+/// Required stores and probes an [`ObservabilityService`] reads from.
+///
+/// Passed to [`ObservabilityService::builder`]; also convertible from a
+/// `(state, objects, probe, metrics)` tuple.
+#[derive(Clone)]
+pub struct ObservabilityDeps {
+    /// Persistent Runtime state (Flow Runs, Invocations, Artifacts, alerts).
+    pub state: Arc<dyn StateStore>,
+    /// Object Store probed by `/readyz`.
+    pub objects: Arc<dyn ObjectStore>,
+    /// Host and per-sandbox resource probe sampled into the live ring buffer.
+    pub probe: Arc<dyn ResourceProbe>,
+    /// Time-partitioned SQLite rollup store backing timeseries queries.
+    pub metrics: SqliteMetricsStore,
+}
+
+impl Debug for ObservabilityDeps {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservabilityDeps")
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
+impl
+    From<(
+        Arc<dyn StateStore>,
+        Arc<dyn ObjectStore>,
+        Arc<dyn ResourceProbe>,
+        SqliteMetricsStore,
+    )> for ObservabilityDeps
+{
+    fn from(
+        (state, objects, probe, metrics): (
+            Arc<dyn StateStore>,
+            Arc<dyn ObjectStore>,
+            Arc<dyn ResourceProbe>,
+            SqliteMetricsStore,
+        ),
+    ) -> Self {
+        Self {
+            state,
+            objects,
+            probe,
+            metrics,
+        }
+    }
+}
+
+/// Builder for [`ObservabilityService`], created by [`ObservabilityService::builder`].
+///
+/// Every optional part defaults to a fresh in-memory instance (or none, for OTLP) when its
+/// setter is not called.
+pub struct ObservabilityServiceBuilder {
+    deps: ObservabilityDeps,
+    config: ObservabilityServiceConfig,
+    ring_buffer: Option<LiveRingBuffer>,
+    prometheus: Option<PrometheusRegistry>,
+    log_bus: Option<LogBus>,
+    event_bus: Option<EventBus>,
+    otlp: Option<OtlpHttpExporter>,
+}
+
+impl Debug for ObservabilityServiceBuilder {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObservabilityServiceBuilder")
+            .field("deps", &self.deps)
+            .field("config", &self.config)
+            .field("ring_buffer", &self.ring_buffer)
+            .field("prometheus", &self.prometheus)
+            .field("log_bus", &self.log_bus)
+            .field("event_bus", &self.event_bus)
+            .field("otlp_enabled", &self.otlp.is_some())
+            .finish()
+    }
+}
+
+impl ObservabilityServiceBuilder {
+    /// Sets the static [`ObservabilityServiceConfig`] (defaults to [`ObservabilityServiceConfig::default`]).
+    #[must_use]
+    pub fn config(mut self, config: ObservabilityServiceConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Sets the in-memory live [`LiveRingBuffer`] (for custom byte budgets).
+    #[must_use]
+    pub fn ring_buffer(mut self, ring_buffer: LiveRingBuffer) -> Self {
+        self.ring_buffer = Some(ring_buffer);
+        self
+    }
+
+    /// Sets the [`PrometheusRegistry`] (for custom `max_metric_series` bounds).
+    #[must_use]
+    pub fn prometheus(mut self, prometheus: PrometheusRegistry) -> Self {
+        self.prometheus = Some(prometheus);
+        self
+    }
+
+    /// Sets the live Port `5004` [`LogBus`].
+    #[must_use]
+    pub fn log_bus(mut self, log_bus: LogBus) -> Self {
+        self.log_bus = Some(log_bus);
+        self
+    }
+
+    /// Sets the multiplexed SSE [`EventBus`].
+    #[must_use]
+    pub fn event_bus(mut self, event_bus: EventBus) -> Self {
+        self.event_bus = Some(event_bus);
+        self
+    }
+
+    /// Attaches an opt-in host-only [`OtlpHttpExporter`].
+    #[must_use]
+    pub fn otlp_exporter(mut self, exporter: OtlpHttpExporter) -> Self {
+        self.otlp = Some(exporter);
+        self
+    }
+
+    /// Builds the [`ObservabilityService`], filling unset parts with their defaults.
+    #[must_use]
+    pub fn build(self) -> ObservabilityService {
+        let ObservabilityDeps {
+            state,
+            objects,
+            probe,
+            metrics,
+        } = self.deps;
+        ObservabilityService {
+            inner: Arc::new(ServiceInner {
+                state,
+                objects,
+                probe,
+                ring_buffer: self.ring_buffer.unwrap_or_default(),
+                metrics,
+                prometheus: self.prometheus.unwrap_or_default(),
+                log_bus: self.log_bus.unwrap_or_default(),
+                event_bus: self.event_bus.unwrap_or_default(),
+                otlp: self.otlp,
+                config: self.config,
+                health: RwLock::new(HealthSignals {
+                    vmm_healthy: true,
+                    vmm_detail: None,
+                    spawn_breaker_open: false,
+                    spawn_breaker_detail: None,
+                    connectors: BTreeMap::new(),
+                }),
+            }),
+        }
+    }
 }
 
 /// Unified observability facade powering CLI, Operator API, Web Dashboard, `/metrics`, and `/readyz`.
+///
+/// Clones share all state, including the health signals behind `/readyz`.
+///
+/// # Examples
+///
+/// ```no_run
+/// # fn demo(deps: ma_obs::service::ObservabilityDeps) {
+/// use ma_obs::service::{EventBus, ObservabilityService, ObservabilityServiceConfig};
+///
+/// let svc = ObservabilityService::builder(deps)
+///     .config(ObservabilityServiceConfig::default())
+///     .event_bus(EventBus::new(64, 64))
+///     .build();
+/// let _event = svc.publish_event("demo", serde_json::json!({}));
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct ObservabilityService {
     inner: Arc<ServiceInner>,
@@ -346,86 +515,17 @@ impl Debug for ObservabilityService {
 }
 
 impl ObservabilityService {
-    /// Constructs a new [`ObservabilityService`] with default in-memory ring buffer, Prometheus
-    /// registry, log bus, and event bus.
+    /// Starts an [`ObservabilityServiceBuilder`] over the required stores and probe.
     #[must_use]
-    pub fn new(
-        state: Arc<dyn StateStore>,
-        objects: Arc<dyn ObjectStore>,
-        probe: Arc<dyn ResourceProbe>,
-        metrics: SqliteMetricsStore,
-        config: ObservabilityServiceConfig,
-    ) -> Self {
-        Self {
-            inner: Arc::new(ServiceInner {
-                state,
-                objects,
-                probe,
-                ring_buffer: LiveRingBuffer::default(),
-                metrics,
-                prometheus: PrometheusRegistry::default(),
-                log_bus: LogBus::default(),
-                event_bus: EventBus::default(),
-                otlp: None,
-                config,
-                health: Arc::new(RwLock::new(HealthSignals {
-                    vmm_healthy: true,
-                    vmm_detail: None,
-                    spawn_breaker_open: false,
-                    spawn_breaker_detail: None,
-                    connectors: BTreeMap::new(),
-                })),
-            }),
-        }
-    }
-
-    /// Replaces the in-memory live [`LiveRingBuffer`] (useful for custom byte budgets in tests).
-    #[must_use]
-    pub fn with_ring_buffer(self, ring_buffer: LiveRingBuffer) -> Self {
-        Self::rebuild(self, |s| s.ring_buffer = ring_buffer)
-    }
-
-    /// Replaces the [`PrometheusRegistry`] (useful for custom `max_metric_series` bounds).
-    #[must_use]
-    pub fn with_prometheus(self, prometheus: PrometheusRegistry) -> Self {
-        Self::rebuild(self, |s| s.prometheus = prometheus)
-    }
-
-    /// Replaces the live Port `5004` [`LogBus`].
-    #[must_use]
-    pub fn with_log_bus(self, log_bus: LogBus) -> Self {
-        Self::rebuild(self, |s| s.log_bus = log_bus)
-    }
-
-    /// Replaces the multiplexed SSE [`EventBus`].
-    #[must_use]
-    pub fn with_event_bus(self, event_bus: EventBus) -> Self {
-        Self::rebuild(self, |s| s.event_bus = event_bus)
-    }
-
-    /// Attaches an opt-in host-only [`OtlpHttpExporter`].
-    #[must_use]
-    pub fn with_otlp_exporter(self, exporter: OtlpHttpExporter) -> Self {
-        Self::rebuild(self, |s| s.otlp = Some(exporter))
-    }
-
-    fn rebuild(self, mutate: impl FnOnce(&mut ServiceInner)) -> Self {
-        let mut inner = Arc::try_unwrap(self.inner).unwrap_or_else(|arc| ServiceInner {
-            state: Arc::clone(&arc.state),
-            objects: Arc::clone(&arc.objects),
-            probe: Arc::clone(&arc.probe),
-            ring_buffer: arc.ring_buffer.clone(),
-            metrics: arc.metrics.clone(),
-            prometheus: arc.prometheus.clone(),
-            log_bus: arc.log_bus.clone(),
-            event_bus: arc.event_bus.clone(),
-            otlp: arc.otlp.clone(),
-            config: arc.config.clone(),
-            health: Arc::clone(&arc.health),
-        });
-        mutate(&mut inner);
-        Self {
-            inner: Arc::new(inner),
+    pub fn builder(deps: impl Into<ObservabilityDeps>) -> ObservabilityServiceBuilder {
+        ObservabilityServiceBuilder {
+            deps: deps.into(),
+            config: ObservabilityServiceConfig::default(),
+            ring_buffer: None,
+            prometheus: None,
+            log_bus: None,
+            event_bus: None,
+            otlp: None,
         }
     }
 
