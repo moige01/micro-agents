@@ -8,7 +8,7 @@ without ad-hoc PowerShell quoting.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("sync", "rebuild-cli", "rebuild-guest", "test-kvm", "miri")]
+    [ValidateSet("sync", "linux", "rebuild-cli", "rebuild-guest", "test-kvm", "miri")]
     [string]$Action,
 
     [Parameter(Mandatory = $false)]
@@ -50,13 +50,15 @@ ARCH="$(uname -m)"
 MUSL_TARGET="${ARCH}-unknown-linux-musl"
 
 sync_workspace() {
-  echo "==> Syncing workspace (Cargo.toml, Cargo.lock, crates/) to ${REPO_WSL}..."
+  echo "==> Syncing workspace (Cargo.toml, Cargo.lock, rust-toolchain.toml, crates/, .agents/) to ${REPO_WSL}..."
   mkdir -p "$REPO_WSL"
-  cp "$REPO_WIN/Cargo.toml" "$REPO_WIN/Cargo.lock" "$REPO_WSL/"
-  rm -rf "$REPO_WSL/crates"
+  # rust-toolchain.toml pins the CI toolchain; .agents/ holds docs that ma-cli tests read.
+  cp "$REPO_WIN/Cargo.toml" "$REPO_WIN/Cargo.lock" "$REPO_WIN/rust-toolchain.toml" "$REPO_WSL/"
+  rm -rf "$REPO_WSL/crates" "$REPO_WSL/.agents"
   cp -R "$REPO_WIN/crates" "$REPO_WSL/crates"
-  find "$REPO_WSL/crates" "$REPO_WSL/Cargo.toml" "$REPO_WSL/Cargo.lock" \
-    -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lock' -o -name '*.sql' \) \
+  cp -R "$REPO_WIN/.agents" "$REPO_WSL/.agents"
+  find "$REPO_WSL/crates" "$REPO_WSL/.agents" "$REPO_WSL/Cargo.toml" "$REPO_WSL/Cargo.lock" "$REPO_WSL/rust-toolchain.toml" \
+    -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lock' -o -name '*.sql' -o -name '*.md' \) \
     -exec sed -i 's/\r$//' {} +
 }
 
@@ -66,6 +68,15 @@ cd "$REPO_WSL"
 case "$ACTION" in
   sync)
     echo "Workspace synced to ${REPO_WSL}."
+    ;;
+  linux)
+    rustup component add rustfmt clippy >/dev/null
+    echo "==> cargo fmt --check"
+    cargo fmt --all -- --check
+    echo "==> cargo clippy (Linux, all targets and features)"
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    echo "==> cargo test (Linux)"
+    cargo test --workspace --all-features --locked
     ;;
   rebuild-cli)
     echo "==> Running Linux tests (ma-vmm, ma-scheduler, ma-guest-supervisor)..."

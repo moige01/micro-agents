@@ -1,3 +1,6 @@
+#[path = "common/daemon.rs"]
+mod daemon;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -9,6 +12,7 @@ use axum::Router;
 use axum::routing::get;
 use bytes::Bytes;
 use chrono::Utc;
+use daemon::start_test_daemon;
 use http::StatusCode;
 use ma_cli::problem::ProblemDetails;
 use ma_cli::server::auth::{
@@ -17,7 +21,7 @@ use ma_cli::server::auth::{
 use ma_cli::server::listeners::{
     ConnectionLimits, ReloadableCertResolver, spawn_bound_http_listener_with_limits,
 };
-use ma_cli::server::{DaemonHandle, open_secret_provider, start_daemon_with_env};
+use ma_cli::server::{DaemonHandle, open_secret_provider};
 use ma_core::config::{
     ListenersConfig, OperatorListenerConfig, OperatorRole, OperatorTokenConfig, RuntimeConfig,
     SecretsConfig, WebhookListenerConfig,
@@ -171,7 +175,7 @@ fn fake_backend(exec_delay: Duration) -> Arc<FakeSandboxBackend> {
 }
 
 async fn start(cfg: RuntimeConfig, backend: Arc<FakeSandboxBackend>) -> (DaemonHandle, String) {
-    let daemon = start_daemon_with_env(cfg, backend, false, &BTreeMap::new())
+    let daemon = start_test_daemon(cfg, backend, &BTreeMap::new())
         .await
         .unwrap();
     let base = format!("http://{}", daemon.operator_http_addr().unwrap());
@@ -681,7 +685,7 @@ async fn webhook_ingress_hides_internal_error_details() {
     cfg.listeners.webhooks = WebhookListenerConfig {
         http_bind: Some("127.0.0.1:0".to_owned()),
     };
-    let daemon = start_daemon_with_env(cfg, fake_backend(Duration::ZERO), false, &BTreeMap::new())
+    let daemon = start_test_daemon(cfg, fake_backend(Duration::ZERO), &BTreeMap::new())
         .await
         .unwrap();
     let wh = daemon.webhook_http_addr().unwrap();
@@ -707,7 +711,7 @@ async fn startup_rejects_an_out_of_range_session_ttl() {
     let tmp = TempDir::new().unwrap();
     let mut cfg = runtime_config(&tmp.path().join("runtime"));
     cfg.listeners.operator.session_ttl = Some(Duration::MAX);
-    let err = start_daemon_with_env(cfg, fake_backend(Duration::ZERO), false, &BTreeMap::new())
+    let err = start_test_daemon(cfg, fake_backend(Duration::ZERO), &BTreeMap::new())
         .await
         .unwrap_err();
     assert!(

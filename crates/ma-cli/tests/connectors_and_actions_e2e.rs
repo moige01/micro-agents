@@ -1,3 +1,9 @@
+#[expect(
+    dead_code,
+    reason = "this test binary only needs start_test_daemon_with for its custom connectors"
+)]
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/mock_vcs.rs"]
 mod mock_vcs;
 #[path = "common/webhook_sig.rs"]
@@ -10,9 +16,10 @@ use std::time::Duration;
 use webhook_sig::sign_hmac;
 
 use axum::http::StatusCode;
+use daemon::start_test_daemon_with;
 use ma_cli::cli::context::CliExitCode;
 use ma_cli::cli::run_cli_with_exit;
-use ma_cli::server::start_daemon_with_connectors;
+use ma_cli::server::DaemonOptions;
 use ma_connectors::{ConnectorRegistry, GithubConnector, GitlabConnector};
 use ma_core::config::{CredentialProfile, RuntimeConfig};
 use ma_core::domain::{ActionRecord, ActionStatus, FlowRunStatus, Page};
@@ -308,12 +315,14 @@ async fn daemon_webhook_actions_approve_reject_resubmit_and_409_on_supersede_e2e
         ..FakeGuestScenario::default()
     }));
 
-    let daemon = start_daemon_with_connectors(
+    let daemon = start_test_daemon_with(
         cfg,
         Arc::clone(&fake_backend) as Arc<dyn SandboxBackend>,
-        false,
         &BTreeMap::new(),
-        registry,
+        DaemonOptions {
+            connectors: registry,
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();

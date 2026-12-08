@@ -34,6 +34,9 @@ jobs:
       - name: Check agent skills
         if: matrix.os == 'ubuntu-latest'
         run: just check-skills
+      - name: Check test conventions
+        if: matrix.os == 'ubuntu-latest'
+        run: just check-tests
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check

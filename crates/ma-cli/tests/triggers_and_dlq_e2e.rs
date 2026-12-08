@@ -1,3 +1,5 @@
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/operator_token.rs"]
 mod operator_token;
 #[path = "common/webhook_sig.rs"]
@@ -13,9 +15,9 @@ use std::time::Duration;
 use webhook_sig::sign_hmac;
 
 use async_trait::async_trait;
+use daemon::start_test_daemon;
 use http::StatusCode;
 use ma_cli::cli::{run_cli, run_cli_with_exit};
-use ma_cli::server::start_daemon_with_env;
 use ma_core::config::{
     CredentialProfile, ListenersConfig, OperatorListenerConfig, OperatorRole, RuntimeConfig,
     SecretsConfig, WebhookListenerConfig,
@@ -167,7 +169,7 @@ async fn webhook_ingress_enforces_hmac_size_cap_returns_202_deduplicates_and_dlq
         ..FakeGuestScenario::default()
     }));
 
-    let daemon = start_daemon_with_env(cfg, backend, false, &BTreeMap::new())
+    let daemon = start_test_daemon(cfg, backend, &BTreeMap::new())
         .await
         .unwrap();
     let wh_addr = daemon.webhook_http_addr().unwrap();
@@ -503,10 +505,9 @@ async fn local_trigger_cli_and_rbac_dispatch_events_and_cancel_cli_cancels_activ
         started: Arc::new(Notify::new()),
         cancel_received: Arc::new(AtomicBool::new(false)),
     });
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::clone(&backend) as Arc<dyn SandboxBackend>,
-        false,
         &BTreeMap::new(),
     )
     .await

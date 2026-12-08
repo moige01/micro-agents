@@ -64,7 +64,7 @@ Firecracker Sandboxes use per-Sandbox `cgroup v2` leaves (`memory.max` and `memo
 | `git`, `git-lfs` | Required/recommended by `micro-agents doctor` for host-staged Workspaces. |
 | `ca-certificates`, `curl`, `jq`, `tar`, `gzip`, `cpio` | OCI download, smoke-test JSON validation, and `initramfs.cpio.gz` packaging. |
 | `build-essential`, `cmake`, `pkg-config`, `musl-tools` | Compiling `micro-agents` (including `rusqlite` / `aws-lc-sys`) and static musl `ma-guest-supervisor` / `ma-consult-bin`. |
-| `rustup` + `x86_64-unknown-linux-musl` | Building host CLI and static musl guest binaries (skip with `-SkipRust`). |
+| `rustup` + `x86_64-unknown-linux-musl`, `rustfmt`, `clippy` | Building host CLI and static musl guest binaries; `just linux-wsl` runs fmt and clippy (skip with `-SkipRust`). |
 | `/usr/local/bin/micro-agents` | Pre-compiled `ma-cli` binary built from `~/src/micro-agents` (skip with `-SkipBuild` or `-SkipRust`). |
 | `firecracker`, `jailer` | Running real MicroVM Sandboxes (skip with `-SkipFirecracker`). |
 | `~/assets/assets.json` + `/var/lib/micro-agents/assets/` | Pinned `AssetManifest`, `vmlinux`, `initramfs.cpio.gz`, and `checksums.json` verified by `micro-agents init` (skip with `-SkipAssets`). |

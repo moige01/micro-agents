@@ -1,11 +1,14 @@
+#[path = "common/daemon.rs"]
+mod daemon;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
+use daemon::start_test_daemon;
 use http::{Method, StatusCode};
 use ma_cli::ipc::LocalIpcClient;
-use ma_cli::server::start_daemon_with_env;
 use ma_core::config::RuntimeConfig;
 use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
@@ -47,7 +50,7 @@ async fn daemon_wires_triggers_catalog_full_openapi_otlp_retention_and_scheduler
         format!("http://{otlp_addr}/v1/traces"),
     );
 
-    let daemon = start_daemon_with_env(cfg, backend, false, &env_vars)
+    let daemon = start_test_daemon(cfg, backend, &env_vars)
         .await
         .expect("daemon starts with scheduler, OTLP, and retention sweep");
 
@@ -245,7 +248,7 @@ async fn daemon_orphan_reaper_spares_live_flow_runner_sandbox_and_reports_stale_
         ..FakeGuestScenario::default()
     }));
 
-    let daemon = start_daemon_with_env(cfg, backend, false, &BTreeMap::new())
+    let daemon = start_test_daemon(cfg, backend, &BTreeMap::new())
         .await
         .expect("daemon boots cleanly");
     let client = LocalIpcClient::new(daemon.sock_path());

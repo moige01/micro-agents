@@ -108,6 +108,11 @@ Skip this step in review-only mode.
    change breaks something you cannot repair, revert that one change and report it as pending with the
    reason.
 5. Do not commit, push or reformat unrelated code. The user reviews the diff.
+6. When the fixes fan out to parallel subagents, give each its own worktree (`isolation: "worktree"`).
+   A worktree starts from the last commit, so with uncommitted work pending, first ask the user for a
+   WIP commit on a branch; agents sharing one tree break each other's builds mid-edit. Brief each
+   subagent with findings as `#N M-GUIDELINE-ID` and require the same pair in its report, then check
+   every returned pair against the review's numbering before reporting.
 
 Some changes reach beyond the reviewed code: breaking the public API of a crate others consume, adding a
 dependency (mimalloc, a logging crate, a fast hasher), moving crates or restructuring the workspace,

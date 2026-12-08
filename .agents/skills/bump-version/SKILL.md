@@ -24,8 +24,22 @@ Consult [`references/semver-classification.md`](./references/semver-classificati
    ```
 
    If uncommitted changes exist, stop and ask the user to commit or stash them before bumping.
-2. Read the current `version` under `[workspace.package]` in root `Cargo.toml`.
-3. Find the latest SemVer tag reachable from `HEAD`:
+2. Run every check the CI runs, locally:
+
+   ```bash
+   just release-check
+   ```
+
+   On failure, stop and report the failing step; a release starts from a green tree.
+3. Confirm the latest CI run on the remote default branch is green:
+
+   ```bash
+   gh run list --workflow ci.yml --branch main --limit 1 --json databaseId,headSha,conclusion
+   ```
+
+   If its `conclusion` is `failure`, read `gh run view <databaseId> --log-failed`, stop, and report the failures: a red `main` means a test is already broken or flaky, and tagging on top of it publishes that.
+4. Read the current `version` under `[workspace.package]` in root `Cargo.toml`.
+5. Find the latest SemVer tag reachable from `HEAD`:
 
    ```bash
    git tag -l "v*" --merged HEAD --sort=-v:refname
@@ -34,7 +48,7 @@ Consult [`references/semver-classification.md`](./references/semver-classificati
    - If no `v*` tag exists, record **initial tag** mode.
    - If a tag exists and its version differs from `[workspace.package].version`, flag the drift to the user before proposing a version.
 
-**Done when:** Working tree is clean, current `[workspace.package].version` is read, and the baseline tag (or initial-tag state) is confirmed.
+**Done when:** Working tree is clean, `just release-check` passed, the latest `main` CI run is green, current `[workspace.package].version` is read, and the baseline tag (or initial-tag state) is confirmed.
 
 ### 2. Inspect Git Changes Since the Last Version Tag
 
@@ -132,12 +146,21 @@ Present a concise proposal and wait for explicit user approval before modifying 
 
 **Done when:** Every workspace crate in `cargo metadata --no-deps` reports `<next>`, `git status --porcelain` is clean, and `git tag -n9 v<next>` + `git rev-parse 'v<next>^{commit}'` match `HEAD`.
 
-### 6. Report Summary
+### 6. Publish Branch First, Tag After CI
+
+The tag push reruns CI and a published tag should never need `--force`, so the tag goes out only after the bump commit is green on the remote. Push only when the user asks; otherwise print these commands in order:
+
+1. `git push origin <branch>`
+2. `just ci-watch`, and wait for the run on the bump commit to finish green. macOS-only code is checked only there.
+3. On a red run: fix forward on `<branch>`, push, re-tag locally with `git tag -d v<next>` and `git tag -a v<next> ...` (the tag is still unpublished), and repeat from 2.
+4. `git push origin v<next>`
+
+**Done when:** The CI run on the tagged commit is green and `git ls-remote --tags origin 'v<next>^{}'` points at it, or the user has the ordered commands.
+
+### 7. Report Summary
 
 Report concisely:
 
 1. Version transition (`<old>` -> `<next>`) and tag (`v<next>`) with target commit SHA.
 2. Files updated (`Cargo.toml`, `Cargo.lock`, or none for an initial tag) and verification results.
-3. Exact push commands for the user to run when ready:
-   - `git push origin <branch>` (if a bump commit was created)
-   - `git push origin v<next>`
+3. Publish state: pushed and CI-green, or the ordered commands from Step 6.

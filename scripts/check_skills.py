@@ -71,8 +71,16 @@ def check_writer_rules(errors: list[str]) -> None:
         errors.append(f"{rel(index)}: out of sync with rules/ (run scripts/sync_guidelines.py)")
 
 
+def check_claude_link(errors: list[str]) -> None:
+    """Claude Code loads .claude/skills; it must be a link to .agents/skills, not a copy."""
+    claude = ROOT / ".claude" / "skills"
+    if claude.exists() and claude.resolve() != SKILLS.resolve():
+        errors.append(".claude/skills: is a copy, not a link to .agents/skills (run `just link-skills`)")
+
+
 def main() -> int:
     errors: list[str] = []
+    check_claude_link(errors)
     for path in sorted(SKILLS.rglob("*.md")):
         if GENERATED in path.parents:
             continue

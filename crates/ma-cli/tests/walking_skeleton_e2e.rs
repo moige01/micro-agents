@@ -1,7 +1,12 @@
+#[path = "common/daemon.rs"]
+mod daemon;
+
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use daemon::start_test_daemon;
 use http::{Method, StatusCode, header};
 use ma_cli::cli::run_cli;
 use ma_cli::ipc::LocalIpcClient;
@@ -295,7 +300,7 @@ async fn end_to_end_validate_publish_run_inspect_and_problem_json() {
         runtime_dir: runtime_dir.clone(),
         ..RuntimeConfig::default()
     };
-    let daemon = start_daemon_with_wsl(cfg, Arc::clone(&fake) as Arc<_>, false)
+    let daemon = start_test_daemon(cfg, Arc::clone(&fake) as Arc<_>, &BTreeMap::new())
         .await
         .unwrap();
     let sock_str = daemon.sock_path().to_str().unwrap().to_owned();

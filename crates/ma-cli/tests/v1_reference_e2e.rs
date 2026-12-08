@@ -3,6 +3,8 @@
     reason = "end-to-end reference scenario verification exercises full cross-component daemon flows"
 )]
 
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/mock_vcs.rs"]
 mod mock_vcs;
 #[path = "common/webhook_sig.rs"]
@@ -26,6 +28,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use bytes::Bytes;
+use daemon::{start_test_daemon, start_test_daemon_with};
 use http::{Method, Request as HttpRequest};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -36,7 +39,7 @@ use ma_cli::cli::context::CliExitCode;
 use ma_cli::cli::run_cli_with_exit;
 use ma_cli::server::auth::hash_bearer_token;
 use ma_cli::server::runs::FlowRunDetailResponse;
-use ma_cli::server::{DaemonHandle, DaemonOptions, start_daemon, start_daemon_with_options};
+use ma_cli::server::{DaemonHandle, DaemonOptions};
 use ma_connectors::{ActionDispatchSpec, ConnectorRegistry, GithubConnector, GitlabConnector};
 use ma_core::config::{
     ConfigOverrides, CredentialProfile, OperatorRole, OperatorTokenConfig, load_runtime_config,
@@ -53,7 +56,6 @@ use ma_proxy::ca::SandboxCa;
 use ma_proxy::ssrf::OverrideDialer;
 use ma_vmm::fake::{FakeAsyncExecContext, FakeGuestScenario, FakeSandboxBackend};
 use ma_vmm::firecracker::{FirecrackerBackend, FirecrackerConfig};
-use ma_vmm::probe::FakeResourceProbe;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
@@ -583,10 +585,9 @@ impl ReferenceHarness {
             Arc::new(OverrideDialer::new().with_route("api.anthropic.com", anthropic_addr));
         let upstream_tls = tls_client_config_trusting_pem(&anthropic_ca_pem);
 
-        let daemon = start_daemon_with_options(
+        let daemon = start_test_daemon_with(
             cfg,
             Arc::clone(&backend) as Arc<dyn SandboxBackend>,
-            false,
             &BTreeMap::new(),
             DaemonOptions {
                 connectors,
@@ -594,9 +595,6 @@ impl ReferenceHarness {
                 proxy_upstream_tls: Some(upstream_tls),
                 allow_insecure_http_git: true,
                 retry_backoff: Some((Duration::from_millis(5), Duration::from_millis(10))),
-                resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
-                    16_384, 8, 100_000,
-                ))),
                 ..DaemonOptions::default()
             },
         )
@@ -814,9 +812,10 @@ async fn reference_bundle_validates_and_publishes_atomically_verbatim() {
     cfg.listeners.webhooks.http_bind = None;
     cfg.listeners.observability.http_bind = None;
 
-    let daemon = start_daemon(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()) as Arc<dyn SandboxBackend>,
+        &BTreeMap::new(),
     )
     .await
     .unwrap();
@@ -2097,10 +2096,9 @@ async fn real_kvm_firecracker_reference_scenario_e2e() {
     let dialer = Arc::new(OverrideDialer::new().with_route("api.anthropic.com", anthropic_addr));
     let upstream_tls = tls_client_config_trusting_pem(&anthropic_ca_pem);
 
-    let daemon = start_daemon_with_options(
+    let daemon = start_test_daemon_with(
         cfg,
         fc_backend,
-        false,
         &BTreeMap::new(),
         DaemonOptions {
             connectors,

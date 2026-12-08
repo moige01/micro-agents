@@ -1,13 +1,17 @@
+#[path = "common/daemon.rs"]
+mod daemon;
+
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use chrono::Utc;
+use daemon::start_test_daemon;
 use http_body_util::BodyExt;
 use ma_cli::ipc::LocalIpcClient;
 use ma_cli::problem::PROBLEM_JSON_CONTENT_TYPE;
 use ma_cli::server::audit::{EgressAuditListResponse, router_with_store};
-use ma_cli::server::start_daemon_with_wsl;
 use ma_core::config::RuntimeConfig;
 use ma_core::ids::{FlowRunId, InvocationId};
 use ma_core::traits::{AuditEntry, AuditStore};
@@ -145,10 +149,10 @@ async fn daemon_uds_serves_api_v1_audit_egress_from_telemetry_shards() {
     store.flush().await.expect("flush");
     drop(store);
 
-    let daemon = start_daemon_with_wsl(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::new(FakeGuestScenario::default())),
-        false,
+        &BTreeMap::new(),
     )
     .await
     .expect("start daemon");

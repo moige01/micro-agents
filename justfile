@@ -40,7 +40,6 @@ miri_toolchain := env("MA_MIRI_TOOLCHAIN", "nightly")
 export MIRIFLAGS := env("MIRIFLAGS", "-Zmiri-disable-isolation")
 
 # Optional WSL 2 distro overrides on Windows.
-wsl_distro := env("MA_WSL_DISTRO", "")
 wsl_sandbox_distro := env("MA_WSL_SANDBOX_DISTRO", "ma-sandbox")
 
 # List available recipes
@@ -51,8 +50,19 @@ default:
 setup-hooks:
     git config core.hooksPath .githooks
 
-# One-time local developer setup (git pre-push hook + cross-OS Rust std targets)
-setup: setup-hooks install-targets
+# Point Claude Code's .claude/skills at the tracked .agents/skills (replaces a stale copy)
+[windows]
+link-skills:
+    if (Test-Path .claude/skills) { if ((Get-Item .claude/skills).LinkType) { (Get-Item .claude/skills).Delete() } else { Remove-Item -Recurse -Force .claude/skills } }
+    New-Item -ItemType Directory -Force .claude | Out-Null
+    New-Item -ItemType Junction -Path .claude/skills -Target (Resolve-Path .agents/skills) | Out-Null
+
+[unix]
+link-skills:
+    rm -rf .claude/skills && mkdir -p .claude && ln -s ../.agents/skills .claude/skills
+
+# One-time local developer setup (git pre-push hook, skills link, cross-OS Rust std targets)
+setup: setup-hooks link-skills install-targets
 
 # ---------------------------------------------------------------------------
 # Core host recipes (native on Windows, Linux, and macOS)
@@ -61,6 +71,10 @@ setup: setup-hooks install-targets
 # Check agent skills: links resolve, line endings, rust-code-writer rules and index
 check-skills:
     {{ if os() == "windows" { "python" } else { "python3" } }} scripts/check_skills.py
+
+# Check test conventions clippy cannot express (daemon tests must use the fake resource probe)
+check-tests:
+    {{ if os() == "windows" { "python" } else { "python3" } }} scripts/check_tests.py
 
 # Format all Rust code
 fmt:
@@ -166,12 +180,12 @@ linux:
 macos:
     @{{just_cmd}} {{ if os() == "macos" { "_native-full" } else { "_macos-cross" } }}
 
-# Full native Linux fmt, clippy, build, and test via WSL 2 (Windows host only)
+# Full native Linux fmt, clippy, and test on a synced ext4 copy inside WSL2 ma-sandbox (Windows host only)
 [windows]
-linux-wsl distro=wsl_distro:
-    if ("{{distro}}" -ne "") { wsl.exe -d "{{distro}}" -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' } else { wsl.exe -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' }
+linux-wsl distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action linux -Distro "{{distro}}"
 
-# Sync current Windows workspace (Cargo.toml, Cargo.lock, crates/) onto native ext4 inside WSL2 ma-sandbox
+# Sync current Windows workspace (Cargo.toml, Cargo.lock, rust-toolchain.toml, crates/, .agents/) onto native ext4 inside WSL2 ma-sandbox
 [windows]
 wsl-sync distro=wsl_sandbox_distro:
     pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action sync -Distro "{{distro}}"
@@ -214,10 +228,18 @@ miri-wsl *args:
 # ---------------------------------------------------------------------------
 
 # Full local CI pipeline on the current host OS (mirrors .github/workflows/ci.yml)
-ci: fmt-check check-skills clippy build test dashboard
+ci: fmt-check check-skills check-tests clippy build test dashboard
 
 # Full local CI on host OS plus cross-OS clippy checks for Windows, Linux, and macOS
 all-os: ci check-windows check-linux check-macos
+
+# Every check the CI runs, locally, before a release: host CI, cross-OS clippy, musl, Miri,
+# and on Windows the native Linux suite in WSL2. macOS-only code still needs the GitHub run.
+[windows]
+release-check: ci check-all-os miri linux-wsl
+
+[unix]
+release-check: ci check-all-os miri
 
 # List recent GitHub Actions CI runs (ubuntu-latest, macos-latest, windows-latest)
 ci-status:

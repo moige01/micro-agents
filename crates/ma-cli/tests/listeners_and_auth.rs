@@ -1,3 +1,5 @@
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/operator_token.rs"]
 mod operator_token;
 
@@ -6,10 +8,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use daemon::start_test_daemon;
 use http::{StatusCode, header};
 use ma_cli::problem::{PROBLEM_JSON_CONTENT_TYPE, ProblemDetails};
 use ma_cli::server::auth::{IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER};
-use ma_cli::server::{DaemonOptions, start_daemon_with_env, start_daemon_with_options};
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
     RuntimeConfig, SecretsConfig, WebhookListenerConfig,
@@ -20,7 +22,7 @@ use ma_core::traits::SecretProvider;
 use ma_core::validate::ValidationMode;
 use ma_secrets::{EncryptedFileSecretProvider, MasterKey};
 use ma_store::{BundleStore, LocalFsObjectStore};
-use ma_vmm::{FakeGuestScenario, FakeResourceProbe, FakeSandboxBackend};
+use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -55,10 +57,9 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
         },
         ..RuntimeConfig::default()
     };
-    let err = start_daemon_with_env(
+    let err = start_test_daemon(
         cfg_no_auth,
         Arc::clone(&backend) as Arc<_>,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -79,14 +80,9 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
         },
         ..RuntimeConfig::default()
     };
-    let err = start_daemon_with_env(
-        cfg_no_tls,
-        Arc::clone(&backend) as Arc<_>,
-        false,
-        &BTreeMap::new(),
-    )
-    .await
-    .unwrap_err();
+    let err = start_test_daemon(cfg_no_tls, Arc::clone(&backend) as Arc<_>, &BTreeMap::new())
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("trust_proxy_tls"));
 
     // 3. Half-configured TLS (cert without key) -> fails fast
@@ -103,10 +99,9 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
         },
         ..RuntimeConfig::default()
     };
-    let err = start_daemon_with_env(
+    let err = start_test_daemon(
         cfg_half_tls,
         Arc::clone(&backend) as Arc<_>,
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -127,7 +122,7 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
         },
         ..RuntimeConfig::default()
     };
-    let handle = start_daemon_with_env(cfg_proxy_tls, backend, false, &BTreeMap::new())
+    let handle = start_test_daemon(cfg_proxy_tls, backend, &BTreeMap::new())
         .await
         .unwrap();
     assert!(handle.operator_http_addr().is_some());
@@ -179,18 +174,10 @@ async fn three_listeners_strictly_isolate_operator_webhook_and_observability_rou
         ..RuntimeConfig::default()
     };
 
-    // A fake probe keeps `/readyz` independent of the host's memory and PSI pressure.
-    let daemon = start_daemon_with_options(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
-        DaemonOptions {
-            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
-                16_384, 8, 100_000,
-            ))),
-            ..DaemonOptions::default()
-        },
     )
     .await
     .unwrap();
@@ -382,10 +369,9 @@ async fn operator_http_enforces_scoped_bearer_tokens_and_cookie_csrf_guards() {
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -645,7 +631,7 @@ steps:
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(cfg, fake, false, &BTreeMap::new())
+    let daemon = start_test_daemon(cfg, fake, &BTreeMap::new())
         .await
         .unwrap();
     let op_addr = daemon.operator_http_addr().unwrap();
@@ -742,10 +728,9 @@ async fn reload_handle_live_reloads_secrets_and_tls_certificates_without_restart
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await

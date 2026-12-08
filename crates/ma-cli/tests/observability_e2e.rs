@@ -1,3 +1,5 @@
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/operator_token.rs"]
 mod operator_token;
 
@@ -6,9 +8,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
+use daemon::{start_test_daemon, start_test_daemon_with};
 use http::StatusCode;
 use ma_cli::cli::run_cli_with_exit;
-use ma_cli::server::{DaemonOptions, start_daemon_with_options};
+use ma_cli::server::DaemonOptions;
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
     RuntimeConfig,
@@ -49,10 +52,9 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
     };
 
     let probe = Arc::new(FakeResourceProbe::with_capacity(16_384, 8, 100_000));
-    let daemon = start_daemon_with_options(
+    let daemon = start_test_daemon_with(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
         DaemonOptions {
             resource_probe: Some(Arc::clone(&probe) as Arc<_>),
@@ -292,17 +294,10 @@ async fn alerts_cli_reports_semantic_exit_codes() {
         runtime_dir: tmp.path().join("runtime"),
         ..RuntimeConfig::default()
     };
-    let daemon = start_daemon_with_options(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
-        DaemonOptions {
-            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
-                16_384, 8, 100_000,
-            ))),
-            ..DaemonOptions::default()
-        },
     )
     .await
     .unwrap();

@@ -1,12 +1,14 @@
 mod common;
+#[path = "common/daemon.rs"]
+mod daemon;
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
+use daemon::start_test_daemon;
 use ma_cli::cli::context::OutputStyle;
 use ma_cli::server::auth::hash_bearer_token;
-use ma_cli::server::start_daemon_with_env;
 use ma_core::config::{
     ListenersConfig, OperatorListenerConfig, OperatorRole, OperatorTokenConfig, RuntimeConfig,
     SecretsConfig,
@@ -96,10 +98,9 @@ async fn secrets_cli_set_list_delete_rotate_key_and_live_reload_into_daemon() {
     )
     .unwrap();
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -260,10 +261,9 @@ async fn cli_context_json_no_color_and_semantic_exit_codes_over_uds_and_authenti
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await

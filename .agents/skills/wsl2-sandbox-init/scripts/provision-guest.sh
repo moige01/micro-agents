@@ -172,6 +172,7 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
       curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
     fi
     \"\$HOME/.cargo/bin/rustup\" target add '${MUSL_TARGET}'
+    \"\$HOME/.cargo/bin/rustup\" component add rustfmt clippy
   "
 else
   echo "==> [5/8] Skipping Rust installation (--skip-rust)."

@@ -1,3 +1,5 @@
+#[path = "common/daemon.rs"]
+mod daemon;
 #[path = "common/operator_token.rs"]
 mod operator_token;
 
@@ -7,6 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
+use daemon::start_test_daemon;
 use http::{StatusCode, header};
 use ma_cli::problem::PROBLEM_JSON_CONTENT_TYPE;
 use ma_cli::server::dashboard::{
@@ -14,7 +17,6 @@ use ma_cli::server::dashboard::{
     embedded_dashboard_stats,
 };
 use ma_cli::server::runs::{ARTIFACT_CSP, MAX_ARTIFACT_PREVIEW_BYTES};
-use ma_cli::server::start_daemon_with_env;
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
     RuntimeConfig, WebhookListenerConfig,
@@ -115,10 +117,9 @@ async fn operator_http_serves_embedded_spa_with_strict_headers_cookie_auth_and_t
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await
@@ -314,10 +315,9 @@ async fn artifact_endpoints_enforce_attachment_csp_nosniff_1_mib_preview_cap_and
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    let daemon = start_test_daemon(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
-        false,
         &BTreeMap::new(),
     )
     .await
