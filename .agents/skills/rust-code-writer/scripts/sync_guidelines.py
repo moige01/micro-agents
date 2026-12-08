@@ -1,9 +1,10 @@
-"""Split Microsoft's Pragmatic Rust Guidelines into one reference file per section.
+"""Split Microsoft's Pragmatic Rust Guidelines into one rule file per guideline.
 
 Usage: python sync_guidelines.py [all.txt]
 
-Without an argument the upstream file is downloaded. Rewrites ../references/*.md,
-including INDEX.md (every guideline ID, its title and its one-line rationale).
+Without an argument the upstream file is downloaded. Rewrites ../rules/*.md (one
+file per guideline, named `<prefix>-<slug>.md`) and ../references/rule-index.md.
+Other files in ../references/ are hand-written and not touched.
 """
 
 import re
@@ -12,9 +13,40 @@ import urllib.request
 from pathlib import Path
 
 URL = "https://microsoft.github.io/rust-guidelines/agents/all.txt"
-OUT = Path(__file__).resolve().parent.parent / "references"
+SKILL_DIR = Path(__file__).resolve().parent.parent
+RULES = SKILL_DIR / "rules"
 LICENSE = f"<!-- Copyright (c) Microsoft Corporation. Licensed under the MIT license.\n     Source: {URL} -->\n\n"
-RULE = re.compile(r"^## (.+) \((M-[A-Z0-9-]+)\)(?:\n+<why>(.+?)</why>)?", re.M)
+RULE = re.compile(r"^## (.+?) \((M-[A-Z0-9-]+)\)(?: \{ #M-[A-Z0-9-]+ \})?\s*$", re.M)
+WHY = re.compile(r"\A\s*<why>(.+?)</why>\s*", re.S)
+LINK_DEF = re.compile(r"^\[(M-[A-Z0-9-]+)\]: \S+\s*$", re.M)
+IMAGE = re.compile(r"^(?:> ?)?!\[[^\]]*\]\([^)]*\)\n?", re.M)
+LINK_SITE = re.compile(r"\[([^\]]+)\]\(\.\./[^)]*\)")
+LINK_URL = re.compile(r"\]\((?:\.\./)[^)\s]*#(M-[A-Z0-9-]+)\)")
+LINK_USE = re.compile(r"\[([^\]]+)\]\[(M-[A-Z0-9-]+)\]|\[(M-[A-Z0-9-]+)\](?![(\[])")
+
+# Upstream section title (lowercased, "guidelines" removed) -> (file prefix, display name)
+CATEGORIES = {
+    "universal": ("uni", "Universal"),
+    "libraries ux": ("ux", "Library UX"),
+    "libraries resilience": ("resil", "Library Resilience"),
+    "libraries interoperability": ("interop", "Library Interoperability"),
+    "libraries building": ("build", "Library Building"),
+    "application": ("app", "Application"),
+    "correctness": ("safe", "Correctness and Safety"),
+    "documentation": ("doc", "Documentation"),
+    "performance": ("perf", "Performance"),
+    "macros": ("macro", "Macros"),
+    "ffi": ("ffi", "FFI"),
+    "project": ("proj", "Project"),
+    "ai": ("ai", "AI"),
+}
+
+
+def category(title: str) -> tuple[str, str]:
+    key = re.sub(r"\s+", " ", re.sub(r"[^a-z]+", " ", title.lower().replace("guidelines", ""))).strip()
+    if key not in CATEGORIES:
+        sys.exit(f"unknown upstream section {title!r}; add it to CATEGORIES")
+    return CATEGORIES[key]
 
 
 def main() -> None:
@@ -26,24 +58,58 @@ def main() -> None:
 
     # Sections are top-level headings that directly follow a `---` rule; this keeps
     # `# comment` lines inside code blocks from being mistaken for headings.
+    sections = []
     parts = re.split(r"^---\n+# (.+)\n", text, flags=re.M)[1:]
-    OUT.mkdir(exist_ok=True)
-    index = [LICENSE, "# Guideline index\n\nEvery guideline, the file that holds its full text, and why it exists.\n"]
-    total = 0
     for title, body in zip(parts[::2], parts[1::2]):
         body = re.sub(r"\n---\s*$", "", body.strip())
-        body = re.sub(r"^(## .+?) \{ #M-[A-Z0-9-]+ \}$", r"\1", body, flags=re.M)
-        rules = RULE.findall(body)
-        if not rules:  # upstream has a few empty placeholder sections
-            continue
-        name = re.sub(r"[^a-z]+", "-", title.lower().replace("guidelines", "")).strip("-") + ".md"
-        toc = "\n".join(f"- {rule_id}: {rule_title}" for rule_title, rule_id, _ in rules)
-        (OUT / name).write_text(f"{LICENSE}# {title}\n\n## Contents\n\n{toc}\n\n{body}\n", encoding="utf-8")
-        index.append(f"\n## {title} (`{name}`)\n")
-        index += [f"- **{rule_id}** {rule_title}. Why: {why or 'n/a'}" for rule_title, rule_id, why in rules]
-        total += len(rules)
-    (OUT / "INDEX.md").write_text("\n".join(index) + "\n", encoding="utf-8")
-    print(f"wrote {total} guidelines to {OUT}")
+        heads = list(RULE.finditer(body))
+        if heads:  # upstream has a few empty placeholder sections
+            sections.append((title, body, heads))
+
+    # Pass 1: assign every rule id its file name so cross-links can be rewritten.
+    files = {}
+    for title, _, heads in sections:
+        prefix, _ = category(title)
+        for h in heads:
+            files[h.group(2)] = f"{prefix}-{h.group(2).removeprefix('M-').lower()}"
+
+    def relink(m: re.Match) -> str:
+        rule_id = m.group(2) or m.group(3)
+        if rule_id not in files:
+            return m.group(0)
+        return f"[{m.group(1) or rule_id}]({files[rule_id]}.md)"
+
+    RULES.mkdir(exist_ok=True)
+    for old in RULES.glob("*.md"):
+        old.unlink()
+
+    index = []
+    for title, body, heads in sections:
+        prefix, display = category(title)
+        index.append(f"\n### {display} (`{prefix}-`)\n")
+        for i, h in enumerate(heads):
+            end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+            rule_title, rule_id = h.group(1), h.group(2)
+            chunk = body[h.end():end]
+            why = WHY.match(chunk)
+            if why:
+                chunk = chunk[why.end():]
+            chunk = LINK_URL.sub(lambda m: f"]({files.get(m.group(1), m.group(1))}.md)", chunk)
+            chunk = LINK_USE.sub(relink, LINK_DEF.sub("", chunk))
+            chunk = IMAGE.sub("", chunk)  # upstream images are not bundled
+            chunk = LINK_SITE.sub(r"\1", chunk).strip()  # site-relative pages are not bundled
+            summary = why.group(1).strip().rstrip(".") if why else "n/a"
+            name = files[rule_id]
+            (RULES / f"{name}.md").write_text(
+                f"{LICENSE}# {rule_title} ({rule_id})\n\n"
+                f"**Category:** {display}\n**Why:** {summary}.\n\n{chunk}\n",
+                encoding="utf-8",
+            )
+            index.append(f"- [{rule_id}](../rules/{name}.md): {rule_title}")
+
+    header = "# Rule index\n\nGenerated by `scripts/sync_guidelines.py`; one line per file in `rules/`.\n"
+    (SKILL_DIR / "references" / "rule-index.md").write_text(header + "\n".join(index) + "\n", encoding="utf-8")
+    print(f"wrote {len(files)} rules to {RULES}")
 
 
 if __name__ == "__main__":

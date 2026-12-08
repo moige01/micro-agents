@@ -31,6 +31,9 @@ jobs:
       - uses: taiki-e/install-action@just
       - name: Validate justfile
         run: just --list
+      - name: Check agent skills
+        if: matrix.os == 'ubuntu-latest'
+        run: just check-skills
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check

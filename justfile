@@ -46,6 +46,10 @@ setup: setup-hooks install-targets
 # Core host recipes (native on Windows, Linux, and macOS)
 # ---------------------------------------------------------------------------
 
+# Check agent skills: links resolve, line endings, rust-code-writer rules and index
+check-skills:
+    {{ if os() == "windows" { "python" } else { "python3" } }} scripts/check_skills.py
+
 # Format all Rust code
 fmt:
     {{cargo}} fmt --all
@@ -132,7 +136,7 @@ check-macos:
     @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
 
 # Run fmt + clippy across Windows, Linux (gnu + musl), and macOS (use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
-check-all-os: fmt-check check-windows check-linux check-musl check-macos
+check-all-os: fmt-check check-skills check-windows check-linux check-musl check-macos
 
 # ---------------------------------------------------------------------------
 # Per-OS build, check, and test recipes
@@ -180,7 +184,7 @@ test-kvm-wsl distro=wsl_sandbox_distro:
 # ---------------------------------------------------------------------------
 
 # Full local CI pipeline on the current host OS (mirrors .github/workflows/ci.yml)
-ci: fmt-check clippy build test dashboard
+ci: fmt-check check-skills clippy build test dashboard
 
 # Full local CI on host OS plus cross-OS clippy checks for Windows, Linux, and macOS
 all-os: ci check-windows check-linux check-macos
