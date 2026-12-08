@@ -1,14 +1,17 @@
 //! Real Linux/WSL 2 [`FirecrackerBackend`] implementing [`ma_core::traits::SandboxBackend`].
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ma_core::config::RuntimeConfig;
-use ma_core::ids::is_valid_sha256_hex;
+use ma_core::ids::{SandboxId, is_valid_sha256_hex};
 use ma_core::traits::{SandboxBackend, SandboxHandle, SandboxSpec, VmmError};
 use ma_proto::{PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER};
+use parking_lot::Mutex as SyncMutex;
 
 use crate::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
 use crate::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root};
@@ -120,13 +123,17 @@ pub fn resolve_rootfs_image_path(images_dir: &Path, image_ref: &str) -> Result<P
 #[derive(Debug, Clone)]
 pub struct FirecrackerBackend {
     config: FirecrackerConfig,
+    active_sandboxes: Arc<SyncMutex<BTreeSet<SandboxId>>>,
 }
 
 impl FirecrackerBackend {
     /// Creates a [`FirecrackerBackend`] with explicit configuration.
     #[must_use]
-    pub const fn new(config: FirecrackerConfig) -> Self {
-        Self { config }
+    pub fn new(config: FirecrackerConfig) -> Self {
+        Self {
+            config,
+            active_sandboxes: Arc::new(SyncMutex::new(BTreeSet::new())),
+        }
     }
 
     /// Creates a [`FirecrackerBackend`] configured from [`RuntimeConfig`].
@@ -140,6 +147,24 @@ impl FirecrackerBackend {
     pub const fn config(&self) -> &FirecrackerConfig {
         &self.config
     }
+
+    /// Returns a snapshot of Sandbox IDs currently owned by live handles from this backend.
+    #[must_use]
+    pub fn active_sandbox_ids(&self) -> BTreeSet<SandboxId> {
+        self.active_sandboxes.lock().clone()
+    }
+
+    /// Registers a synthetic active Sandbox ID so tests can verify `reap_orphans` skips live VMs.
+    #[cfg(feature = "test-util")]
+    pub fn register_active_sandbox_for_test(&self, sandbox_id: SandboxId) {
+        self.active_sandboxes.lock().insert(sandbox_id);
+    }
+
+    /// Unregisters a synthetic active Sandbox ID previously added in tests.
+    #[cfg(feature = "test-util")]
+    pub fn unregister_active_sandbox_for_test(&self, sandbox_id: &SandboxId) {
+        self.active_sandboxes.lock().remove(sandbox_id);
+    }
 }
 
 #[async_trait]
@@ -151,7 +176,8 @@ impl SandboxBackend for FirecrackerBackend {
     async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
         #[cfg(target_os = "linux")]
         {
-            linux_backend::spawn_firecracker(&self.config, spec).await
+            linux_backend::spawn_firecracker(&self.config, spec, Arc::clone(&self.active_sandboxes))
+                .await
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -163,10 +189,12 @@ impl SandboxBackend for FirecrackerBackend {
     }
 
     async fn reap_orphans(&self, runtime_dir: &Path) -> Result<u32, VmmError> {
+        let active = self.active_sandbox_ids();
         let mut reaped: u32 = 0;
 
         reaped = reaped.saturating_add(reap_stale_cgroups_platform(
             self.config.cgroup_root.as_deref(),
+            &active,
         ));
 
         let sandboxes_dir = runtime_dir.join("sandboxes");
@@ -177,6 +205,13 @@ impl SandboxBackend for FirecrackerBackend {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name
+                .parse::<SandboxId>()
+                .is_ok_and(|id| active.contains(&id))
+            {
                 continue;
             }
             #[cfg(target_os = "linux")]
@@ -191,21 +226,21 @@ impl SandboxBackend for FirecrackerBackend {
     }
 }
 
-fn reap_stale_cgroups_platform(cgroup_root: Option<&Path>) -> u32 {
+fn reap_stale_cgroups_platform(cgroup_root: Option<&Path>, active: &BTreeSet<SandboxId>) -> u32 {
     #[cfg(target_os = "linux")]
     {
-        linux_backend::reap_stale_cgroups(cgroup_root)
+        linux_backend::reap_stale_cgroups(cgroup_root, active)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = cgroup_root;
+        let _ = (cgroup_root, active);
         0
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux_backend {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{self, File, OpenOptions};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
@@ -216,6 +251,7 @@ mod linux_backend {
     use async_trait::async_trait;
     use ma_core::ids::SandboxId;
     use ma_core::traits::{AsyncStream, SandboxHandle, SandboxSpec, VmmError, VmmExitStatus};
+    use parking_lot::Mutex as SyncMutex;
     use tokio::net::{UnixListener, UnixStream};
     use tokio::process::{Child, Command as TokioCommand};
     use tokio::sync::Mutex;
@@ -231,10 +267,29 @@ mod linux_backend {
         IsolationMode, build_direct_launch_spec, build_jailer_launch_spec, check_kvm_device,
         pre_exec_set_pdeathsig_sigkill,
     };
+    use crate::pid_file::PidRecord;
 
     const PID_FILE_NAME: &str = "vmm.pid";
     const CONSOLE_LOG_NAME: &str = "console.log";
     const API_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    struct ActiveSandboxGuard {
+        id: SandboxId,
+        active: Arc<SyncMutex<BTreeSet<SandboxId>>>,
+    }
+
+    impl ActiveSandboxGuard {
+        fn register(id: SandboxId, active: Arc<SyncMutex<BTreeSet<SandboxId>>>) -> Self {
+            active.lock().insert(id.clone());
+            Self { id, active }
+        }
+    }
+
+    impl Drop for ActiveSandboxGuard {
+        fn drop(&mut self) {
+            self.active.lock().remove(&self.id);
+        }
+    }
 
     pub(super) struct FirecrackerSandboxHandle {
         id: SandboxId,
@@ -244,6 +299,8 @@ mod linux_backend {
         api_sock: PathBuf,
         sandbox_dir: PathBuf,
         cgroup: Option<CgroupLeaf>,
+        // Dropped last so `cgroup` and `sandbox_dir` are torn down before unregistering.
+        _active_guard: ActiveSandboxGuard,
     }
 
     #[expect(
@@ -253,7 +310,10 @@ mod linux_backend {
     pub(super) async fn spawn_firecracker(
         config: &FirecrackerConfig,
         spec: SandboxSpec,
+        active_sandboxes: Arc<SyncMutex<BTreeSet<SandboxId>>>,
     ) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        let active_guard = ActiveSandboxGuard::register(spec.sandbox_id.clone(), active_sandboxes);
+
         check_kvm_device(&config.kvm_device_path)?;
 
         ensure_file_exists(&config.kernel_image_path, "vmlinux kernel image")?;
@@ -383,7 +443,9 @@ mod linux_backend {
         );
 
         if let Some(raw_pid) = pid {
-            let _ = fs::write(spec.sandbox_dir.join(PID_FILE_NAME), raw_pid.to_string());
+            if let Some(record) = PidRecord::capture(raw_pid) {
+                let _ = record.write_to(spec.sandbox_dir.join(PID_FILE_NAME));
+            }
             if let Some(leaf) = &cgroup {
                 if let Err(err) = leaf.add_pid(raw_pid) {
                     tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
@@ -455,6 +517,7 @@ mod linux_backend {
             api_sock: launch.effective_api_sock,
             sandbox_dir: spec.sandbox_dir,
             cgroup,
+            _active_guard: active_guard,
         }))
     }
 
@@ -668,7 +731,10 @@ mod linux_backend {
         )))
     }
 
-    pub(super) fn reap_stale_cgroups(cgroup_root: Option<&Path>) -> u32 {
+    pub(super) fn reap_stale_cgroups(
+        cgroup_root: Option<&Path>,
+        active: &BTreeSet<SandboxId>,
+    ) -> u32 {
         let Some(root) = cgroup_root else {
             return 0;
         };
@@ -678,14 +744,27 @@ mod linux_backend {
         let mut count = 0_u32;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("ma-sbx_") {
+            let name_str = name.to_string_lossy();
+            let Some(id_str) = name_str.strip_prefix("ma-") else {
+                continue;
+            };
+            if !id_str.starts_with("sbx_") {
+                continue;
+            }
+            if id_str
+                .parse::<SandboxId>()
+                .is_ok_and(|id| active.contains(&id))
+            {
                 continue;
             }
             let path = entry.path();
             if !path.is_dir() {
                 continue;
             }
-            let _ = fs::write(path.join("cgroup.kill"), "1");
+            let kill_path = path.join("cgroup.kill");
+            if kill_path.exists() {
+                let _ = fs::write(&kill_path, "1");
+            }
             if fs::remove_dir(&path).is_ok() {
                 count = count.saturating_add(1);
             }
@@ -693,14 +772,13 @@ mod linux_backend {
         count
     }
 
+    /// Kills the recorded Firecracker child, but only while its PID still names that process.
     pub(super) fn kill_recorded_pid(sandbox_dir: &Path) {
-        let Ok(raw) = fs::read_to_string(sandbox_dir.join(PID_FILE_NAME)) else {
-            return;
-        };
-        if let Ok(pid) = raw.trim().parse::<libc::pid_t>()
-            && pid > 1
+        if let Some(record) = PidRecord::read_live(sandbox_dir.join(PID_FILE_NAME))
+            && let Ok(pid) = libc::pid_t::try_from(record.pid())
         {
-            // SAFETY: Killing a recorded stale Firecracker child PID during orphan reaping.
+            // SAFETY: `kill` takes plain integers; `read_live` confirmed `pid` (>= 2) still names
+            // the Firecracker child by its start time, so a reused PID is never signalled.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

@@ -292,6 +292,12 @@ secret = "gitlab_read_pat"
 host = "gitlab.com"
 ```
 
+> **GitHub Fine-Grained PAT note (personal/dev alternative to `github_app`):**
+>
+> - GitHub REST API (`api.github.com` polling and `vcs.pr.create_review`) accepts `Authorization: Bearer <pat>` via `type = "static_token"`.
+> - GitHub HTTPS `git clone` for **private** repos requires `Authorization: Basic base64("x-access-token:<pat>")` via a separate `type = "static_header"` profile (`hosts = ["github.com"]`, `header = "Authorization"`, `prefix = "Basic "`).
+> - GitHub rejects `approve` and `request_changes` (HTTP `422`) on PRs authored by the same account that owns the PAT; use `verdict: '"comment"'` when testing against your own PRs, or use a `github_app` / bot account.
+
 ---
 
 ## 5. Static Validation Checklist (`crates/ma-core/src/validate.rs`)

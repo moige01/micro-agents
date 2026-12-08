@@ -12,7 +12,7 @@ Source: `crates/ma-guest-supervisor/src/config.rs`, `crates/ma-guest-supervisor/
 | Privilege drop | PID 1 `chroot`s into merged rootfs and drops to unprivileged `agent_uid:agent_gid` | CLI binary & runtime libs must be world-readable/executable (`0755`/`0644`), placed outside `/root`. |
 | `PATH` | Prepends `/opt/micro-agents/bin`; defaults to `/opt/micro-agents/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` | Place CLI binary or wrapper in `/usr/local/bin` or `/usr/bin`. |
 | `HOME` | Defaults to `/tmp` when unset | Ensure `/tmp` is `1777` and CLI tolerates ephemeral `HOME=/tmp` (config/cache dirs). |
-| Egress proxy & CA | Injects `HTTP_PROXY`/`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`; appends `/etc/micro-agents/proxy-ca.pem` to `/etc/ssl/certs/ca-certificates.crt` | Include `ca-certificates` so `/etc/ssl/certs/ca-certificates.crt` exists. |
+| Egress proxy & CA | Injects `HTTP_PROXY`/`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`; appends `/etc/micro-agents/proxy-ca.pem` to `/etc/ssl/certs/ca-certificates.crt` | Include `ca-certificates` so `/etc/ssl/certs/ca-certificates.crt` exists. For Node 24+ CLIs using built-in `fetch` (`undici`), set `NODE_USE_ENV_PROXY=1` in the wrapper so `HTTP_PROXY`/`HTTPS_PROXY` are honored. |
 | Staged `/run/` inputs | `/run/input.json`, `/run/prompt.md`, `/run/inputs/*`, `/run/runtime/*` bind-mounted read-only (`0440`, `root:<agent_gid>`) | CLI must read `/run/prompt.md` without modifying it. |
 | Writable outputs | `/run/output.json` parent, `/run/artifacts/`, `/run/consultations/` owned by `agent_uid:agent_gid` | In `output_mode: file`, instruct or wrap the CLI to write JSON to `/run/output.json`. |
 | Workspace | Optional `/dev/vdc` mounted at `/workspace` (`read_only` or `read_write` overlay) | Include `/workspace` directory and `git` if workflows inspect repos. |
@@ -25,7 +25,7 @@ Source: `crates/ma-guest-supervisor/src/config.rs`, `crates/ma-guest-supervisor/
 | `claude` | `claude` | `--print --dangerously-skip-permissions --prompt-file /run/prompt.md` (+ `--output-format json --json-schema /run/runtime/output-schema.json` in `stdout_json`) | `--mcp-config /run/runtime/mcp-config.json` | Passes `/run/prompt.md` automatically. |
 | `codex` | `codex` | `exec --json` | `--config mcp_config=/run/runtime/mcp-config.json` + `CODEX_MCP_CONFIG` | Wrap or set `cli.args` so `/run/prompt.md` is fed to `codex exec`. |
 | `opencode` | `opencode` | `run --format json` | `OPENCODE_CONFIG=/run/runtime/mcp-config.json` | Wrap or set `cli.command` so `/run/prompt.md` is passed as the positional message to `opencode run`. |
-| `custom` | `/bin/sh` | `[]` | `MICRO_AGENTS_MCP_CONFIG` + `MICRO_AGENTS_CONSULT_BIN` | Use for `pi`, `agy`, or any other CLI via explicit `cli.command` / `cli.args` or wrapper script. |
+| `custom` | `/bin/sh` | `[]` | `MICRO_AGENTS_MCP_CONFIG` + `MICRO_AGENTS_CONSULT_BIN` | Use for `pi`, `agy`, or any other CLI via explicit `cli.command` / `cli.args` or wrapper script. For `pi` (`@earendil-works/pi-coding-agent`), set `PI_OFFLINE=1`, `PI_CODING_AGENT_DIR=/tmp/.pi/agent`, `NODE_USE_ENV_PROXY=1`; register OpenRouter `@preset/*` models in `$PI_CODING_AGENT_DIR/models.json` (`api: "openai-completions"`, `apiKey: "$OPENROUTER_API_KEY"`) for exact context/output limits with zero fallback warnings. |
 
 ### `stdout_json` Extraction (`cli_profile.rs`)
 

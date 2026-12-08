@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod alerts;
+pub mod assets;
 pub mod bundles;
 pub mod context;
 pub mod daemon;
@@ -60,6 +61,8 @@ pub struct Cli {
 pub enum Command {
     /// Initialize `<runtime_dir>`, starter `runtime.toml`, pinned guest/VMM assets, and OS services.
     Init(init::InitArgs),
+    /// Discover local guest/VMM assets and generate an `AssetManifest` (`assets.json`).
+    Assets(assets::AssetsArgs),
     /// Run host pre-flight diagnostics (`/dev/kvm`, WSL 2 `DrvFs`, tools, asset SHA-256, config guards).
     Doctor(doctor::DoctorArgs),
     /// Validate `runtime.toml` and declarative YAML manifests or export JSON Schemas.
@@ -132,33 +135,8 @@ where
 
     let style = OutputStyle::from_env(cli.json);
 
-    if let Command::Init(i_args) = &cli.command {
-        return init::execute(
-            i_args,
-            cli.config.as_deref(),
-            cli.runtime_dir.as_deref(),
-            cli.json,
-        )
-        .await
-        .map_err(CliError::from);
-    }
-    if let Command::Doctor(d_args) = &cli.command {
-        return doctor::execute(
-            d_args,
-            cli.config.as_deref(),
-            cli.runtime_dir.as_deref(),
-            cli.json,
-            style,
-        );
-    }
-    if let Command::Validate(v_args) = &cli.command {
-        return validate::execute(
-            v_args,
-            cli.config.as_ref(),
-            cli.runtime_dir.clone(),
-            cli.json,
-        )
-        .map_err(|err| CliError::validation(err.to_string()));
+    if let Some(result) = try_execute_offline(&cli, style).await {
+        return result;
     }
     if let Command::Approve(a_args) = &cli.command {
         let _ = actions::validate_approve_args(a_args)?;
@@ -177,7 +155,7 @@ where
     )?;
 
     match &cli.command {
-        Command::Init(_) | Command::Doctor(_) | Command::Validate(_) => {
+        Command::Init(_) | Command::Assets(_) | Command::Doctor(_) | Command::Validate(_) => {
             unreachable!("handled above")
         }
         Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json)
@@ -235,6 +213,42 @@ where
     T: Into<OsString> + Clone,
 {
     run_cli_with_exit(args).await.map_err(anyhow::Error::from)
+}
+
+async fn try_execute_offline(
+    cli: &Cli,
+    style: OutputStyle,
+) -> Option<std::result::Result<String, CliError>> {
+    match &cli.command {
+        Command::Init(i_args) => Some(
+            init::execute(
+                i_args,
+                cli.config.as_deref(),
+                cli.runtime_dir.as_deref(),
+                cli.json,
+            )
+            .await
+            .map_err(CliError::from),
+        ),
+        Command::Assets(a_args) => Some(assets::execute(a_args, cli.json)),
+        Command::Doctor(d_args) => Some(doctor::execute(
+            d_args,
+            cli.config.as_deref(),
+            cli.runtime_dir.as_deref(),
+            cli.json,
+            style,
+        )),
+        Command::Validate(v_args) => Some(
+            validate::execute(
+                v_args,
+                cli.config.as_ref(),
+                cli.runtime_dir.clone(),
+                cli.json,
+            )
+            .map_err(|err| CliError::validation(err.to_string())),
+        ),
+        _ => None,
+    }
 }
 
 async fn execute_status(

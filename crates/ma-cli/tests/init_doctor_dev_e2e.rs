@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,10 +34,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-use tokio::process::Command;
 use url::Url;
-
-const MICRO_AGENTS_BIN: &str = env!("CARGO_BIN_EXE_micro-agents");
 
 #[tokio::test]
 async fn init_creates_canonical_runtime_layout_and_starter_config_without_overwriting_existing() {
@@ -645,7 +644,7 @@ async fn doctor_cli_binary_emits_json_and_semantic_exit_code_on_failure() {
     let bad_cfg = tmp.path().join("bad-runtime.toml");
     fs::write(&bad_cfg, "schema_version = \"v1\"\nbogus_key = 123\n").unwrap();
 
-    let output = Command::new(MICRO_AGENTS_BIN)
+    let output = common::micro_agents_command()
         .args(["--config", bad_cfg.to_str().unwrap(), "--json", "doctor"])
         .output()
         .await

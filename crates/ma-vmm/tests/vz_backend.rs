@@ -789,3 +789,40 @@ async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_
     assert_eq!(exit.exit_code, Some(0));
     handle.destroy().await.unwrap();
 }
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn vz_reap_orphans_spares_active_sandboxes() {
+    use ma_core::config::RuntimeConfig;
+    use ma_core::traits::SandboxBackend;
+    use ma_vmm::vz::backend::{VzBackend, VzConfig};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vz_cfg = VzConfig::from_runtime_config(&RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    });
+    let backend = VzBackend::new(vz_cfg);
+
+    let active_id = SandboxId::new();
+    let stale_id = SandboxId::new();
+    backend.register_active_sandbox_for_test(active_id.clone());
+
+    let active_dir = tmp.path().join("sandboxes").join(active_id.as_str());
+    let stale_dir = tmp.path().join("sandboxes").join(stale_id.as_str());
+    fs::create_dir_all(&active_dir).unwrap();
+    fs::create_dir_all(&stale_dir).unwrap();
+
+    let reaped = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert_eq!(reaped, 1);
+    assert!(
+        active_dir.exists(),
+        "active vz sandbox dir must not be reaped"
+    );
+    assert!(!stale_dir.exists(), "stale vz sandbox dir must be reaped");
+
+    backend.unregister_active_sandbox_for_test(&active_id);
+    let reaped_after = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert_eq!(reaped_after, 1);
+    assert!(!active_dir.exists());
+}

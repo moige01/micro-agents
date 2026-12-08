@@ -2,8 +2,10 @@
 
 ## Rules
 
-- Rust (`*.rs`, `Cargo.toml`): write behavior changes and bug fixes test-first (TDD); coding guidelines are enforced by CI and `CODING_STANDARDS.md` at review time. Run build, format, clippy, and test tasks via `just` (see `justfile` / `just --list`), including `just check-all-os` for Windows, Linux, and macOS.
-- Functional changes (CLI, `runtime.toml`, manifests, VMM/Sandbox, security/secrets, HTTP API, observability): update `.agents/skills/micro-agents-guide/references/` (and `SKILL.md` if topics change) to stay in sync.
+- Rust (`*.rs`, `Cargo.toml`): write behavior changes and bug fixes through the `rust-code-writer` skill (test-first; replaces `tdd` for Rust), and ticket work through `/rust-implement`. Coding guidelines are enforced by CI and `CODING_STANDARDS.md` at review time. Run build, format, clippy, and test tasks via `just` (see `justfile` / `just --list`), including `just check-all-os` for Windows, Linux, and macOS.
+- Skills (`.agents/skills/**`): read `writing-for-agents` before editing; `just check-skills` validates links, line endings and rust-code-writer rules.
+- Windows shell is PowerShell 5.1 despite the `pwsh` label: no `-NoNewline` on `Set-Content`; write files with `[IO.File]::WriteAllText`.
+- Functional changes (CLI, `runtime.toml`, manifests, VMM/Sandbox, security/secrets, HTTP API, observability): update `.agents/skills/micro-agents-guide/references/` (and `SKILL.md` if topics change) and, for CLI changes, `.agents/skills/micro-agents/references/cli-reference.md` to stay in sync.
 - Releases: when finishing a releasable change on `main`, invoke the `bump-version` skill (`.agents/skills/bump-version/SKILL.md`) to bump `[workspace.package].version` and create the local `vX.Y.Z` tag.
 
 ## Agent skills

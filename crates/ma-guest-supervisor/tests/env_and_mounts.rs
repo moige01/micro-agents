@@ -4,6 +4,9 @@ use ma_guest_supervisor::config::{
     OPT_BIN_GUEST_PATH, PROXY_CA_GUEST_PATH, WorkspaceMountPlan, build_exec_env, merge_env_layers,
     plan_rootfs_overlay, plan_workspace_mount,
 };
+use ma_guest_supervisor::runtime::{
+    IFF_RUNNING_FLAG, IFF_UP_FLAG, LOOPBACK_IFACE, enable_loopback_flags, encode_iface_name,
+};
 use ma_proto::WorkspaceMode;
 
 #[test]
@@ -167,4 +170,32 @@ fn plans_rootfs_and_workspace_mounts_for_none_read_only_and_read_write() {
         }
         other => panic!("expected OverlayReadWrite, got {other:?}"),
     }
+}
+
+#[test]
+fn enable_loopback_flags_sets_up_and_running_while_preserving_existing_bits() {
+    let iff_loopback: i16 = 0x0008;
+    let updated = enable_loopback_flags(iff_loopback);
+    assert_eq!(updated, iff_loopback | IFF_UP_FLAG | IFF_RUNNING_FLAG);
+    assert_eq!(enable_loopback_flags(updated), updated);
+}
+
+#[test]
+fn encode_iface_name_validates_and_nul_pads_loopback_name() {
+    let encoded = encode_iface_name(LOOPBACK_IFACE).expect("lo must encode");
+    assert_eq!(&encoded[..3], b"lo\0");
+    assert!(encoded[2..].iter().all(|&b| b == 0));
+
+    assert!(encode_iface_name("").is_err(), "empty name must fail");
+    assert!(
+        encode_iface_name("lo\0x").is_err(),
+        "embedded NUL must fail"
+    );
+    assert!(
+        encode_iface_name("0123456789abcdef").is_err(),
+        "16-byte name without NUL room must fail"
+    );
+    let max_len = encode_iface_name("0123456789abcde").expect("15-byte name must encode");
+    assert_eq!(&max_len[..15], b"0123456789abcde");
+    assert_eq!(max_len[15], 0);
 }

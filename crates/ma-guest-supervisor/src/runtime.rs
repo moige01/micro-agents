@@ -8,6 +8,43 @@ use ma_proto::WorkspaceMode;
 use crate::error::SupervisorError;
 use crate::harvest::HarvestReport;
 
+/// Interface name for the kernel loopback device brought up by PID 1.
+pub const LOOPBACK_IFACE: &str = "lo";
+
+/// Linux `IFNAMSIZ` fixed buffer length for `ifreq::ifr_name` (including trailing NUL).
+pub const IFNAMSIZ: usize = 16;
+
+/// Linux `IFF_UP` interface flag bit (`<linux/if.h>`).
+pub const IFF_UP_FLAG: i16 = 0x0001;
+
+/// Linux `IFF_RUNNING` interface flag bit (`<linux/if.h>`).
+pub const IFF_RUNNING_FLAG: i16 = 0x0040;
+
+/// Returns `current_flags` with `IFF_UP | IFF_RUNNING` enabled.
+#[must_use]
+pub const fn enable_loopback_flags(current_flags: i16) -> i16 {
+    current_flags | IFF_UP_FLAG | IFF_RUNNING_FLAG
+}
+
+/// Encodes a network interface name into a NUL-terminated [`IFNAMSIZ`]-byte buffer for `ifreq`.
+///
+/// # Errors
+///
+/// Returns [`SupervisorError`] if `name` is empty, contains an interior NUL byte, or is too long
+/// to fit in [`IFNAMSIZ`] bytes with a trailing NUL terminator.
+pub fn encode_iface_name(name: &str) -> Result<[u8; IFNAMSIZ], SupervisorError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() >= IFNAMSIZ || bytes.contains(&0) {
+        return Err(SupervisorError::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid network interface name '{name}'"),
+        )));
+    }
+    let mut buf = [0_u8; IFNAMSIZ];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    Ok(buf)
+}
+
 /// Information discovered after assembling the guest `overlayfs` rootfs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RootfsContext {
@@ -202,7 +239,8 @@ mod linux_impl {
     use ma_proto::{WorkspaceMode, validate_relative_wire_path};
 
     use super::{
-        ChildExit, ExecRequest, GuestRuntime, LinuxGuestRuntime, ManagedChild, RootfsContext,
+        ChildExit, ExecRequest, GuestRuntime, LOOPBACK_IFACE, LinuxGuestRuntime, ManagedChild,
+        RootfsContext, enable_loopback_flags, encode_iface_name,
     };
     use crate::config::{
         LOWER_DIR, MERGED_DIR, OPT_BIN_GUEST_PATH, OPT_BIN_MODE, OPT_BIN_SRC, PROXY_CA_GUEST_PATH,
@@ -291,6 +329,7 @@ mod linux_impl {
     impl GuestRuntime for LinuxGuestRuntime {
         fn mount_rootfs_and_opt(&self) -> Result<RootfsContext, SupervisorError> {
             mount_essential_filesystems()?;
+            bring_up_loopback()?;
             wait_for_device(ROOTFS_BLOCK_DEVICE)?;
             wait_for_device(SCRATCH_BLOCK_DEVICE)?;
 
@@ -671,6 +710,56 @@ mod linux_impl {
             {
                 return Err(SupervisorError::from(err));
             }
+        }
+        Ok(())
+    }
+
+    struct OwnedFd(libc::c_int);
+
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            // SAFETY: `OwnedFd` exclusively owns this open file descriptor.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    #[cfg(target_env = "musl")]
+    const fn ioctl_request(req: libc::c_ulong) -> libc::Ioctl {
+        req as libc::Ioctl
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    const fn ioctl_request(req: libc::c_ulong) -> libc::Ioctl {
+        req
+    }
+
+    fn bring_up_loopback() -> Result<(), SupervisorError> {
+        let name_bytes = encode_iface_name(LOOPBACK_IFACE)?;
+        // SAFETY: Creating a standard AF_INET datagram socket with SOCK_CLOEXEC.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(SupervisorError::from(io::Error::last_os_error()));
+        }
+        let sock = OwnedFd(fd);
+
+        // SAFETY: `libc::ifreq` is a C POD struct where all-zero bytes are a valid initial value.
+        let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+        debug_assert_eq!(name_bytes.len(), std::mem::size_of_val(&ifr.ifr_name));
+        let dst = ifr.ifr_name.as_mut_ptr().cast::<u8>();
+        // SAFETY: `name_bytes` and `ifr.ifr_name` are both 16-byte non-overlapping buffers.
+        unsafe { std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), dst, name_bytes.len()) };
+
+        // SAFETY: `sock.0` is an open AF_INET socket and `&raw mut ifr` points to an initialized `ifreq`.
+        if unsafe { libc::ioctl(sock.0, ioctl_request(libc::SIOCGIFFLAGS), &raw mut ifr) } != 0 {
+            return Err(SupervisorError::from(io::Error::last_os_error()));
+        }
+        // SAFETY: `SIOCGIFFLAGS` populated the `ifru_flags` union field.
+        let current_flags = unsafe { ifr.ifr_ifru.ifru_flags };
+        ifr.ifr_ifru.ifru_flags = enable_loopback_flags(current_flags);
+
+        // SAFETY: `sock.0` is an open AF_INET socket and `&raw mut ifr` carries valid `ifru_flags`.
+        if unsafe { libc::ioctl(sock.0, ioctl_request(libc::SIOCSIFFLAGS), &raw mut ifr) } != 0 {
+            return Err(SupervisorError::from(io::Error::last_os_error()));
         }
         Ok(())
     }

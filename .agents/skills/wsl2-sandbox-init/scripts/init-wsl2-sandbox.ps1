@@ -207,19 +207,31 @@ if ($SkipRust) { $provisionArgs += "--skip-rust" }
 if ($SkipFirecracker) { $provisionArgs += "--skip-firecracker" }
 if ($SkipAssets) { $provisionArgs += "--skip-assets" }
 if ($shouldBuild) {
-    $provisionArgs += @("--repo-path", $resolvedRepoPath)
+    $provisionArgs += @("--repo-path", ($resolvedRepoPath -replace '\\', '/'))
 } else {
     $provisionArgs += "--skip-build"
 }
 
-# Pipe through tr -d '\r' inside WSL because PowerShell appends CRLF to piped strings
+# Write LF-only temp script so PowerShell/wsl.exe never mangles quotes or appends CRLF
 $scriptBody = (Get-Content -LiteralPath $provisionScriptPath -Raw) -replace "`r`n", "`n"
+$tmpProvision = [System.IO.Path]::GetTempFileName()
+try {
+    [System.IO.File]::WriteAllText($tmpProvision, $scriptBody, [System.Text.UTF8Encoding]::new($false))
+    $tmpProvisionFwd = $tmpProvision -replace '\\', '/'
+    $wslTmpProvision = (wsl.exe -d $DistroName -u root -- wslpath -a -u $tmpProvisionFwd).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslTmpProvision)) {
+        Write-Error "Aborting: failed resolving WSL path for temporary provisioning script."
+        exit 1
+    }
 
-Write-Host "==> Provisioning minimal micro-agents & rootfs.ext4 environment inside '$DistroName'..."
-$scriptBody | & wsl.exe -d $DistroName -u root -e sh -c 'tr -d "\r" | bash -s -- "$@"' _ @provisionArgs
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Aborting: guest provisioning inside '$DistroName' failed with exit code $LASTEXITCODE."
-    exit 1
+    Write-Host "==> Provisioning minimal micro-agents & rootfs.ext4 environment inside '$DistroName'..."
+    & wsl.exe -d $DistroName -u root -- bash $wslTmpProvision @provisionArgs
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Aborting: guest provisioning inside '$DistroName' failed with exit code $LASTEXITCODE."
+        exit 1
+    }
+} finally {
+    Remove-Item -LiteralPath $tmpProvision -Force -ErrorAction SilentlyContinue
 }
 
 # ---------------------------------------------------------------------------
@@ -234,6 +246,8 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "==> Verifying '$DistroName'..."
 $verifyCmd = @'
 set -eu
+EXPECT_MICRO_AGENTS="${1:-0}"
+EXPECT_ASSETS="${2:-0}"
 echo "User         : $(whoami)"
 echo "Runtime dir  : $(df -T /var/lib/micro-agents | awk 'NR==2 {print $7 " (" $2 ")"}')"
 echo "mke2fs       : $(mke2fs -V 2>&1 | head -n 1)"
@@ -302,10 +316,22 @@ fi
 
 $expectMicroAgents = if ($shouldBuild) { "1" } else { "0" }
 $expectAssets = if (-not $SkipAssets) { "1" } else { "0" }
-$verifyCmd | & wsl.exe -d $DistroName -e sh -c 'tr -d "\r" | EXPECT_MICRO_AGENTS="$1" EXPECT_ASSETS="$2" bash -l -s' _ $expectMicroAgents $expectAssets
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Verification inside '$DistroName' failed with exit code $LASTEXITCODE."
-    exit 1
+$tmpVerify = [System.IO.Path]::GetTempFileName()
+try {
+    [System.IO.File]::WriteAllText($tmpVerify, $verifyCmd, [System.Text.UTF8Encoding]::new($false))
+    $tmpVerifyFwd = $tmpVerify -replace '\\', '/'
+    $wslTmpVerify = (wsl.exe -d $DistroName -- wslpath -a -u $tmpVerifyFwd).Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslTmpVerify)) {
+        Write-Error "Failed resolving WSL path for temporary verification script."
+        exit 1
+    }
+    & wsl.exe -d $DistroName -- bash -l $wslTmpVerify $expectMicroAgents $expectAssets
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Verification inside '$DistroName' failed with exit code $LASTEXITCODE."
+        exit 1
+    }
+} finally {
+    Remove-Item -LiteralPath $tmpVerify -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ""

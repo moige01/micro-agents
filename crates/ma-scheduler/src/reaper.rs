@@ -26,6 +26,8 @@ pub struct ReapReport {
     pub stale_leases_cleared: u32,
     /// Count of unowned `<runtime_dir>/sandboxes/*` directories unlinked.
     pub dirs_removed: u32,
+    /// Identifiers / directory names of orphaned sandboxes reaped during this pass.
+    pub reaped_sandbox_ids: Vec<String>,
 }
 
 impl ReapReport {
@@ -124,6 +126,10 @@ impl OrphanReaper {
                 let _ = self.state.upsert_invocation(inv).await;
             }
             report.stale_leases_cleared = report.stale_leases_cleared.saturating_add(1);
+            let sbx_name = lease.sandbox_id.as_str().to_owned();
+            if !report.reaped_sandbox_ids.contains(&sbx_name) {
+                report.reaped_sandbox_ids.push(sbx_name);
+            }
         }
 
         // 3. Sweep any leftover `<runtime_dir>/sandboxes/*` entries not owned by an active sandbox.
@@ -146,19 +152,40 @@ impl OrphanReaper {
                 };
                 if remove_res.is_ok() {
                     report.dirs_removed = report.dirs_removed.saturating_add(1);
+                    if !report.reaped_sandbox_ids.contains(&name) {
+                        report.reaped_sandbox_ids.push(name);
+                    }
                 }
             }
         }
 
         if report.total_reaped() > 0 {
+            let message = if report.reaped_sandbox_ids.is_empty() {
+                format!(
+                    "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={})",
+                    report.backend_orphans, report.stale_leases_cleared, report.dirs_removed
+                )
+            } else {
+                format!(
+                    "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={}, sandboxes=[{}])",
+                    report.backend_orphans,
+                    report.stale_leases_cleared,
+                    report.dirs_removed,
+                    report.reaped_sandbox_ids.join(", ")
+                )
+            };
+            tracing::warn!(
+                backend_orphans = report.backend_orphans,
+                stale_leases = report.stale_leases_cleared,
+                dirs = report.dirs_removed,
+                sandboxes = ?report.reaped_sandbox_ids,
+                "{message}"
+            );
             let alert = AlertRecord {
                 id: AlertId::new(),
                 code: "orphan_reaped".to_owned(),
                 severity: "warning".to_owned(),
-                message: format!(
-                    "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={})",
-                    report.backend_orphans, report.stale_leases_cleared, report.dirs_removed
-                ),
+                message,
                 acknowledged: false,
                 created_at: Utc::now(),
             };

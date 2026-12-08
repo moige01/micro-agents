@@ -184,3 +184,148 @@ async fn daemon_wires_triggers_catalog_full_openapi_otlp_retention_and_scheduler
     // 6. Graceful shutdown drains SandboxScheduler and stops listeners cleanly
     daemon.shutdown().await.expect("daemon shuts down cleanly");
 }
+
+fn single_step_review_bundle() -> Value {
+    json!({
+        "bundle": {
+            "triggers": [],
+            "agents": [
+                {
+                    "schema_version": "v1",
+                    "name": "reviewer",
+                    "version": "1.0.0",
+                    "image": format!("ghcr.io/acme/agent@sha256:{}", "b".repeat(64)),
+                    "resources": { "vcpus": 1, "memory_mib": 256, "scratch_disk_mib": 256 },
+                    "timeout": "1m",
+                    "cli": { "profile": "custom", "output_mode": "file", "command": "true" },
+                    "input_schema": { "type": "object" },
+                    "output_schema": {
+                        "type": "object",
+                        "required": ["summary"],
+                        "properties": { "summary": { "type": "string" } }
+                    },
+                    "prompt_template": "review"
+                }
+            ],
+            "flows": [
+                {
+                    "schema_version": "v1",
+                    "name": "pr-review",
+                    "triggers": [],
+                    "steps": [
+                        { "id": "review", "kind": "invocation", "agent": "reviewer@^1.0" }
+                    ]
+                }
+            ]
+        }
+    })
+}
+
+#[tokio::test]
+async fn daemon_orphan_reaper_spares_live_flow_runner_sandbox_and_reports_stale_ids() {
+    use ma_core::ids::SandboxId;
+    use tokio::sync::Notify;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    };
+    let on_exec_started = Arc::new(Notify::new());
+    let hold_gate = Arc::new(Notify::new());
+    let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
+        output_json: Some(br#"{"summary":"ok"}"#.to_vec()),
+        on_exec_started: Some(Arc::clone(&on_exec_started)),
+        hold_gate: Some(Arc::clone(&hold_gate)),
+        ..FakeGuestScenario::default()
+    }));
+
+    let daemon = start_daemon_with_env(cfg, backend, false, &BTreeMap::new())
+        .await
+        .expect("daemon boots cleanly");
+    let client = LocalIpcClient::new(daemon.sock_path());
+
+    let pub_resp = client
+        .request(
+            Method::POST,
+            "/api/v1/bundles",
+            Some(&single_step_review_bundle()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_resp.status, StatusCode::CREATED);
+
+    let run_client = LocalIpcClient::new(daemon.sock_path());
+    let run_task = tokio::spawn(async move {
+        run_client
+            .request(
+                Method::POST,
+                "/api/v1/flows/pr-review/runs",
+                Some(&json!({ "input": {} })),
+            )
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), on_exec_started.notified())
+        .await
+        .expect("FlowRunner sandbox started executing");
+
+    let list_resp = client
+        .request(Method::GET, "/api/v1/flow-runs", None)
+        .await
+        .unwrap();
+    let list_json: Value = serde_json::from_slice(&list_resp.body).unwrap();
+    let run_id = list_json["items"][0]["id"]
+        .as_str()
+        .expect("running flow run id")
+        .to_owned();
+    let run_detail = client
+        .request(Method::GET, &format!("/api/v1/flow-runs/{run_id}"), None)
+        .await
+        .unwrap();
+    let run_json: Value = serde_json::from_slice(&run_detail.body).unwrap();
+    let live_sbx_id = run_json["invocations"][0]["sandbox_id"]
+        .as_str()
+        .expect("active invocation has sandbox_id")
+        .to_owned();
+    let stale_sbx_id = SandboxId::new();
+
+    let live_dir = tmp.path().join("sandboxes").join(&live_sbx_id);
+    let stale_dir = tmp.path().join("sandboxes").join(stale_sbx_id.as_str());
+    fs::create_dir_all(&live_dir).unwrap();
+    fs::create_dir_all(&stale_dir).unwrap();
+
+    let report = daemon.orphan_reaper().reap_once().await.unwrap();
+    assert_eq!(report.dirs_removed, 1);
+    assert_eq!(
+        report.reaped_sandbox_ids,
+        vec![stale_sbx_id.as_str().to_owned()]
+    );
+    assert!(live_dir.exists(), "must spare live sandbox '{live_sbx_id}'");
+    assert!(!stale_dir.exists(), "must reap stale '{stale_sbx_id}'");
+
+    let alerts_resp = client
+        .request(Method::GET, "/api/v1/alerts", None)
+        .await
+        .unwrap();
+    let alerts_json: Value = serde_json::from_slice(&alerts_resp.body).unwrap();
+    let items = alerts_json["items"].as_array().unwrap();
+    assert!(items.iter().any(|a| {
+        a["code"] == "orphan_reaped"
+            && a["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(stale_sbx_id.as_str()))
+    }));
+
+    hold_gate.notify_waiters();
+    let run_resp = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("run task finished")
+        .expect("run task join ok");
+    assert_eq!(run_resp.status, StatusCode::CREATED);
+    let finished: Value = serde_json::from_slice(&run_resp.body).unwrap();
+    assert_eq!(finished["flow_run"]["status"], "succeeded");
+
+    daemon.shutdown().await.expect("daemon shuts down cleanly");
+}

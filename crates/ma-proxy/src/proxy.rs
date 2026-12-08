@@ -24,7 +24,8 @@ use ma_core::traits::{
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::Notify;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 
@@ -282,7 +283,11 @@ impl CredentialProxy {
         }
 
         let inner = Arc::clone(&self.inner);
-        let io = TokioIo::new(stream);
+        let activity = Arc::new(Notify::new());
+        let io = TokioIo::new(ActivityTrackingIo {
+            inner: stream,
+            activity: Arc::clone(&activity),
+        });
         let conn = server_http1::Builder::new()
             .preserve_header_case(true)
             .title_case_headers(true)
@@ -297,12 +302,19 @@ impl CredentialProxy {
             )
             .with_upgrades();
 
+        let idle = self.inner.quotas.idle_timeout();
         let term = self.inner.termination_token.clone();
         tokio::select! {
             res = conn => {
                 if let Err(err) = res {
                     tracing::debug!(error = %err, "Port 5002 proxy HTTP connection ended");
                 }
+            }
+            () = wait_for_idle(&activity, idle) => {
+                tracing::debug!(
+                    idle_secs = idle.as_secs(),
+                    "Port 5002 proxy HTTP connection closed due to idle timeout"
+                );
             }
             () = term.cancelled() => {
                 tracing::info!("Port 5002 proxy connection closed due to sandbox termination");
@@ -528,19 +540,6 @@ async fn check_sentinels_or_deny(
 }
 
 async fn handle_connect(inner: Arc<ProxyInner>, req: Request<Incoming>) -> Response<ProxyBody> {
-    let Ok(permit) = inner.quotas.try_acquire_owned_connection() else {
-        return deny_and_audit(
-            &inner,
-            "",
-            0,
-            "CONNECT",
-            "quota_connections_exceeded",
-            StatusCode::TOO_MANY_REQUESTS,
-            "egress connection quota exceeded",
-        )
-        .await;
-    };
-
     let Some((host, port)) = extract_connect_authority(req.uri()) else {
         return deny_and_audit(
             &inner,
@@ -550,6 +549,19 @@ async fn handle_connect(inner: Arc<ProxyInner>, req: Request<Incoming>) -> Respo
             "invalid_connect_authority",
             StatusCode::BAD_REQUEST,
             "invalid CONNECT authority",
+        )
+        .await;
+    };
+
+    let Ok(permit) = inner.quotas.try_acquire_owned_connection() else {
+        return deny_and_audit(
+            &inner,
+            &host,
+            port,
+            "CONNECT",
+            "quota_connections_exceeded",
+            StatusCode::TOO_MANY_REQUESTS,
+            "egress connection quota exceeded",
         )
         .await;
     };
@@ -835,10 +847,16 @@ async fn run_selective_mitm<C>(
     let host_svc = host.clone();
     let l7_svc = l7_profile.clone();
 
+    let activity = Arc::new(Notify::new());
+    let tracked_tls = ActivityTrackingIo {
+        inner: tls_stream,
+        activity: Arc::clone(&activity),
+    };
+
     let conn = server_http1::Builder::new()
         .preserve_header_case(true)
         .serve_connection(
-            TokioIo::new(tls_stream),
+            TokioIo::new(tracked_tls),
             service_fn(move |req| {
                 let inner = Arc::clone(&inner_svc);
                 let first_upstream = Arc::clone(&first_upstream);
@@ -859,6 +877,13 @@ async fn run_selective_mitm<C>(
             if let Err(err) = res {
                 tracing::debug!(host = %host, error = %err, "MITM HTTP connection closed");
             }
+        }
+        () = wait_for_idle(&activity, idle) => {
+            tracing::debug!(
+                host = %host,
+                idle_secs = idle.as_secs(),
+                "MITM HTTP connection closed due to idle timeout"
+            );
         }
         () = term.cancelled() => {
             tracing::info!(host = %host, "MITM HTTP connection terminated due to sandbox kill");
@@ -1343,6 +1368,65 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> 
             body.as_bytes(),
         ))))
         .expect("static text response must build")
+}
+
+/// Async stream wrapper notifying `activity` whenever bytes are read or written so idle
+/// HTTP/1.1 keep-alive connections can be reaped cleanly after `EgressQuotas::idle_timeout`.
+struct ActivityTrackingIo<S> {
+    inner: S,
+    activity: Arc<Notify>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackingIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.activity.notify_one();
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            self.activity.notify_one();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn wait_for_idle(activity: &Notify, idle: Duration) {
+    let sleep = tokio::time::sleep(idle);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = activity.notified() => {
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+            }
+            () = &mut sleep => break,
+        }
+    }
 }
 
 async fn copy_bidirectional_with_quota<A, B>(

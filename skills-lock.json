@@ -1,0 +1,65 @@
+{
+  "skills": {
+    "agent-tester": {
+      "computedHash": "9ce6ed9bfef340e1dd7a545a975c427973cc67f95bf414ea7c8a3cfc63552a8b",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "build-agent-rootfs": {
+      "computedHash": "f29f0a5808b746d9407b6511a3b4da11eb806ef485af8735bf22bd1fc89963e8",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "bump-version": {
+      "computedHash": "0b53489bca5b588abee9debb6f761990db6795bf36e4e01f99b0fcff42f65a0c",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "check-spec": {
+      "computedHash": "232a0b9988e564b268279a9ec5a693f480b3e4b40eb1212e904015ee51722957",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "codebase-explorer": {
+      "computedHash": "0df430f8ebc62f586531a159f6f0d2db3688f7847fe7b536cf0b2f73b5a6d57f",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "create-manifest-bundle": {
+      "computedHash": "4f1f72a6c9296fd0984ebc0c30fb72299661ad821a7464e78f4a0f0d636f4f36",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "micro-agents": {
+      "computedHash": "e13a07a7fdb23a6ac9b22405fee7ce25e10b0b963f24975973e4efa8b38c77f9",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "micro-agents-guide": {
+      "computedHash": "40e6c7fc529b210e0fe4787bd0d3900c4ea54812e53f3cc9bfb0753af56a35d8",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "rust-code-review": {
+      "computedHash": "b601d843c8e66c623c5aa7dcca06b64f6e14e03625f4af3e11a1a65a81f85f2b",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "rust-code-writer": {
+      "computedHash": "a1d1d517e5cef098ff2163e499503b8a66da85f34bd4d167bf9c0f14262baef8",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "rust-implement": {
+      "computedHash": "c1c29dd26c29a8c85434e768af52890754690e3e68d7c3e0346a1876350a6552",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    },
+    "wsl2-sandbox-init": {
+      "computedHash": "f6270500f1a78338b8cd184b1edfa201b2628ff755a3b7040a4f8181bf31338b",
+      "source": "./.agents/skills",
+      "sourceType": "local"
+    }
+  },
+  "version": 2
+}

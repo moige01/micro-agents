@@ -20,12 +20,19 @@ Global flags (valid before or after the subcommand):
 
 ---
 
-## Supported Subcommands (19)
+## Supported Subcommands
 
 ### Setup, Diagnostics & Validation
 
 - **`micro-agents init`** `[--service] [--platform linux|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]`
   - Initializes `<runtime_dir>`, starter `runtime.toml`, SHA-256-verified guest/VMM assets, and optional OS service unit (`systemd` on Linux, `launchd` on macOS).
+- **`micro-agents assets init`** `[--platform linux|macos] [--search-dir <dir>]... [--firecracker <path>] [--jailer <path>] [--vmlinux <path>] [--initramfs <path>] [--vz-helper <path>] [--url-mode auto|relative|file | --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]`
+  - Runs offline (no daemon, IPC socket, or `runtime.toml` required) to discover local guest/VMM assets, compute lowercase 64-hex SHA-256 digests, and atomically write an `AssetManifest` (`assets.json`) directly consumable by `micro-agents init --assets-manifest`.
+  - Linux catalog: `firecracker` (required, executable), `jailer` (optional, executable — included automatically when found and silently omitted when absent; explicit `--jailer` with missing/invalid path exits `2`), `vmlinux` (required), `initramfs.cpio.gz` (required).
+  - macOS catalog: `micro-agents-vz-helper` (required, executable), `vmlinux` (required), `initramfs.cpio.gz` (required).
+  - Discovery priority: explicit per-asset flags → repeatable `--search-dir` in CLI order (defaults to `.`, exact canonical filenames only) → executable-only fallback (`PATH` for `firecracker`, `jailer`, `micro-agents-vz-helper`, plus current-executable sibling directory for `micro-agents-vz-helper`). Never implicitly searches `<runtime_dir>/assets`.
+  - URL modes: `--url-mode auto` (default: co-located filename when in `--output`'s parent dir, otherwise `file://` URL), `--url-mode relative` (canonical name), `--url-mode file` (`file://` URL), or mutually exclusive `--base-url <url>` (`<trimmed-base-url>/<canonical-name>`).
+  - Defaults: `--output ./assets.json`, `--manifest-version <cli-version>`, `--url-mode auto`. Refuses to overwrite an existing `--output` without `--force` (exit code `4`); missing required assets exit `1` without writing unless `--allow-partial` is set (still exits `1` if zero assets are found).
 - **`micro-agents doctor`** `[--platform linux|macos] [--kvm-device <path>]`
   - Pre-flight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset SHA-256 checksums, and `runtime.toml` security guards.
 - **`micro-agents validate`** `[dir]` `[--dev] [--export-schemas <out_dir>]`
@@ -115,7 +122,7 @@ Global flags (valid before or after the subcommand):
 | `1` | Operational, I/O, or server error (`5xx`). |
 | `2` | Usage, argument, syntax, ID-prefix, or validation error (`400`, `422`), including `--all` on `approve`/`reject`. |
 | `3` | Daemon unreachable, missing socket, or not ready (`503`). |
-| `4` | Auth, authorization, conflict, or policy rejection (`401`, `403`, `409`, or remote `secrets set | delete | rotate-key`). |
+| `4` | Auth, authorization, conflict, or policy rejection (`401`, `403`, `409`, existing `--output` without `--force` on `assets init`, or remote `secrets set \| delete \| rotate-key`). |
 
 ---
 

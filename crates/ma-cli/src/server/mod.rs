@@ -40,7 +40,7 @@ use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
 use ma_proxy::audit::{DEFAULT_AUDIT_TTL_DAYS, SqliteAuditStore};
 use ma_proxy::ssrf::Dialer;
 use ma_scheduler::breaker::BreakerState;
-use ma_scheduler::reaper::OrphanReaper;
+use ma_scheduler::reaper::{ActiveSandboxProvider, OrphanReaper};
 use ma_scheduler::scheduler::{RecoveryPolicy, SandboxScheduler, SchedulerDeps};
 use ma_secrets::{
     CredentialResolver, EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey,
@@ -158,7 +158,13 @@ impl Debug for DaemonOptions {
 }
 
 /// Handle to a running Micro Agents daemon instance and its isolated listeners.
+///
+/// Inner state is heap-boxed so `start_daemon*` async state machines stay compact.
 pub struct DaemonHandle {
+    inner: Box<DaemonHandleInner>,
+}
+
+struct DaemonHandleInner {
     sock_path: PathBuf,
     operator_http_addr: Option<SocketAddr>,
     webhook_http_addr: Option<SocketAddr>,
@@ -167,6 +173,7 @@ pub struct DaemonHandle {
     workspaces: WorkspaceCache,
     preparer: WorkspacePreReservationPreparer,
     scheduler: SandboxScheduler,
+    flow_active_provider: ActiveSandboxProvider,
     bundles: BundleStore<LocalFsObjectStore>,
     poller: ConnectorPoller,
     trigger_ingestor: TriggerIngestor,
@@ -180,10 +187,13 @@ pub struct DaemonHandle {
 impl Debug for DaemonHandle {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonHandle")
-            .field("sock_path", &self.sock_path)
-            .field("operator_http_addr", &self.operator_http_addr)
-            .field("webhook_http_addr", &self.webhook_http_addr)
-            .field("observability_http_addr", &self.observability_http_addr)
+            .field("sock_path", &self.inner.sock_path)
+            .field("operator_http_addr", &self.inner.operator_http_addr)
+            .field("webhook_http_addr", &self.inner.webhook_http_addr)
+            .field(
+                "observability_http_addr",
+                &self.inner.observability_http_addr,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -192,43 +202,51 @@ impl DaemonHandle {
     /// Returns the local IPC socket path (`runtime.sock`) bound by this daemon.
     #[must_use]
     pub fn sock_path(&self) -> &Path {
-        &self.sock_path
+        &self.inner.sock_path
     }
 
     /// Returns the live [`ObservabilityService`] facade attached to this daemon.
     #[must_use]
     pub fn observability(&self) -> &ObservabilityService {
-        &self.observability
+        &self.inner.observability
     }
 
     /// Returns the [`WorkspaceCache`] attached to this daemon.
     #[must_use]
     pub fn workspaces(&self) -> &WorkspaceCache {
-        &self.workspaces
+        &self.inner.workspaces
     }
 
     /// Returns the [`WorkspacePreReservationPreparer`] attached to this daemon.
     #[must_use]
     pub fn preparer(&self) -> &WorkspacePreReservationPreparer {
-        &self.preparer
+        &self.inner.preparer
     }
 
     /// Returns the burst [`SandboxScheduler`] attached to this daemon.
     #[must_use]
     pub fn scheduler(&self) -> &SandboxScheduler {
-        &self.scheduler
+        &self.inner.scheduler
+    }
+
+    /// Returns a wired [`OrphanReaper`] tracking both scheduler and `FlowRunner` live sandboxes.
+    #[must_use]
+    pub fn orphan_reaper(&self) -> OrphanReaper {
+        self.inner
+            .scheduler
+            .orphan_reaper_with_active(Arc::clone(&self.inner.flow_active_provider))
     }
 
     /// Returns the host-only [`ActionExecutor`] attached to this daemon.
     #[must_use]
     pub fn action_executor(&self) -> &ActionExecutor {
-        &self.action_executor
+        &self.inner.action_executor
     }
 
     /// Returns the weekly SQLite egress [`AuditStore`] attached to this daemon.
     #[must_use]
     pub fn audit_store(&self) -> &Arc<dyn AuditStore> {
-        &self.audit
+        &self.inner.audit
     }
 
     /// Runs a single conditional `ETag` poll cycle across the active manifest bundle and
@@ -238,15 +256,16 @@ impl DaemonHandle {
     ///
     /// Returns an error if loading the active bundle or dispatching a polled event fails.
     pub async fn poll_once(&self) -> Result<usize> {
-        let Some(digest) = self.bundles.active_digest().await? else {
+        let Some(digest) = self.inner.bundles.active_digest().await? else {
             return Ok(0);
         };
-        let bundle = self.bundles.load_bundle(&digest).await?;
+        let bundle = self.inner.bundles.load_bundle(&digest).await?;
         let mut dispatched = 0_usize;
-        for res in self.poller.poll_bundle(&bundle, Utc::now()).await {
+        for res in self.inner.poller.poll_bundle(&bundle, Utc::now()).await {
             let batch = res?;
             for event in batch.events {
                 let outcome = self
+                    .inner
                     .trigger_ingestor
                     .dispatch_canonical_event(&bundle, &digest, event)
                     .await?;
@@ -261,31 +280,31 @@ impl DaemonHandle {
     /// Returns the bound Operator HTTP/TLS listener address, when enabled.
     #[must_use]
     pub fn operator_http_addr(&self) -> Option<SocketAddr> {
-        self.operator_http_addr
+        self.inner.operator_http_addr
     }
 
     /// Returns the bound External Webhook Ingress listener address, when enabled.
     #[must_use]
     pub fn webhook_http_addr(&self) -> Option<SocketAddr> {
-        self.webhook_http_addr
+        self.inner.webhook_http_addr
     }
 
     /// Returns the bound Observability & Health listener address, when enabled.
     #[must_use]
     pub fn observability_http_addr(&self) -> Option<SocketAddr> {
-        self.observability_http_addr
+        self.inner.observability_http_addr
     }
 
     /// Returns a clone of the live [`ReloadHandle`] for reloading TLS certificates and secrets.
     #[must_use]
     pub fn reload_handle(&self) -> ReloadHandle {
-        self.reload.clone()
+        self.inner.reload.clone()
     }
 
     /// Returns a clone of the cooperative shutdown token.
     #[must_use]
     pub fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
+        self.inner.shutdown.clone()
     }
 
     /// Triggers graceful shutdown: drains active Sandboxes up to `shutdown_drain_timeout`,
@@ -295,11 +314,12 @@ impl DaemonHandle {
     ///
     /// Returns an error if draining fails or any listener task panicked or exited with an error.
     pub async fn shutdown(self) -> Result<()> {
-        if let Err(err) = self.scheduler.shutdown_handle().drain().await {
+        let inner = *self.inner;
+        if let Err(err) = inner.scheduler.shutdown_handle().drain().await {
             tracing::warn!(%err, "sandbox scheduler drain reported an error during shutdown");
         }
-        self.shutdown.cancel();
-        for task in self.tasks {
+        inner.shutdown.cancel();
+        for task in inner.tasks {
             task.await??;
         }
         Ok(())
@@ -457,10 +477,17 @@ pub async fn start_daemon_with_options(
         app_state.scheduler.clone(),
         shutdown.clone(),
     ));
-    tasks.push(spawn_orphan_reaper_task(
-        app_state.scheduler.orphan_reaper(),
-        shutdown.clone(),
-    ));
+    let flow_active = Arc::clone(app_state.flow_runner.active_sandboxes());
+    let flow_active_provider: ActiveSandboxProvider = Arc::new(move || {
+        flow_active
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
+    });
+    let reaper = app_state
+        .scheduler
+        .orphan_reaper_with_active(Arc::clone(&flow_active_provider));
+    tasks.push(spawn_orphan_reaper_task(reaper, shutdown.clone()));
     tasks.push(spawn_telemetry_retention_task(
         sqlite_audit,
         app_state.observability.metrics_store().clone(),
@@ -528,22 +555,25 @@ pub async fn start_daemon_with_options(
         };
 
     Ok(DaemonHandle {
-        sock_path,
-        operator_http_addr,
-        webhook_http_addr,
-        observability_http_addr,
-        observability: observability_handle,
-        workspaces: workspaces_handle,
-        preparer: preparer_handle,
-        scheduler: scheduler_handle,
-        bundles: bundles_handle,
-        poller,
-        trigger_ingestor: trigger_ingestor_handle,
-        action_executor: action_executor_handle,
-        audit: audit_handle,
-        reload,
-        shutdown,
-        tasks,
+        inner: Box::new(DaemonHandleInner {
+            sock_path,
+            operator_http_addr,
+            webhook_http_addr,
+            observability_http_addr,
+            observability: observability_handle,
+            workspaces: workspaces_handle,
+            preparer: preparer_handle,
+            scheduler: scheduler_handle,
+            flow_active_provider,
+            bundles: bundles_handle,
+            poller,
+            trigger_ingestor: trigger_ingestor_handle,
+            action_executor: action_executor_handle,
+            audit: audit_handle,
+            reload,
+            shutdown,
+            tasks,
+        }),
     })
 }
 

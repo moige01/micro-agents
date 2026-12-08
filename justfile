@@ -10,6 +10,7 @@
 #   just linux            Build, check, and test for Linux
 #   just macos            Build, check, and test for macOS
 #   just all-os           Full host CI + cross-OS clippy checks for the other OSes
+#   just miri             Run unsafe-bearing crates' tests under Miri (UB detector; via WSL on Windows)
 
 set shell := ["sh", "-eu", "-c"]
 set windows-shell := ["pwsh", "-NoProfile", "-Command"]
@@ -24,10 +25,23 @@ pure_rust_crates := "-p ma-proto -p ma-core -p ma-vmm -p ma-vz-helper -p ma-gues
 
 target_windows := "x86_64-pc-windows-msvc"
 target_linux := "x86_64-unknown-linux-gnu"
+target_linux_musl := "x86_64-unknown-linux-musl"
 target_macos := "aarch64-apple-darwin"
 
-# Optional WSL 2 distro override for `just linux-wsl` on Windows (e.g. MA_WSL_DISTRO=Ubuntu).
+# Crates whose tests run under Miri. ma-guest-supervisor holds the unsafe fd/ioctl code Miri
+# can reach; ma-proto covers the wire framing. Skipped on purpose: ma-vmm, ma-vz-helper and
+# ma-consult-bin (their unsafe is process/kqueue/vsock FFI Miri cannot execute) and crates
+# without unsafe that link C (rusqlite/ring). Tag tests Miri cannot run with
+# `#[cfg_attr(miri, ignore = "<reason>")]`.
+miri_crates := "-p ma-proto -p ma-guest-supervisor"
+miri_toolchain := env("MA_MIRI_TOOLCHAIN", "nightly")
+
+# Tests use real temp dirs, so Miri needs host filesystem access. Override via MIRIFLAGS.
+export MIRIFLAGS := env("MIRIFLAGS", "-Zmiri-disable-isolation")
+
+# Optional WSL 2 distro overrides on Windows.
 wsl_distro := env("MA_WSL_DISTRO", "")
+wsl_sandbox_distro := env("MA_WSL_SANDBOX_DISTRO", "ma-sandbox")
 
 # List available recipes
 default:
@@ -43,6 +57,10 @@ setup: setup-hooks install-targets
 # ---------------------------------------------------------------------------
 # Core host recipes (native on Windows, Linux, and macOS)
 # ---------------------------------------------------------------------------
+
+# Check agent skills: links resolve, line endings, rust-code-writer rules and index
+check-skills:
+    {{ if os() == "windows" { "python" } else { "python3" } }} scripts/check_skills.py
 
 # Format all Rust code
 fmt:
@@ -72,9 +90,9 @@ build-release:
 test:
     {{cargo}} test --workspace --all-features --locked
 
-# Run tests for a single crate (e.g. `just test-crate ma-vmm`)
-test-crate crate:
-    {{cargo}} test -p {{crate}} --all-features --locked
+# Run tests for a single crate with optional cargo test args (e.g. `just test-crate ma-cli --test assets_init_e2e`)
+test-crate crate *args:
+    {{cargo}} test -p {{crate}} --all-features --locked {{args}}
 
 # ---------------------------------------------------------------------------
 # Dashboard recipes
@@ -103,14 +121,19 @@ dashboard: dashboard-check dashboard-test dashboard-build
 # Cross-OS target setup and verification (Windows, Linux, macOS)
 # ---------------------------------------------------------------------------
 
-# Install Rust std targets for Windows, Linux, and macOS cross-checking
+# Install Rust std targets for Windows, Linux (gnu + musl), and macOS cross-checking
 install-targets:
-    rustup target add {{target_windows}} {{target_linux}} {{target_macos}}
+    rustup target add {{target_windows}} {{target_linux}} {{target_linux_musl}} {{target_macos}}
 
 # Cross-check pure-Rust & OS-specific crates for a given Rust target triple
 check-target target:
     {{cargo}} clippy --target {{target}} --all-targets --all-features --locked {{pure_rust_crates}} -- -D warnings
     {{cargo}} clippy --target {{target}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
+
+# Cross-check static-musl Linux guest binaries (catches musl vs glibc libc type drift, e.g. ioctl)
+check-musl:
+    {{cargo}} clippy --target {{target_linux_musl}} --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
+    {{cargo}} clippy --target {{target_linux_musl}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
 
 # Check Windows code paths (full native workspace clippy on Windows; cross-target elsewhere)
 check-windows:
@@ -124,8 +147,8 @@ check-linux:
 check-macos:
     @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
 
-# Run formatting + clippy checks across Windows, Linux, and macOS targets
-check-all-os: fmt-check check-windows check-linux check-macos
+# Run fmt + clippy across Windows, Linux (gnu + musl), and macOS (use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
+check-all-os: fmt-check check-skills check-windows check-linux check-musl check-macos
 
 # ---------------------------------------------------------------------------
 # Per-OS build, check, and test recipes
@@ -148,12 +171,50 @@ macos:
 linux-wsl distro=wsl_distro:
     if ("{{distro}}" -ne "") { wsl.exe -d "{{distro}}" -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' } else { wsl.exe -- bash -lc 'set -euo pipefail; cargo fmt --all -- --check; cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; cargo build --workspace --all-targets --all-features --locked; cargo test --workspace --all-features --locked' }
 
+# Sync current Windows workspace (Cargo.toml, Cargo.lock, crates/) onto native ext4 inside WSL2 ma-sandbox
+[windows]
+wsl-sync distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action sync -Distro "{{distro}}"
+
+# Sync, test Linux crates, and atomically reinstall /usr/local/bin/micro-agents inside WSL2 ma-sandbox
+[windows]
+wsl-rebuild-cli distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action rebuild-cli -Distro "{{distro}}"
+
+# Sync, build musl guest binaries, repack initramfs.cpio.gz, and install verified assets inside WSL2 ma-sandbox
+[windows]
+wsl-rebuild-guest distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action rebuild-guest -Distro "{{distro}}"
+
+# Sync and run real Firecracker /dev/kvm integration tests inside WSL2 ma-sandbox
+[windows]
+test-kvm-wsl distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action test-kvm -Distro "{{distro}}"
+
+# ---------------------------------------------------------------------------
+# Miri: undefined-behavior detection for unsafe code (nightly toolchain)
+# ---------------------------------------------------------------------------
+
+# Install the nightly toolchain with Miri and build its sysroot (Linux/macOS host)
+miri-setup:
+    rustup toolchain install {{miri_toolchain}} --profile minimal --component miri,rust-src
+    cargo +{{miri_toolchain}} miri setup
+
+# Run unsafe-bearing crates' tests under Miri; extra args go to `cargo miri test` (e.g. `just miri -- harvest`)
+miri *args:
+    @{{just_cmd}} {{ if os() == "windows" { "miri-wsl" } else { "_miri-native" } }} {{args}}
+
+# Run Miri natively inside WSL2 ma-sandbox: Linux-only unsafe code and real /tmp paths need a Linux host
+[windows]
+miri-wsl *args:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action miri -Distro "{{wsl_sandbox_distro}}" -MiriToolchain "{{miri_toolchain}}" -MiriFlags "{{MIRIFLAGS}}" -MiriArgs "{{miri_crates}} {{args}}"
+
 # ---------------------------------------------------------------------------
 # Combined & remote CI workflows
 # ---------------------------------------------------------------------------
 
 # Full local CI pipeline on the current host OS (mirrors .github/workflows/ci.yml)
-ci: fmt-check clippy build test dashboard
+ci: fmt-check check-skills clippy build test dashboard
 
 # Full local CI on host OS plus cross-OS clippy checks for Windows, Linux, and macOS
 all-os: ci check-windows check-linux check-macos
@@ -171,6 +232,9 @@ ci-watch:
 # ---------------------------------------------------------------------------
 
 _native-full: fmt-check clippy build test
+
+_miri-native *args:
+    cargo +{{miri_toolchain}} miri test --locked {{miri_crates}} {{args}}
 
 _windows-cross: check-windows
     @echo 'Note: Windows cross-check passed. Full native Windows build/test (with rusqlite/ring) runs on Windows or GitHub Actions (just ci-watch).'
