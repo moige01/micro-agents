@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -224,28 +225,41 @@ async fn rollup_writer_flushes_on_interval_under_continuous_load() {
     .unwrap();
     let ts = Utc.with_ymd_and_hms(2026, 3, 10, 12, 0, 0).unwrap();
 
+    // Samples arrive every 10 ms, well inside the 100 ms flush interval, for the whole test: a
+    // writer that restarted its window on each sample would never flush.
+    let feeding = Arc::new(AtomicBool::new(true));
     let feeder_store = store.clone();
+    let feeder_flag = Arc::clone(&feeding);
     let feeder = tokio::spawn(async move {
-        for _ in 0..80 {
+        while feeder_flag.load(Ordering::Relaxed) {
             feeder_store.try_record(sample("load_seconds", 1.0, ts));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let points = store
-        .query_quantiles(&QuantileQuery {
-            metric: "load_seconds".to_owned(),
-            start: ts - chrono::Duration::minutes(1),
-            end: ts + chrono::Duration::minutes(1),
-            step_secs: 60,
-            labels_filter: BTreeMap::new(),
-        })
-        .await
-        .unwrap();
+    // Generous on purpose: the first flush creates the SQLite file, which is slow on CI disks.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut total = 0_u64;
+    while total == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let points = store
+            .query_quantiles(&QuantileQuery {
+                metric: "load_seconds".to_owned(),
+                start: ts - chrono::Duration::minutes(1),
+                end: ts + chrono::Duration::minutes(1),
+                step_secs: 60,
+                labels_filter: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        total = points.iter().map(|p| p.count).sum();
+    }
+    feeding.store(false, Ordering::Relaxed);
     feeder.await.unwrap();
-    let total: u64 = points.iter().map(|p| p.count).sum();
-    assert!(total > 0, "no rollup flushed while samples kept arriving");
+    assert!(
+        total > 0,
+        "no rollup flushed within 10s while samples kept arriving"
+    );
 }
 
 #[tokio::test]

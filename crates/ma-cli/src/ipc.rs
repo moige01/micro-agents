@@ -144,8 +144,27 @@ fn peer_is_authorized(peer_uid: Option<u32>, owner_uid: u32) -> bool {
     matches!(peer_uid, Some(uid) if uid == owner_uid || uid == 0)
 }
 
+/// Removes a leftover file at `sock_path` unless a live daemon still accepts connections on it.
+///
+/// A path that is not a socket cannot have a listener, so it is removed without probing: the
+/// `connect` error for that case differs by OS (`ECONNREFUSED` on Linux, `ENOTSOCK` on macOS).
 #[cfg(unix)]
 async fn clear_stale_unix_socket(sock_path: &Path) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    match fs::symlink_metadata(sock_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if !meta.file_type().is_socket() => {
+            return fs::remove_file(sock_path).with_context(|| {
+                format!(
+                    "failed removing stale non-socket file at IPC path '{}'",
+                    sock_path.display()
+                )
+            });
+        }
+        _ => {}
+    }
+
     let probe = tokio::time::timeout(
         IPC_CONNECT_TIMEOUT,
         tokio::net::UnixStream::connect(sock_path),
