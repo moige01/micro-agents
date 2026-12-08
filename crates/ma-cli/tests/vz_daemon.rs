@@ -1,6 +1,7 @@
 use std::fs;
 use std::sync::Arc;
 
+#[cfg(not(target_os = "macos"))]
 use ma_core::config::RuntimeConfig;
 use ma_core::ids::{InvocationId, SandboxId};
 use ma_core::traits::ResourceProbe;
