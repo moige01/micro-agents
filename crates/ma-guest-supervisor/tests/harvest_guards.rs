@@ -94,6 +94,10 @@ fn validate_harvest_entry_rejects_symlinks_hardlinks_cross_dev_deep_and_traversa
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri cannot interpret `fdopendir`, used by the harvest directory walker"
+)]
 fn harvest_run_root_streams_output_and_artifacts_with_sha256_and_rejects_excess_depth() {
     let tmp = tempfile::tempdir().unwrap();
     let run_root = tmp.path();
@@ -187,6 +191,10 @@ fn harvest_run_root_streams_output_and_artifacts_with_sha256_and_rejects_excess_
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri cannot interpret `fdopendir`, used by the harvest directory walker"
+)]
 fn harvest_run_root_skips_output_json_when_include_output_is_false() {
     let tmp = tempfile::tempdir().unwrap();
     let run_root = tmp.path();

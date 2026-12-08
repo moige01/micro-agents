@@ -267,6 +267,7 @@ mod linux_backend {
         IsolationMode, build_direct_launch_spec, build_jailer_launch_spec, check_kvm_device,
         pre_exec_set_pdeathsig_sigkill,
     };
+    use crate::pid_file::PidRecord;
 
     const PID_FILE_NAME: &str = "vmm.pid";
     const CONSOLE_LOG_NAME: &str = "console.log";
@@ -442,7 +443,9 @@ mod linux_backend {
         );
 
         if let Some(raw_pid) = pid {
-            let _ = fs::write(spec.sandbox_dir.join(PID_FILE_NAME), raw_pid.to_string());
+            if let Some(record) = PidRecord::capture(raw_pid) {
+                let _ = record.write_to(spec.sandbox_dir.join(PID_FILE_NAME));
+            }
             if let Some(leaf) = &cgroup {
                 if let Err(err) = leaf.add_pid(raw_pid) {
                     tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
@@ -769,14 +772,13 @@ mod linux_backend {
         count
     }
 
+    /// Kills the recorded Firecracker child, but only while its PID still names that process.
     pub(super) fn kill_recorded_pid(sandbox_dir: &Path) {
-        let Ok(raw) = fs::read_to_string(sandbox_dir.join(PID_FILE_NAME)) else {
-            return;
-        };
-        if let Ok(pid) = raw.trim().parse::<libc::pid_t>()
-            && pid > 1
+        if let Some(record) = PidRecord::read_live(sandbox_dir.join(PID_FILE_NAME))
+            && let Ok(pid) = libc::pid_t::try_from(record.pid())
         {
-            // SAFETY: Killing a recorded stale Firecracker child PID during orphan reaping.
+            // SAFETY: `kill` takes plain integers; `read_live` confirmed `pid` (>= 2) still names
+            // the Firecracker child by its start time, so a reused PID is never signalled.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

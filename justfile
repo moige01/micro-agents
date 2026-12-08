@@ -10,6 +10,7 @@
 #   just linux            Build, check, and test for Linux
 #   just macos            Build, check, and test for macOS
 #   just all-os           Full host CI + cross-OS clippy checks for the other OSes
+#   just miri             Run unsafe-bearing crates' tests under Miri (UB detector; via WSL on Windows)
 
 set shell := ["sh", "-eu", "-c"]
 set windows-shell := ["pwsh", "-NoProfile", "-Command"]
@@ -26,6 +27,17 @@ target_windows := "x86_64-pc-windows-msvc"
 target_linux := "x86_64-unknown-linux-gnu"
 target_linux_musl := "x86_64-unknown-linux-musl"
 target_macos := "aarch64-apple-darwin"
+
+# Crates whose tests run under Miri. ma-guest-supervisor holds the unsafe fd/ioctl code Miri
+# can reach; ma-proto covers the wire framing. Skipped on purpose: ma-vmm, ma-vz-helper and
+# ma-consult-bin (their unsafe is process/kqueue/vsock FFI Miri cannot execute) and crates
+# without unsafe that link C (rusqlite/ring). Tag tests Miri cannot run with
+# `#[cfg_attr(miri, ignore = "<reason>")]`.
+miri_crates := "-p ma-proto -p ma-guest-supervisor"
+miri_toolchain := env("MA_MIRI_TOOLCHAIN", "nightly")
+
+# Tests use real temp dirs, so Miri needs host filesystem access. Override via MIRIFLAGS.
+export MIRIFLAGS := env("MIRIFLAGS", "-Zmiri-disable-isolation")
 
 # Optional WSL 2 distro overrides on Windows.
 wsl_distro := env("MA_WSL_DISTRO", "")
@@ -180,6 +192,24 @@ test-kvm-wsl distro=wsl_sandbox_distro:
     pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action test-kvm -Distro "{{distro}}"
 
 # ---------------------------------------------------------------------------
+# Miri: undefined-behavior detection for unsafe code (nightly toolchain)
+# ---------------------------------------------------------------------------
+
+# Install the nightly toolchain with Miri and build its sysroot (Linux/macOS host)
+miri-setup:
+    rustup toolchain install {{miri_toolchain}} --profile minimal --component miri,rust-src
+    cargo +{{miri_toolchain}} miri setup
+
+# Run unsafe-bearing crates' tests under Miri; extra args go to `cargo miri test` (e.g. `just miri -- harvest`)
+miri *args:
+    @{{just_cmd}} {{ if os() == "windows" { "miri-wsl" } else { "_miri-native" } }} {{args}}
+
+# Run Miri natively inside WSL2 ma-sandbox: Linux-only unsafe code and real /tmp paths need a Linux host
+[windows]
+miri-wsl *args:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action miri -Distro "{{wsl_sandbox_distro}}" -MiriToolchain "{{miri_toolchain}}" -MiriFlags "{{MIRIFLAGS}}" -MiriArgs "{{miri_crates}} {{args}}"
+
+# ---------------------------------------------------------------------------
 # Combined & remote CI workflows
 # ---------------------------------------------------------------------------
 
@@ -202,6 +232,9 @@ ci-watch:
 # ---------------------------------------------------------------------------
 
 _native-full: fmt-check clippy build test
+
+_miri-native *args:
+    cargo +{{miri_toolchain}} miri test --locked {{miri_crates}} {{args}}
 
 _windows-cross: check-windows
     @echo 'Note: Windows cross-check passed. Full native Windows build/test (with rusqlite/ring) runs on Windows or GitHub Actions (just ci-watch).'

@@ -263,6 +263,16 @@ mod macos_rusage {
         ri_reserved: [u64; 9],
     }
 
+    /// Size of `struct rusage_info_v6` in Apple's `<sys/resource.h>`: a 16-byte UUID followed by
+    /// 47 `u64` counters and `ri_reserved[9]`. `proc_pid_rusage` writes this many bytes into the
+    /// buffer, so a smaller Rust struct would let the kernel overrun the stack.
+    const RUSAGE_INFO_V6_SIZE: usize = 464;
+
+    const _: () = assert!(
+        mem::size_of::<RusageInfoV6>() == RUSAGE_INFO_V6_SIZE,
+        "RusageInfoV6 must match the size of Apple's struct rusage_info_v6"
+    );
+
     unsafe extern "C" {
         fn proc_pid_rusage(
             pid: libc::c_int,

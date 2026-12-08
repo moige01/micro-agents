@@ -6,3 +6,4 @@
 dashboard/node_modules/
 *.tsbuildinfo
 local/*.log
+.claude/

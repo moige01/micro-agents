@@ -289,6 +289,10 @@ fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "asserts a wall-clock heartbeat window that Miri's interpreter is too slow to meet"
+)]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end 6-phase 5-port Guest Supervisor handshake integration test"

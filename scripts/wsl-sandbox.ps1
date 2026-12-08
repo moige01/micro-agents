@@ -1,17 +1,29 @@
 <#
 .SYNOPSIS
 Deterministic Windows -> WSL2 ma-sandbox helper for syncing the workspace,
-rebuilding the Linux CLI binary or static-musl guest initramfs, and running
-real Firecracker /dev/kvm integration tests without ad-hoc PowerShell quoting.
+rebuilding the Linux CLI binary or static-musl guest initramfs, running real
+Firecracker /dev/kvm integration tests, and running Miri natively on Linux
+without ad-hoc PowerShell quoting.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("sync", "rebuild-cli", "rebuild-guest", "test-kvm")]
+    [ValidateSet("sync", "rebuild-cli", "rebuild-guest", "test-kvm", "miri")]
     [string]$Action,
 
     [Parameter(Mandatory = $false)]
-    [string]$Distro = "ma-sandbox"
+    [string]$Distro = "ma-sandbox",
+
+    # Used only by -Action miri.
+    [Parameter(Mandatory = $false)]
+    [string]$MiriToolchain = "nightly",
+
+    [Parameter(Mandatory = $false)]
+    [string]$MiriFlags = "-Zmiri-disable-isolation",
+
+    # Space-separated `cargo miri test` arguments (crate selection and test filters).
+    [Parameter(Mandatory = $false)]
+    [string]$MiriArgs = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +41,9 @@ set -euo pipefail
 export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ACTION="$1"
 REPO_WIN="$2"
+MIRI_TOOLCHAIN="${3:-nightly}"
+MIRI_FLAGS="${4:-}"
+MIRI_ARGS="${5:-}"
 REPO_WSL="$HOME/src/micro-agents"
 ASSETS_STAGE="$HOME/assets"
 ARCH="$(uname -m)"
@@ -100,6 +115,17 @@ case "$ACTION" in
     echo "==> Running real Firecracker /dev/kvm integration tests..."
     MICRO_AGENTS_KVM_TESTS=1 cargo test -p ma-vmm --test firecracker_kvm --all-features --locked -- --ignored --nocapture
     ;;
+  miri)
+    if ! cargo "+${MIRI_TOOLCHAIN}" miri --version >/dev/null 2>&1; then
+      echo "==> Installing ${MIRI_TOOLCHAIN} toolchain with Miri..."
+      rustup toolchain install "$MIRI_TOOLCHAIN" --profile minimal --component miri,rust-src
+    fi
+    cargo "+${MIRI_TOOLCHAIN}" miri setup
+    echo "==> Running Miri (${MIRI_TOOLCHAIN}, MIRIFLAGS='${MIRI_FLAGS}')..."
+    # MIRI_ARGS is word-split on purpose: it carries `-p <crate>` pairs and test filters.
+    # shellcheck disable=SC2086
+    MIRIFLAGS="$MIRI_FLAGS" cargo "+${MIRI_TOOLCHAIN}" miri test --locked $MIRI_ARGS
+    ;;
 esac
 '@
 
@@ -109,7 +135,7 @@ try {
     [System.IO.File]::WriteAllText($TmpScript, $ScriptLf, [System.Text.UTF8Encoding]::new($false))
     $TmpForward = $TmpScript -replace '\\', '/'
     $WslTmpScript = (wsl.exe -d $Distro -- wslpath -a -u $TmpForward).Trim()
-    & wsl.exe -d $Distro -- bash $WslTmpScript $Action $WslRepo
+    & wsl.exe -d $Distro -- bash $WslTmpScript $Action $WslRepo $MiriToolchain $MiriFlags $MiriArgs
     exit $LASTEXITCODE
 } finally {
     Remove-Item -LiteralPath $TmpScript -Force -ErrorAction SilentlyContinue

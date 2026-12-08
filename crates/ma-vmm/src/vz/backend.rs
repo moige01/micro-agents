@@ -314,6 +314,7 @@ mod macos_backend {
     };
     use crate::firecracker::backend::resolve_rootfs_image_path;
     use crate::firecracker::cgroup::BYTES_PER_MIB;
+    use crate::pid_file::PidRecord;
 
     struct ActiveSandboxGuard {
         id: SandboxId,
@@ -432,8 +433,8 @@ mod macos_backend {
         let parent_death_pipe = child.stdin.take();
         let pid = child.id();
 
-        if let Some(raw_pid) = pid {
-            let _ = fs::write(&plan.pid_path, raw_pid.to_string());
+        if let Some(record) = pid.and_then(PidRecord::capture) {
+            let _ = record.write_to(&plan.pid_path);
         }
 
         // Quick liveness sanity check so immediate entitlement/config crashes surface clearly.
@@ -617,14 +618,13 @@ mod macos_backend {
         Ok(())
     }
 
+    /// Kills the recorded `micro-agents-vz-helper` child, but only while its PID still names it.
     pub(super) fn kill_recorded_pid(sandbox_dir: &Path) {
-        let Ok(raw) = fs::read_to_string(sandbox_dir.join(VZ_PID_FILE_NAME)) else {
-            return;
-        };
-        if let Ok(pid) = raw.trim().parse::<libc::pid_t>()
-            && pid > 1
+        if let Some(record) = PidRecord::read_live(sandbox_dir.join(VZ_PID_FILE_NAME))
+            && let Ok(pid) = libc::pid_t::try_from(record.pid())
         {
-            // SAFETY: Killing a recorded stale `micro-agents-vz-helper` child PID during orphan reaping.
+            // SAFETY: `kill` takes plain integers; `read_live` confirmed `pid` (>= 2) still names
+            // the vz-helper child by its start time, so a reused PID is never signalled.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
             }

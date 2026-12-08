@@ -48,6 +48,24 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features --locked
 
+  miri:
+    name: Miri (undefined-behavior check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+      - uses: taiki-e/install-action@just
+      - name: Miri setup
+        run: cargo +nightly miri setup
+      - name: Miri test
+        run: just miri
+
   release-tag:
     name: Verify Release Tag
     if: startsWith(github.ref, 'refs/tags/v')

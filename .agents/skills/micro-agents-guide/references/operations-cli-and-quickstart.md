@@ -10,7 +10,7 @@
 4. **Pressure brake & `spawn_breaker`**:
    - **Pressure Brake**: reads host resource pressure (`cgroup v2` on Linux / `rusage` on macOS) and pauses admission under memory/CPU pressure.
    - **`spawn_breaker`**: opens temporarily after `spawn_breaker_threshold` (`5`) consecutive VMM spawn failures before probing in `HalfOpen`.
-5. **Drain & crash recovery**: on `SIGTERM`, drains running **Sandboxes** up to `shutdown_drain_timeout` (`30s`) and marks leftovers `interrupted`. On restart, cleans up orphan sandboxes/cgroups and reconciles pending queues and **Actions**.
+5. **Drain & crash recovery**: on `SIGTERM`, drains running **Sandboxes** up to `shutdown_drain_timeout` (`30s`) and marks leftovers `interrupted`. On restart, cleans up orphan sandboxes/cgroups and reconciles pending queues and **Actions**. A leftover VMM process is killed only while its PID still matches the start time recorded in `<sandbox_dir>/vmm.pid`, so a PID the OS has since reused is never signalled.
 
 ### Canonical `(FailureClass, FailureCode)` Taxonomy
 
