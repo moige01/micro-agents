@@ -41,7 +41,15 @@ struct FakeGuestState {
     shutdown_called: bool,
     term_sent: bool,
     kill_sent: bool,
+    /// Keeps an `ImmediateExit` child running until the test sets `exit_released`, so a test can
+    /// observe Exec-time frames (heartbeats) regardless of how slowly the runner schedules threads.
+    hold_exit_until_released: bool,
+    exit_released: bool,
 }
+
+/// Upper bound on a held exit, so a supervisor that never heartbeats fails an assertion instead
+/// of hanging the test.
+const MAX_HELD_EXIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct FakeGuestRuntime {
@@ -110,7 +118,13 @@ impl ManagedChild for FakeChild {
                         fs::write(p, bytes).unwrap();
                     }
                 }
-                if self.started.elapsed() >= Duration::from_millis(30) {
+                let released = {
+                    let st = self.state.lock().unwrap();
+                    !st.hold_exit_until_released
+                        || st.exit_released
+                        || self.started.elapsed() >= MAX_HELD_EXIT
+                };
+                if released && self.started.elapsed() >= Duration::from_millis(30) {
                     let exit = ChildExit {
                         exit_code: Some(*exit_code),
                         signal: None,
@@ -350,7 +364,10 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
             .with_port(PORT_TRANSFER, l_transfer.local_addr().unwrap()),
     );
 
-    let fake_state = Arc::new(Mutex::new(FakeGuestState::default()));
+    let fake_state = Arc::new(Mutex::new(FakeGuestState {
+        hold_exit_until_released: true,
+        ..FakeGuestState::default()
+    }));
     let runtime = Arc::new(FakeGuestRuntime {
         run_root: tmp.path().to_path_buf(),
         oci_env: vec![
@@ -517,7 +534,10 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
     let mut heartbeats = 0_u32;
     let exited = loop {
         match read_frame_limited::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN).unwrap() {
-            GuestControlMsg::Heartbeat { .. } => heartbeats += 1,
+            GuestControlMsg::Heartbeat { .. } => {
+                heartbeats += 1;
+                fake_state.lock().unwrap().exit_released = true;
+            }
             msg @ GuestControlMsg::Exited { .. } => break msg,
             other => panic!("unexpected msg during Exec: {other:?}"),
         }
