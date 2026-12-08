@@ -1679,7 +1679,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "ma-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "ma-connectors"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "ma-consult"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1801,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "ma-consult-bin"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "hex",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "ma-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "ma-flow"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1891,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "ma-guest-supervisor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "hex",
  "libc",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "ma-obs"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "ma-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ciborium",
  "serde",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "ma-proxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "ma-scheduler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "ma-secrets"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "ma-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2049,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "ma-vmm"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "ma-vz-helper"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "clap",
  "libc",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "ma-workspace"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
