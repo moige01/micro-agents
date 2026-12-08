@@ -3,6 +3,10 @@ use std::time::Duration;
 use ma_guest_supervisor::harvest::harvest_run_root;
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri cannot interpret `fdopendir`, used by the harvest directory walker"
+)]
 fn harvest_with_maximum_deadline_does_not_panic() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(tmp.path().join("artifacts")).unwrap();

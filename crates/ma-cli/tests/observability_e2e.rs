@@ -48,15 +48,14 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
         ..RuntimeConfig::default()
     };
 
+    let probe = Arc::new(FakeResourceProbe::with_capacity(16_384, 8, 100_000));
     let daemon = start_daemon_with_options(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
         DaemonOptions {
-            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
-                16_384, 8, 100_000,
-            ))),
+            resource_probe: Some(Arc::clone(&probe) as Arc<_>),
             ..DaemonOptions::default()
         },
     )
@@ -68,7 +67,8 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
     let sock = daemon.sock_path().to_path_buf();
     let client = reqwest::Client::new();
 
-    // 1. Structured /readyz exposes all 6 subsystems and flips to 503 when spawn_breaker opens
+    // 1. Structured /readyz exposes all 6 subsystems and flips to 503 under host pressure.
+    //    (The live sampler resyncs spawn_breaker from the scheduler, so overriding it here races.)
     let ready_resp = client
         .get(format!("http://{obs_addr}/readyz"))
         .send()
@@ -84,9 +84,7 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
     assert_eq!(ready_json["object_store"]["ok"], true);
     assert_eq!(ready_json["connectors"]["ok"], true);
 
-    daemon
-        .observability()
-        .set_spawn_breaker_open(true, Some("boot outage".to_owned()));
+    probe.set_pressure_brake(true);
     let not_ready = client
         .get(format!("http://{obs_addr}/readyz"))
         .send()
@@ -95,8 +93,8 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
     assert_eq!(not_ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     let not_ready_json: Value = not_ready.json().await.unwrap();
     assert_eq!(not_ready_json["status"], "not_ready");
-    assert_eq!(not_ready_json["spawn_breaker"]["ok"], false);
-    daemon.observability().set_spawn_breaker_open(false, None);
+    assert_eq!(not_ready_json["pressure_brake"]["ok"], false);
+    probe.set_pressure_brake(false);
 
     // 2. Prometheus /metrics exports low-cardinality counters, WAL size, and drop gauge
     let mut prom_labels = BTreeMap::new();

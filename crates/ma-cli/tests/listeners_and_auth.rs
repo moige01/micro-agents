@@ -9,7 +9,7 @@ use std::sync::Arc;
 use http::{StatusCode, header};
 use ma_cli::problem::{PROBLEM_JSON_CONTENT_TYPE, ProblemDetails};
 use ma_cli::server::auth::{IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER};
-use ma_cli::server::start_daemon_with_env;
+use ma_cli::server::{DaemonOptions, start_daemon_with_env, start_daemon_with_options};
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
     RuntimeConfig, SecretsConfig, WebhookListenerConfig,
@@ -20,7 +20,7 @@ use ma_core::traits::SecretProvider;
 use ma_core::validate::ValidationMode;
 use ma_secrets::{EncryptedFileSecretProvider, MasterKey};
 use ma_store::{BundleStore, LocalFsObjectStore};
-use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
+use ma_vmm::{FakeGuestScenario, FakeResourceProbe, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -179,11 +179,18 @@ async fn three_listeners_strictly_isolate_operator_webhook_and_observability_rou
         ..RuntimeConfig::default()
     };
 
-    let daemon = start_daemon_with_env(
+    // A fake probe keeps `/readyz` independent of the host's memory and PSI pressure.
+    let daemon = start_daemon_with_options(
         cfg,
         Arc::new(FakeSandboxBackend::echo_default()),
         false,
         &BTreeMap::new(),
+        DaemonOptions {
+            resource_probe: Some(Arc::new(FakeResourceProbe::with_capacity(
+                16_384, 8, 100_000,
+            ))),
+            ..DaemonOptions::default()
+        },
     )
     .await
     .unwrap();
