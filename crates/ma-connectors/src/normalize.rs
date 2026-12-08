@@ -23,6 +23,12 @@ const HEAD_SHA_SHORT_LEN: usize = 12;
 /// Default rate-limit backoff duration (seconds) when `429`/`403` lacks `Retry-After`.
 const DEFAULT_RATE_LIMIT_BACKOFF_SECS: i64 = 60;
 
+/// Longest backoff honored from provider rate-limit headers (seconds).
+///
+/// GitHub and GitLab reset their windows within an hour; anything longer is a malformed or
+/// hostile header that would otherwise silence a trigger indefinitely.
+pub const MAX_RATE_LIMIT_BACKOFF_SECS: i64 = 3600;
+
 /// Canonical normalized fields for a VCS pull/merge request event.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanonicalPrEvent {
@@ -64,8 +70,10 @@ impl CanonicalPrEvent {
     /// Converts this normalized PR/MR structure into the canonical [`TriggerEvent`] envelope.
     #[must_use]
     pub fn into_trigger_event(self) -> TriggerEvent {
-        let short_len = self.head_sha.len().min(HEAD_SHA_SHORT_LEN);
-        let head_sha_short = &self.head_sha[..short_len];
+        let head_sha_short = self
+            .head_sha
+            .get(..HEAD_SHA_SHORT_LEN)
+            .unwrap_or(&self.head_sha);
         let idempotency_key = format!(
             "{}:{}#{}:{}:{}",
             self.connector, self.repo, self.pr_number, head_sha_short, self.event_type
@@ -253,21 +261,24 @@ impl PollCursor {
 
 /// Computes the backoff expiry timestamp from provider rate-limit headers (`Retry-After` or
 /// `X-RateLimit-Reset` / `RateLimit-Reset`).
+///
+/// The result is at least one second and at most [`MAX_RATE_LIMIT_BACKOFF_SECS`] after `now`.
 #[must_use]
 pub fn parse_rate_limit_backoff(
     retry_after: Option<&str>,
     rate_limit_reset: Option<&str>,
     now: DateTime<Utc>,
 ) -> DateTime<Utc> {
+    let latest = now + Duration::seconds(MAX_RATE_LIMIT_BACKOFF_SECS);
     if let Some(raw) = retry_after {
         let trimmed = raw.trim();
         if let Ok(secs) = trimmed.parse::<i64>() {
-            return now + Duration::seconds(secs.max(1));
+            return now + Duration::seconds(secs.clamp(1, MAX_RATE_LIMIT_BACKOFF_SECS));
         }
         if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
             let utc = dt.with_timezone(&Utc);
             if utc > now {
-                return utc;
+                return utc.min(latest);
             }
         }
     }
@@ -276,9 +287,67 @@ pub fn parse_rate_limit_backoff(
         && let Some(reset_at) = DateTime::from_timestamp(epoch, 0)
         && reset_at > now
     {
-        return reset_at;
+        return reset_at.min(latest);
     }
     now + Duration::seconds(DEFAULT_RATE_LIMIT_BACKOFF_SECS)
+}
+
+/// Per-repository poll error policy: an authentication failure aborts the whole poll, any
+/// other failure is logged and the remaining repositories are still polled.
+#[derive(Default)]
+pub(crate) struct RepoErrors {
+    first: Option<ConnectorError>,
+    any_ok: bool,
+}
+
+impl RepoErrors {
+    /// Passes a successful repo result through, or records the error and yields `None`.
+    pub(crate) fn absorb<T>(
+        &mut self,
+        connector: &str,
+        repo: &str,
+        result: Result<T, ConnectorError>,
+    ) -> Result<Option<T>, ConnectorError> {
+        match result {
+            Ok(value) => {
+                self.any_ok = true;
+                Ok(Some(value))
+            }
+            Err(err) if err.is_unauthorized() => Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    connector,
+                    repo,
+                    error = %err,
+                    "repository poll failed; continuing with the remaining repositories"
+                );
+                self.first.get_or_insert(err);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Fails with the first recorded error only when no repository was polled successfully.
+    pub(crate) fn finish(self) -> Result<(), ConnectorError> {
+        match self.first {
+            Some(err) if !self.any_ok => Err(err),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Drops `seen_shas` entries for PRs/MRs absent from a complete open-PR listing.
+///
+/// A listing truncated by `MAX_POLL_PAGES` leaves the map untouched, since the missing PRs may
+/// still be open.
+pub(crate) fn prune_seen_shas(
+    seen_shas: &mut BTreeMap<u64, String>,
+    listed: &std::collections::BTreeSet<u64>,
+    listing_complete: bool,
+) {
+    if listing_complete {
+        seen_shas.retain(|number, _| listed.contains(number));
+    }
 }
 
 /// Inline review comment extracted from `vcs.pr.create_review` Action parameters.

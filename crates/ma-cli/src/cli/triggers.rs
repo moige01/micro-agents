@@ -46,7 +46,10 @@ pub async fn execute_trigger(
     let resp = client
         .request(
             Method::POST,
-            &format!("/api/v1/triggers/{}/events", args.name),
+            &format!(
+                "/api/v1/triggers/{}/events",
+                super::encode_path_segment(&args.name)
+            ),
             Some(&payload),
             args.idempotency_key.as_deref(),
         )
@@ -114,7 +117,10 @@ pub async fn execute_cancel(
     let resp = client
         .request(
             Method::POST,
-            &format!("/api/v1/flow-runs/{}/cancel", args.flow_run_id),
+            &format!(
+                "/api/v1/flow-runs/{}/cancel",
+                super::encode_path_segment(&args.flow_run_id)
+            ),
             None,
             None,
         )

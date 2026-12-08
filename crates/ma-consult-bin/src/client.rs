@@ -1,5 +1,6 @@
 //! Pure `std::io` Port `5003` Consultation CBOR client (zero async runtime dependencies).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -193,6 +194,7 @@ impl<'a, F: VsockStreamFactory + ?Sized> ConsultClient<'a, F> {
     pub fn invoke_sync(&self, params: &SyncInvokeParams) -> Result<SyncOutcome, ClientError> {
         let attachment_count = u32::try_from(params.attachments.len())
             .map_err(|_overflow| ClientError::invalid_input("too many attachment files"))?;
+        let wire_names = attachment_wire_names(&params.attachments)?;
         let mut stream = self.factory.connect()?;
 
         write_frame_limited(
@@ -207,7 +209,7 @@ impl<'a, F: VsockStreamFactory + ?Sized> ConsultClient<'a, F> {
             MAX_CONSULT_FRAME_LEN,
         )?;
 
-        stream_attachments(&mut stream, &params.attachments)?;
+        stream_attachments(&mut stream, &params.attachments, &wire_names)?;
 
         let resp: ConsultResponse = read_frame_limited(&mut stream, MAX_CONSULT_FRAME_LEN)?;
         match resp {
@@ -250,6 +252,7 @@ impl<'a, F: VsockStreamFactory + ?Sized> ConsultClient<'a, F> {
     pub fn invoke_async(&self, params: &AsyncInvokeParams) -> Result<AsyncOutcome, ClientError> {
         let attachment_count = u32::try_from(params.attachments.len())
             .map_err(|_overflow| ClientError::invalid_input("too many attachment files"))?;
+        let wire_names = attachment_wire_names(&params.attachments)?;
         let mut stream = self.factory.connect()?;
 
         write_frame_limited(
@@ -263,7 +266,7 @@ impl<'a, F: VsockStreamFactory + ?Sized> ConsultClient<'a, F> {
             MAX_CONSULT_FRAME_LEN,
         )?;
 
-        stream_attachments(&mut stream, &params.attachments)?;
+        stream_attachments(&mut stream, &params.attachments, &wire_names)?;
 
         let resp: ConsultResponse = read_frame_limited(&mut stream, MAX_CONSULT_FRAME_LEN)?;
         match resp {
@@ -462,12 +465,38 @@ fn receive_artifact_to_file(
     }
 }
 
+/// Checks every `--attach` path before anything is sent and returns its wire name, which is the
+/// file name staged under `/run/inputs/`; two attachments with the same file name are rejected.
+fn attachment_wire_names(attachments: &[PathBuf]) -> Result<Vec<&str>, ClientError> {
+    let mut seen = HashSet::with_capacity(attachments.len());
+    attachments
+        .iter()
+        .map(|path| {
+            let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+                ClientError::invalid_input(format!(
+                    "attachment '{}' has invalid filename",
+                    path.display()
+                ))
+            })?;
+            validate_relative_wire_path(file_name)?;
+            if !seen.insert(file_name) {
+                return Err(ClientError::invalid_input(format!(
+                    "attachment '{}' repeats the file name '{file_name}'",
+                    path.display()
+                )));
+            }
+            Ok(file_name)
+        })
+        .collect()
+}
+
 fn stream_attachments(
     stream: &mut Box<dyn ConsultStream>,
     attachments: &[PathBuf],
+    wire_names: &[&str],
 ) -> Result<(), ClientError> {
     let mut chunk_buf = vec![0_u8; MAX_CHUNK_LEN];
-    for path in attachments {
+    for (path, file_name) in attachments.iter().zip(wire_names) {
         let meta = fs::metadata(path).map_err(|err| {
             ClientError::invalid_input(format!(
                 "failed reading attachment '{}': {err}",
@@ -480,18 +509,11 @@ fn stream_attachments(
                 path.display()
             )));
         }
-        let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            ClientError::invalid_input(format!(
-                "attachment '{}' has invalid filename",
-                path.display()
-            ))
-        })?;
-        validate_relative_wire_path(file_name)?;
 
         write_frame_limited(
             &mut *stream,
             &ConsultRequest::AttachStart {
-                path: file_name.to_owned(),
+                path: (*file_name).to_owned(),
                 size_bytes: meta.len(),
             },
             MAX_CONSULT_FRAME_LEN,
@@ -522,4 +544,40 @@ fn stream_attachments(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoHost;
+
+    impl VsockStreamFactory for NoHost {
+        fn connect(&self) -> Result<Box<dyn ConsultStream>, ClientError> {
+            panic!("attachment validation must fail before connecting to the host");
+        }
+    }
+
+    #[test]
+    fn attachments_sharing_a_file_name_are_rejected_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("a").join("notes.txt");
+        let second = dir.path().join("b").join("notes.txt");
+        for path in [&first, &second] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+
+        let err = ConsultClient::new(&NoHost)
+            .invoke_sync(&SyncInvokeParams {
+                target: "sheriff".to_owned(),
+                input_json: "{}".to_owned(),
+                attachments: vec![first, second],
+                timeout_ms: None,
+                idempotency_key: None,
+            })
+            .unwrap_err();
+
+        assert!(err.is_invalid_input(), "{err}");
+    }
 }

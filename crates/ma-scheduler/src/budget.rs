@@ -173,6 +173,14 @@ impl BudgetTracker {
         }
     }
 
+    /// Returns `true` when `flow_name` already runs its `max_sandboxes_per_flow` Normal-tier Sandboxes.
+    fn flow_at_cap(&self, flow_name: &str, priority: PriorityTier) -> bool {
+        priority == PriorityTier::Normal
+            && self
+                .max_sandboxes_per_flow
+                .is_some_and(|cap| self.active_by_flow.get(flow_name).copied().unwrap_or(0) >= cap)
+    }
+
     /// Returns `true` when `req` can be admitted under strict budgets and consultation headroom.
     #[must_use]
     pub fn can_admit(
@@ -187,11 +195,8 @@ impl BudgetTracker {
         }
         let budget = self.compute_host_budget(host);
 
-        if let Some(per_flow_cap) = self.max_sandboxes_per_flow {
-            let flow_active = self.active_by_flow.get(flow_name).copied().unwrap_or(0);
-            if priority == PriorityTier::Normal && flow_active >= per_flow_cap {
-                return false;
-            }
+        if self.flow_at_cap(flow_name, priority) {
+            return false;
         }
 
         let (mem_limit, vcpu_limit, disk_limit, slot_limit) = match priority {
@@ -342,10 +347,13 @@ fn select_within_tier(
 
     // Aged backfilling: if any item in this tier has waited >= starvation_threshold,
     // prioritize the oldest starved item and block smaller backfills until it fits.
+    // A starved item whose own Flow is at its per-Flow cap waits on that Flow alone, so it must
+    // not hold back other Flows.
     let oldest_starved = tier_items
         .iter()
         .copied()
         .filter(|c| now.saturating_duration_since(c.enqueued_at) >= starvation_threshold)
+        .filter(|c| !tracker.flow_at_cap(&c.flow_name, c.priority))
         .min_by_key(|c| c.enqueued_at);
 
     if let Some(starved) = oldest_starved {

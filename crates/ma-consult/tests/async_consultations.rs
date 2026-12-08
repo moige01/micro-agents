@@ -281,7 +281,9 @@ async fn async_consultations_drain_before_flow_run_completion_and_build_call_tre
     };
 
     // Wait for background async child to start, then begin draining before releasing gate.
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("async child never reached Exec");
     let r_drain = router.clone();
     let run_id_clone = flow_run_id.clone();
     let drain_task =
@@ -424,7 +426,9 @@ async fn async_failure_is_non_fatal_and_parent_retry_cancels_in_flight_attempt_c
         ConsultResponse::AsyncAccepted { invocation_id } => invocation_id,
         other => panic!("expected AsyncAccepted, got {other:?}"),
     };
-    started1.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started1.notified())
+        .await
+        .expect("async child never reached Exec");
 
     // Cancel in-flight async children of failed attempt 1 before retry.
     let cancelled = router_retry
@@ -452,7 +456,9 @@ async fn async_failure_is_non_fatal_and_parent_retry_cancels_in_flight_attempt_c
         ConsultResponse::AsyncAccepted { invocation_id } => invocation_id,
         other => panic!("expected AsyncAccepted, got {other:?}"),
     };
-    started1.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started1.notified())
+        .await
+        .expect("async child never reached Exec");
 
     let cancel_resp = rpc(
         &router_retry,

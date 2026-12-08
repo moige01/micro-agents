@@ -2,11 +2,18 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
 
 use crate::error::ClientError;
 
 /// Host `virtio-vsock` CID (`VMADDR_CID_HOST = 2`).
 pub const VMADDR_CID_HOST: u32 = 2;
+
+/// Longest a single read or write on a Port `5003` stream may block before failing.
+///
+/// A sync consultation sends nothing until the callee finishes, so this must outlast the longest
+/// consultation; it only ends a call whose host side has silently gone away.
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// Optional environment variable overriding transport to a TCP endpoint (`127.0.0.1:<port>`).
 pub const CONSULT_ADDR_ENV: &str = "MICRO_AGENTS_CONSULT_ADDR";
@@ -30,13 +37,24 @@ pub trait VsockStreamFactory: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpStreamFactory {
     addr: SocketAddr,
+    io_timeout: Duration,
 }
 
 impl TcpStreamFactory {
-    /// Creates a [`TcpStreamFactory`] connecting to `addr`.
+    /// Creates a [`TcpStreamFactory`] connecting to `addr` with [`DEFAULT_IO_TIMEOUT`].
     #[must_use]
     pub const fn new(addr: SocketAddr) -> Self {
-        Self { addr }
+        Self {
+            addr,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+
+    /// Replaces the per-read and per-write timeout applied to every connected stream.
+    #[must_use]
+    pub const fn with_io_timeout(mut self, io_timeout: Duration) -> Self {
+        self.io_timeout = io_timeout;
+        self
     }
 
     /// Returns the configured remote socket address.
@@ -50,6 +68,8 @@ impl VsockStreamFactory for TcpStreamFactory {
     fn connect(&self) -> Result<Box<dyn ConsultStream>, ClientError> {
         let stream = TcpStream::connect(self.addr)?;
         let _ = stream.set_nodelay(true);
+        stream.set_read_timeout(Some(self.io_timeout))?;
+        stream.set_write_timeout(Some(self.io_timeout))?;
         Ok(Box::new(stream))
     }
 }
@@ -113,6 +133,32 @@ impl VsockStreamFactory for LinuxVsockStreamFactory {
             return Err(ClientError::from(io::Error::last_os_error()));
         }
 
+        let timeout = libc::timeval {
+            tv_sec: DEFAULT_IO_TIMEOUT
+                .as_secs()
+                .try_into()
+                .unwrap_or_else(|_| i32::MAX.into()),
+            tv_usec: 0,
+        };
+        let timeout_len = libc::socklen_t::try_from(size_of::<libc::timeval>())
+            .expect("timeval fits in socklen_t");
+        for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+            // SAFETY: `raw_fd` is an open socket and `&timeout` points to a valid `timeval` of
+            // `timeout_len` bytes that outlives the call.
+            let rc = unsafe {
+                libc::setsockopt(
+                    raw_fd,
+                    libc::SOL_SOCKET,
+                    option,
+                    (&raw const timeout).cast::<libc::c_void>(),
+                    timeout_len,
+                )
+            };
+            if rc < 0 {
+                return Err(ClientError::from(io::Error::last_os_error()));
+            }
+        }
+
         Ok(Box::new(File::from(owned)))
     }
 }
@@ -146,5 +192,32 @@ pub fn default_stream_factory() -> Result<Box<dyn VsockStreamFactory>, ClientErr
         Err(ClientError::unsupported_platform(format!(
             "native AF_VSOCK is only available on Linux guests; set {CONSULT_ADDR_ENV} for TCP transport"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn tcp_reads_give_up_when_the_host_stays_silent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let factory = TcpStreamFactory::new(listener.local_addr().unwrap())
+            .with_io_timeout(Duration::from_millis(100));
+
+        let mut stream = factory.connect().unwrap();
+        let _silent_host = listener.accept().unwrap();
+        let started = Instant::now();
+        let err = stream.read(&mut [0_u8; 1]).unwrap_err();
+
+        assert!(
+            matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+            "{err:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

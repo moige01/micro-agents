@@ -2,21 +2,79 @@
 
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
-use clap::Args;
+use anyhow::{Result, anyhow};
+use clap::{Args, ValueEnum};
 use ma_core::config::RuntimeConfig;
+use ma_core::traits::SandboxBackend;
 use ma_vmm::FakeSandboxBackend;
 use ma_vmm::firecracker::FirecrackerBackend;
 use ma_vmm::vz::VzBackend;
 
 use crate::server::start_daemon;
 
+/// VMM backend selectable with `--backend` on `micro-agents daemon` and `micro-agents dev`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
+pub enum BackendKind {
+    /// In-process echo backend for local development and tests; boots no VM.
+    Fake,
+    /// Firecracker microVMs on Linux or WSL 2 (needs `/dev/kvm`).
+    Firecracker,
+    /// Apple Virtualization.framework on macOS.
+    Vz,
+}
+
+impl BackendKind {
+    /// Returns the `runtime.toml` `[vmm].backend` spelling of this backend.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fake => "fake",
+            Self::Firecracker => "firecracker",
+            Self::Vz => "vz",
+        }
+    }
+
+    /// Parses a `runtime.toml` `[vmm].backend` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the accepted values when `name` is not a known backend.
+    pub fn from_config_name(name: &str) -> Result<Self> {
+        <Self as ValueEnum>::from_str(name, false).map_err(|_unknown| {
+            anyhow!(
+                "VMM backend '{name}' is not enabled in this build; use `firecracker` (Linux/WSL 2), `vz` (macOS), or `fake`"
+            )
+        })
+    }
+
+    /// Builds the backend after its host pre-flight check (`/dev/kvm` or Virtualization.framework).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host cannot run this backend.
+    pub fn build(self, config: &RuntimeConfig) -> Result<Arc<dyn SandboxBackend>> {
+        Ok(match self {
+            Self::Fake => Arc::new(FakeSandboxBackend::echo_default()),
+            Self::Firecracker => {
+                let fc = FirecrackerBackend::from_runtime_config(config);
+                ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
+                Arc::new(fc)
+            }
+            Self::Vz => {
+                let vz = VzBackend::from_runtime_config(config);
+                vz.preflight_check()?;
+                Arc::new(vz)
+            }
+        })
+    }
+}
+
 /// Arguments for `micro-agents daemon`.
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
     /// Override VMM backend (`firecracker` on Linux/WSL 2, `vz` on macOS, or `fake`).
-    #[arg(long)]
-    pub backend: Option<String>,
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendKind>,
 }
 
 /// Starts the Micro Agents daemon and blocks until termination signal, handling `SIGHUP`
@@ -27,26 +85,12 @@ pub struct DaemonArgs {
 /// Fails fast on unsupported backends, WSL 2 `DrvFs` `<runtime_dir>` paths, insecure non-loopback
 /// Operator HTTP binds, or IPC/TCP bind failures.
 pub async fn execute(args: &DaemonArgs, mut config: RuntimeConfig) -> Result<String> {
-    if let Some(backend) = &args.backend {
-        config.vmm.backend.clone_from(backend);
-    }
-
-    let backend: Arc<dyn ma_core::traits::SandboxBackend> = match config.vmm.backend.as_str() {
-        "fake" => Arc::new(FakeSandboxBackend::echo_default()),
-        "firecracker" => {
-            let fc = FirecrackerBackend::from_runtime_config(&config);
-            ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
-            Arc::new(fc)
-        }
-        "vz" => {
-            let vz = VzBackend::from_runtime_config(&config);
-            vz.preflight_check()?;
-            Arc::new(vz)
-        }
-        other => bail!(
-            "VMM backend '{other}' is not enabled in this build; use `firecracker` (Linux/WSL 2), `vz` (macOS), or `--backend fake`"
-        ),
+    let kind = match args.backend {
+        Some(kind) => kind,
+        None => BackendKind::from_config_name(&config.vmm.backend)?,
     };
+    kind.as_str().clone_into(&mut config.vmm.backend);
+    let backend = kind.build(&config)?;
 
     let handle = start_daemon(config, backend).await?;
     tracing::info!(
@@ -83,4 +127,26 @@ pub async fn execute(args: &DaemonArgs, mut config: RuntimeConfig) -> Result<Str
 
     handle.shutdown().await?;
     Ok("Daemon stopped cleanly.".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::ValueEnum;
+
+    use super::BackendKind;
+
+    #[test]
+    fn backend_names_round_trip_through_config_spelling() {
+        for kind in BackendKind::value_variants() {
+            assert_eq!(BackendKind::from_config_name(kind.as_str()).unwrap(), *kind);
+        }
+    }
+
+    #[test]
+    fn unknown_config_backend_names_the_accepted_values() {
+        let err = BackendKind::from_config_name("qemu")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("'qemu'") && err.contains("`fake`"), "{err}");
+    }
 }

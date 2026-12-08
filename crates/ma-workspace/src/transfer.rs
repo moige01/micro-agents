@@ -565,7 +565,7 @@ where
     let mut file_count: u32 = 0;
 
     for (wire_path, abs_path) in files {
-        let size_bytes = fs::metadata(&abs_path)?.len();
+        let (file, size_bytes) = open_verified_harvest_file(&abs_path)?;
         write_frame_limited_async(
             &mut *stream,
             &TransferMsg::HarvestFileStart {
@@ -576,14 +576,16 @@ where
         )
         .await?;
 
-        let mut file = File::open(&abs_path)?;
+        let mut file = file.take(size_bytes);
         let mut hasher = Sha256::new();
         let mut buf = vec![0_u8; SAFE_CBOR_CHUNK_LEN];
+        let mut sent: u64 = 0;
         loop {
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            sent = sent.saturating_add(n as u64);
             hasher.update(&buf[..n]);
             write_frame_limited_async(
                 &mut *stream,
@@ -593,6 +595,12 @@ where
                 MAX_TRANSFER_FRAME_LEN,
             )
             .await?;
+        }
+        if sent != size_bytes {
+            return Err(WorkspaceError::policy_violation(format!(
+                "harvest file '{}' shrank from {size_bytes} to {sent} bytes while being read",
+                abs_path.display()
+            )));
         }
 
         write_frame_limited_async(
@@ -640,7 +648,7 @@ where
     F: FnOnce(HarvestDirective) -> Fut,
     Fut: std::future::Future<Output = Result<R, WorkspaceError>>,
     R: AsyncRead + Unpin + Send,
-    S: ObjectStore,
+    S: ObjectStore + ?Sized,
 {
     let directive = decide_harvest_policy(outcome);
     if directive.should_skip() {
@@ -677,7 +685,7 @@ pub async fn host_harvest_stream<R, S>(
 ) -> Result<HarvestResult, WorkspaceError>
 where
     R: AsyncRead + Unpin + Send,
-    S: ObjectStore,
+    S: ObjectStore + ?Sized,
 {
     let Some(deadline) = opts.directive.deadline() else {
         return Ok(HarvestResult {
@@ -749,7 +757,7 @@ impl<'a> HarvestSession<'a> {
     async fn drive<R, S>(&mut self, stream: &mut R, objects: &S) -> Result<(), WorkspaceError>
     where
         R: AsyncRead + Unpin + Send,
-        S: ObjectStore,
+        S: ObjectStore + ?Sized,
     {
         loop {
             let msg: TransferMsg =
@@ -794,7 +802,7 @@ impl<'a> HarvestSession<'a> {
     ) -> Result<(), WorkspaceError>
     where
         R: AsyncRead + Unpin + Send,
-        S: ObjectStore,
+        S: ObjectStore + ?Sized,
     {
         validate_relative_wire_path(&path)?;
         if !self.seen_paths.insert(path.clone()) {
@@ -908,7 +916,7 @@ impl<'a> HarvestSession<'a> {
     ) -> Result<(), WorkspaceError>
     where
         R: AsyncRead + Unpin + Send,
-        S: ObjectStore,
+        S: ObjectStore + ?Sized,
     {
         if self.artifact_count >= self.opts.limits.max_artifact_files {
             return Err(WorkspaceError::quota_exceeded(format!(
@@ -943,7 +951,7 @@ impl<'a> HarvestSession<'a> {
             .min(self.opts.limits.max_single_artifact_bytes)
             .min(remaining_total);
 
-        let (mut pipe_writer, mut pipe_reader) = tokio::io::duplex(STREAM_PIPE_CAPACITY);
+        let (mut pipe_writer, pipe_reader) = tokio::io::duplex(STREAM_PIPE_CAPACITY);
         self.in_progress_key = Some(key.clone());
 
         let reader_fut = async {
@@ -995,7 +1003,12 @@ impl<'a> HarvestSession<'a> {
             }
         };
 
-        let store_fut = objects.put_stream(&key, &mut pipe_reader, file_cap);
+        // The reader is owned by the store future so a store failure closes the pipe and the
+        // frame reader above fails fast instead of blocking on a full duplex buffer.
+        let store_fut = async {
+            let mut pipe_reader = pipe_reader;
+            objects.put_stream(&key, &mut pipe_reader, file_cap).await
+        };
         let (read_res, store_res) = tokio::join!(reader_fut, store_fut);
         self.in_progress_key = None;
 
@@ -1030,20 +1043,20 @@ impl<'a> HarvestSession<'a> {
         Ok(())
     }
 
-    async fn cleanup_in_progress_key<S: ObjectStore>(&mut self, objects: &S) {
+    async fn cleanup_in_progress_key<S: ObjectStore + ?Sized>(&mut self, objects: &S) {
         if let Some(key) = self.in_progress_key.take() {
             let _ = objects.delete(&key).await;
         }
     }
 
-    async fn rollback<S: ObjectStore>(&mut self, objects: &S) {
+    async fn rollback<S: ObjectStore + ?Sized>(&mut self, objects: &S) {
         self.cleanup_in_progress_key(objects).await;
         for key in self.committed_keys.drain(..) {
             let _ = objects.delete(&key).await;
         }
     }
 
-    async fn finalize<S: ObjectStore>(
+    async fn finalize<S: ObjectStore + ?Sized>(
         &mut self,
         objects: &S,
         timed_out_partial: bool,
@@ -1118,6 +1131,47 @@ fn guess_content_type(rel_path: &str) -> String {
         .to_owned()
 }
 
+/// Opens a harvest file and proves the opened handle is the regular, singly linked file that the
+/// walk inspected, so a path swapped for a symlink or hardlink in between is refused.
+fn open_verified_harvest_file(path: &Path) -> Result<(File, u64), WorkspaceError> {
+    let inspected = fs::symlink_metadata(path)?;
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if inspected.file_type().is_symlink()
+        || !opened.is_file()
+        || !same_inode(&inspected, &opened)
+        || hard_link_count(&opened) != 1
+    {
+        return Err(WorkspaceError::policy_violation(format!(
+            "harvest file '{}' changed between inspection and open",
+            path.display()
+        )));
+    }
+    Ok((file, opened.len()))
+}
+
+#[cfg(unix)]
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn hard_link_count(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn hard_link_count(_meta: &fs::Metadata) -> u64 {
+    1
+}
+
 #[cfg(unix)]
 fn metadata_dev_id(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -1158,4 +1212,37 @@ fn inspect_path_safety(
         dev_id: root_dev_id,
         root_dev_id,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn harvest_files_open_with_the_inspected_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output.json");
+        fs::write(&path, b"{\"ok\":true}").unwrap();
+
+        let (_file, len) = open_verified_harvest_file(&path).unwrap();
+        assert_eq!(len, 11);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harvest_files_swapped_for_symlinks_or_hardlinks_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"host secret").unwrap();
+
+        let link = dir.path().join("output.json");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = open_verified_harvest_file(&link).unwrap_err();
+        assert!(err.is_policy_violation(), "{err}");
+
+        let hard = dir.path().join("artifact.bin");
+        fs::hard_link(&secret, &hard).unwrap();
+        let err = open_verified_harvest_file(&hard).unwrap_err();
+        assert!(err.is_policy_violation(), "{err}");
+    }
 }

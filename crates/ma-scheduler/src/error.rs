@@ -24,6 +24,7 @@ enum ErrorKind {
     ObjectStore(ObjectStoreError),
     Vmm(VmmError),
     QueueDb(String),
+    Sqlite(&'static str, rusqlite::Error),
     Io(std::io::Error),
 }
 
@@ -69,6 +70,17 @@ impl SchedulerError {
     #[must_use]
     pub fn queue_db(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::QueueDb(msg.into()))
+    }
+
+    /// Wraps a SQLite failure from the durable queue, keeping it as the error source.
+    pub(crate) fn sqlite(context: &'static str, err: rusqlite::Error) -> Self {
+        Self::new(ErrorKind::Sqlite(context, err))
+    }
+
+    /// Returns `true` when the durable scheduler queue database failed.
+    #[must_use]
+    pub fn is_queue_db(&self) -> bool {
+        matches!(*self.kind, ErrorKind::QueueDb(_) | ErrorKind::Sqlite(..))
     }
 
     /// Returns `true` when the invocation was rejected due to `max_queue_depth` backpressure.
@@ -120,6 +132,9 @@ impl Display for SchedulerError {
             ErrorKind::ObjectStore(err) => write!(f, "object store error: {err}"),
             ErrorKind::Vmm(err) => write!(f, "vmm backend error: {err}"),
             ErrorKind::QueueDb(msg) => write!(f, "scheduler queue database error: {msg}"),
+            ErrorKind::Sqlite(context, err) => {
+                write!(f, "scheduler queue database error: {context}: {err}")
+            }
             ErrorKind::Io(err) => write!(f, "filesystem I/O error: {err}"),
         }
     }
@@ -132,6 +147,7 @@ impl Error for SchedulerError {
             ErrorKind::ObjectStore(err) => Some(err),
             ErrorKind::Vmm(err) => Some(err),
             ErrorKind::Io(err) => Some(err),
+            ErrorKind::Sqlite(_, err) => Some(err),
             _ => None,
         }
     }
@@ -158,5 +174,17 @@ impl From<VmmError> for SchedulerError {
 impl From<std::io::Error> for SchedulerError {
     fn from(err: std::io::Error) -> Self {
         Self::new(ErrorKind::Io(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_errors_keep_their_source() {
+        let err = SchedulerError::sqlite("test", rusqlite::Error::InvalidQuery);
+        assert!(err.is_queue_db());
+        assert!(err.source().is_some());
     }
 }

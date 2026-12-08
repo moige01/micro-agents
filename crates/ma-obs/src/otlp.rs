@@ -416,10 +416,10 @@ fn open_trace_db(path: &Path) -> Result<Connection, ObsError> {
             path.display()
         ))
     })?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-    )
-    .map_err(|err| ObsError::storage(format!("failed configuring trace db pragmas: {err}")))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|err| ObsError::storage(format!("failed configuring trace db pragmas: {err}")))?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)
+        .map_err(|err| ObsError::storage(format!("failed setting trace db busy timeout: {err}")))?;
     Ok(conn)
 }
 
@@ -475,7 +475,9 @@ pub struct OtlpSpan {
 }
 
 /// Configuration for the opt-in [`OtlpHttpExporter`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints header names only, because header values usually carry credentials.
+#[derive(Clone, PartialEq, Eq)]
 pub struct OtlpExporterConfig {
     /// Target OTLP/HTTP JSON v1 traces endpoint (for example `http://127.0.0.1:4318/v1/traces`).
     pub endpoint: String,
@@ -485,6 +487,17 @@ pub struct OtlpExporterConfig {
     pub headers: BTreeMap<String, String>,
     /// HTTP export request timeout in milliseconds.
     pub timeout_ms: u64,
+}
+
+impl Debug for OtlpExporterConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtlpExporterConfig")
+            .field("endpoint", &self.endpoint)
+            .field("service_name", &self.service_name)
+            .field("header_names", &self.headers.keys().collect::<Vec<_>>())
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 impl Default for OtlpExporterConfig {

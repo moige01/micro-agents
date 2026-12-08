@@ -5,3 +5,6 @@ pub mod executor;
 pub mod mcp_config;
 pub mod policy;
 pub mod router;
+
+#[cfg(test)]
+mod tests;

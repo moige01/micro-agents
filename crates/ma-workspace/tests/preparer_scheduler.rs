@@ -24,6 +24,7 @@ use ma_proto::WorkspaceMode;
 use ma_scheduler::breaker::BreakerState;
 use ma_scheduler::budget::{PriorityTier, ResourceRequest};
 use ma_scheduler::lifecycle::ExecutionRequest;
+use ma_scheduler::queue_store::{QueueItemStatus, SchedulerQueueStore};
 use ma_scheduler::scheduler::{SandboxScheduler, ScheduledInvocationRequest, SchedulerDeps};
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::fake::{FakeGuestScenario, FakeSandboxBackend};
@@ -35,7 +36,10 @@ use ma_workspace::workspace::{WorkspaceCache, WorkspaceCacheConfig};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
+
+/// Upper bound for any single wait in this test; generous so slow CI hosts do not flake.
+const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct GatedRegistryState {
@@ -43,7 +47,8 @@ struct GatedRegistryState {
     blobs: Arc<BTreeMap<String, Vec<u8>>>,
     manifest_fetches: Arc<AtomicUsize>,
     entered: Arc<Notify>,
-    release: Arc<Notify>,
+    /// Latch: stays open once set, so a release can never be lost by a late subscriber.
+    release: Arc<watch::Sender<bool>>,
 }
 
 async fn start_gated_registry(state: GatedRegistryState) -> SocketAddr {
@@ -64,8 +69,9 @@ async fn handle_registry(
 ) -> Response {
     if let Some((_, digest)) = rest.rsplit_once("/manifests/") {
         state.manifest_fetches.fetch_add(1, Ordering::SeqCst);
-        state.entered.notify_waiters();
-        state.release.notified().await;
+        state.entered.notify_one();
+        let mut release = state.release.subscribe();
+        let _ = release.wait_for(|open| *open).await;
         if let Some(bytes) = state.manifests.get(digest) {
             return Response::builder()
                 .status(StatusCode::OK)
@@ -203,7 +209,7 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
     blobs.insert(l_digest, l_bytes);
 
     let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let release = Arc::new(watch::Sender::new(false));
     let manifest_fetches = Arc::new(AtomicUsize::new(0));
     let addr = start_gated_registry(GatedRegistryState {
         manifests: Arc::new(manifests),
@@ -238,6 +244,7 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
 
     let state_db = runtime_dir.join("state").join("runtime.db");
     let state = Arc::new(SqliteStateStore::open(&state_db).unwrap());
+    let queue_db = state_db.clone();
     let state_ref = Arc::clone(&state);
     let objects = Arc::new(LocalFsObjectStore::new(runtime_dir.join("objects")).unwrap());
     let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
@@ -295,9 +302,24 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
         .unwrap();
 
     // Wait until the single-flight OCI pull reaches the mock registry.
-    entered.notified().await;
-    // Give second invocation a moment to join the in-flight prep.
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(WAIT_LIMIT, entered.notified())
+        .await
+        .expect("OCI pull never reached the gated registry");
+    // Wait until both invocations are in pre-reservation prep while the registry is still gated.
+    let queue = SchedulerQueueStore::open(&queue_db).unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    while queue
+        .list_by_statuses(&[QueueItemStatus::Preparing])
+        .unwrap()
+        .len()
+        < 2
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both invocations must enter pre-reservation prep"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     // INVARIANT: ZERO Sandbox RAM leases are held while pre-reservation prep is running!
     let snap = scheduler.snapshot();
@@ -305,10 +327,16 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
     assert_eq!(snap.used_memory_mib, 0);
 
     // Release the mock registry so both coalesced invocations finish prep & run.
-    release.notify_waiters();
+    release.send_replace(true);
 
-    let res1 = h1.wait().await.unwrap();
-    let res2 = h2.wait().await.unwrap();
+    let res1 = tokio::time::timeout(WAIT_LIMIT, h1.wait())
+        .await
+        .expect("first invocation never finished")
+        .unwrap();
+    let res2 = tokio::time::timeout(WAIT_LIMIT, h2.wait())
+        .await
+        .expect("second invocation never finished")
+        .unwrap();
 
     assert_eq!(res1.invocation.status, InvocationStatus::Succeeded);
     assert_eq!(res2.invocation.status, InvocationStatus::Succeeded);
@@ -323,21 +351,16 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
     assert!(res2.invocation.phase_timings.workspace_prep_ms.is_some());
 
     // Failing OCI image pull fails with (infra, image_prep_failed) and NEVER trips spawn_breaker!
+    // The registry latch is already open, so the missing-image manifest fetch answers 404 at once.
     let bad_img = format!("{addr}/acme/missing@sha256:{}", "a".repeat(64));
-    release.notify_waiters();
     let bad_handle = scheduler
         .submit(make_exec_request(bad_run, bad_img, None))
         .await
         .unwrap();
-    // Unblock gated registry for the missing image request.
-    tokio::spawn({
-        let release = Arc::clone(&release);
-        async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            release.notify_waiters();
-        }
-    });
-    let bad_res = bad_handle.wait().await.unwrap();
+    let bad_res = tokio::time::timeout(WAIT_LIMIT, bad_handle.wait())
+        .await
+        .expect("missing-image invocation never finished")
+        .unwrap();
     assert_eq!(bad_res.invocation.status, InvocationStatus::Failed);
     assert_eq!(bad_res.invocation.failure_class, Some(FailureClass::Infra));
     assert_eq!(
@@ -349,5 +372,5 @@ async fn scheduler_coalesces_pre_reservation_prep_without_holding_ram_leases() {
         BreakerState::Closed
     );
 
-    let _ = scheduler.shutdown_handle().drain().await;
+    scheduler.shutdown_handle().drain().await.unwrap();
 }

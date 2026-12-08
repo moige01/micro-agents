@@ -18,6 +18,8 @@ Global flags (valid before or after the subcommand):
 | `--json` | — | Structured JSON output (disables ANSI colors; also respects `NO_COLOR`). |
 | `-h`, `--help` / `-V`, `--version` | — | Print help or version. |
 
+Daemon requests time out with exit code `3`: connecting gives up after 5 s (local IPC) or 10 s (remote `--context`), and a request waits at most 120 s for its answer. `run` and `logs -f` have no overall limit. A remote `--context` with a token must use `https://` unless the host is loopback (`localhost`, `127.0.0.0/8`, `::1`); plain `http://` otherwise exits `2`. IDs, names and query values are percent-encoded into request paths.
+
 ---
 
 ## Supported Subcommands
@@ -26,6 +28,8 @@ Global flags (valid before or after the subcommand):
 
 - **`micro-agents init`** `[--service] [--platform linux|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]`
   - Initializes `<runtime_dir>`, starter `runtime.toml`, SHA-256-verified guest/VMM assets, and optional OS service unit (`systemd` on Linux, `launchd` on macOS).
+  - `<runtime_dir>` resolves like the daemon: `--runtime-dir` → `MICRO_AGENTS__RUNTIME_DIR` → `runtime_dir` of an existing `--config` file (ignored with `--force`) → default. It and the `runtime.toml` path are made absolute before being written to `runtime.toml` and service files.
+  - Remote asset downloads give up after 30 s connecting or 60 s without receiving data. If any asset cannot be committed, no staged `.tmp.*` files are left in `<runtime_dir>/assets/`.
 - **`micro-agents assets init`** `[--platform linux|macos] [--search-dir <dir>]... [--firecracker <path>] [--jailer <path>] [--vmlinux <path>] [--initramfs <path>] [--vz-helper <path>] [--url-mode auto|relative|file | --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]`
   - Runs offline (no daemon, IPC socket, or `runtime.toml` required) to discover local guest/VMM assets, compute lowercase 64-hex SHA-256 digests, and atomically write an `AssetManifest` (`assets.json`) directly consumable by `micro-agents init --assets-manifest`.
   - Linux catalog: `firecracker` (required, executable), `jailer` (optional, executable — included automatically when found and silently omitted when absent; explicit `--jailer` with missing/invalid path exits `2`), `vmlinux` (required), `initramfs.cpio.gz` (required).
@@ -35,6 +39,7 @@ Global flags (valid before or after the subcommand):
   - Defaults: `--output ./assets.json`, `--manifest-version <cli-version>`, `--url-mode auto`. Refuses to overwrite an existing `--output` without `--force` (exit code `4`); missing required assets exit `1` without writing unless `--allow-partial` is set (still exits `1` if zero assets are found).
 - **`micro-agents doctor`** `[--platform linux|macos] [--kvm-device <path>]`
   - Pre-flight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset SHA-256 checksums, and `runtime.toml` security guards.
+  - Evaluates `runtime.toml` with the same `MICRO_AGENTS__*` environment overrides the daemon applies.
 - **`micro-agents validate`** `[dir]` `[--dev] [--export-schemas <out_dir>]`
   - Validates `triggers/`, `agents/`, `flows/` YAML manifests (default `dir`: `.`) and optional `--config runtime.toml`.
   - `--dev` relaxes `@sha256` OCI image digest pinning.
@@ -54,6 +59,8 @@ Global flags (valid before or after the subcommand):
 
 - **`micro-agents daemon`** `[--backend firecracker|vz|fake]`
   - Starts the foreground production Runtime (`SIGTERM`/`Ctrl-C` drains Sandboxes; `SIGHUP` on Unix live-reloads TLS certs and `secrets.enc`).
+  - `--backend` accepts only `firecracker`, `vz`, or `fake` (other values exit `2`); without it, `[vmm].backend` from `runtime.toml` is used.
+  - Refuses to start (exit `1`) when another daemon is already listening on the local IPC socket; a stale socket left by a dead daemon is replaced. On Unix the socket's parent directory is created `0700` and only the daemon's user (or root) may connect.
 - **`micro-agents dev`** `[--manifests <dir>] [--http-bind <addr:port>] [--backend fake|firecracker|vz] [--debounce-ms <ms>] [-v|--verbose] [--log-file <path>]`
   - Local dev Runtime with manifest hot-reload, relaxed `@sha256`, and auto-authenticated loopback Web Dashboard. Requires `--manifests` to contain `agents/` and `flows/` with at least one `.yaml`/`.yml` file each (exits `2` otherwise).
   - `-v`/`--verbose` is repeatable to increase log verbosity: default `warn` (or `RUST_LOG`), `-v` = `info`, `-vv` = `ma_*` `debug`, `-vvv` = `ma_*` `trace`, `-vvvv` = global `trace`.
@@ -71,13 +78,14 @@ Global flags (valid before or after the subcommand):
   - Input flags are mutually exclusive; omitting all three reads the secret from `stdin`. Automatically notifies local daemon reload. Prefer `--from-env`, `--value-file`, or `stdin` over inline `--value`.
 - **`micro-agents secrets delete <name>`**
   - **Local-only**. Removes secret from `secrets.enc` and notifies local daemon reload.
-- **`micro-agents secrets rotate-key`** `[--new-key-file <path>] [--new-key-hex <64hex>]`
-  - **Local-only**. Re-encrypts `secrets.enc` with a generated (or explicit `--new-key-hex`) 256-bit master key and notifies local daemon reload.
+- **`micro-agents secrets rotate-key`** `[--new-key-file <path>] [--new-key-from-env <VAR>]`
+  - **Local-only**. Re-encrypts `secrets.enc` with a generated 256-bit master key (or the hex key held in environment variable `<VAR>`) and notifies local daemon reload. Keys are never accepted on the command line.
+  - The new key is written to `--new-key-file` (default `secrets.master_key_file`) by staging `<key file>.new` first, re-encrypting, then renaming it into place. A generated key with no key file to save it to is refused (exit `2`) before `secrets.enc` changes.
 
 ### Flow Runs, Triggers, Inspection & Logs
 
 - **`micro-agents run <flow>`** `[--input '<json>'|@<file>] [--follow] [--idempotency-key <key>]`
-  - Starts a Flow Run manually from the active bundle. (`--follow` has no `-f` short alias.)
+  - Starts a Flow Run manually from the active bundle. (`--follow` has no `-f` short alias.) Waits for the daemon's answer with no overall time limit; `--idempotency-key` is honored over local IPC and remote `--context` alike.
 - **`micro-agents inspect <id>`**
   - Inspects a single entity as pretty JSON. Accepts **only** prefixes `run_`, `inv_`, or `art_` (other prefixes fail with exit code `2`).
 - **`micro-agents trigger <name> --event '<json>'|@<file>`** `[--idempotency-key <key>]`
@@ -85,7 +93,7 @@ Global flags (valid before or after the subcommand):
 - **`micro-agents cancel <run_...>`**
   - Cancels an active or queued Flow Run (`run_` prefix required) and cascades cancellation to its Sandboxes and pending Actions.
 - **`micro-agents logs <inv_...>`** `[-f|--follow]`
-  - Prints archived redacted logs or streams live SSE logs for an Invocation (`inv_` prefix).
+  - Prints archived redacted logs or streams live SSE logs for an Invocation (`inv_` prefix). With `-f`, each log line is printed as soon as it arrives until the stream ends or the reader closes the pipe (`| head` exits cleanly).
 
 ### Dead-Letter Queue (DLQ)
 

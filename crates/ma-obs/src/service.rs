@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use ma_core::domain::{AlertRecord, ArtifactRecord, FlowRunRecord, InvocationRecord, Page};
-use ma_core::ids::{AlertId, FlowRunId, InvocationId};
+use ma_core::ids::{AlertId, FlowRunId, InvocationId, ObjectKey};
 use ma_core::traits::{ObjectStore, ResourceProbe, StateStore};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,9 @@ pub const DEFAULT_EVENT_REPLAY_CAPACITY: usize = 512;
 
 /// Default broadcast capacity for `/api/v1/events/stream` SSE subscribers.
 pub const DEFAULT_EVENT_BROADCAST_CAPACITY: usize = 1024;
+
+/// Object key `/readyz` probes with a single `head` call, so readiness never lists the whole store.
+const READYZ_PROBE_KEY: &str = "_health/readyz";
 
 /// Single structured Runtime event emitted on `/api/v1/events/stream`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,7 +122,7 @@ impl EventBus {
             inner: Arc::new(RwLock::new(EventBusInner {
                 next_id: 1,
                 replay_cap: replay_cap.max(1),
-                replay: VecDeque::with_capacity(replay_cap.min(64)),
+                replay: VecDeque::with_capacity(replay_cap.min(crate::INITIAL_REPLAY_ALLOC)),
                 tx,
             })),
         }
@@ -156,6 +159,21 @@ impl EventBus {
         let mut last_replayed_id = last_event_id.unwrap_or(0);
 
         if let Some(after_id) = last_event_id {
+            if after_id >= guard.next_id {
+                // The ID comes from before a daemon restart reset the sequence: replay everything
+                // still buffered and flag the gap instead of filtering out every new event.
+                pending.push_back(EventStreamItem::Lagged { skipped: 0 });
+                last_replayed_id = 0;
+                for ev in &guard.replay {
+                    last_replayed_id = ev.id;
+                    pending.push_back(EventStreamItem::Event(ev.clone()));
+                }
+                return EventSubscription {
+                    pending,
+                    last_replayed_id,
+                    rx,
+                };
+            }
             if let Some(oldest) = guard.replay.front()
                 && after_id.saturating_add(1) < oldest.id
             {
@@ -309,7 +327,7 @@ struct ServiceInner {
     event_bus: EventBus,
     otlp: Option<OtlpHttpExporter>,
     config: ObservabilityServiceConfig,
-    health: RwLock<HealthSignals>,
+    health: Arc<RwLock<HealthSignals>>,
 }
 
 /// Unified observability facade powering CLI, Operator API, Web Dashboard, `/metrics`, and `/readyz`.
@@ -350,13 +368,13 @@ impl ObservabilityService {
                 event_bus: EventBus::default(),
                 otlp: None,
                 config,
-                health: RwLock::new(HealthSignals {
+                health: Arc::new(RwLock::new(HealthSignals {
                     vmm_healthy: true,
                     vmm_detail: None,
                     spawn_breaker_open: false,
                     spawn_breaker_detail: None,
                     connectors: BTreeMap::new(),
-                }),
+                })),
             }),
         }
     }
@@ -403,13 +421,7 @@ impl ObservabilityService {
             event_bus: arc.event_bus.clone(),
             otlp: arc.otlp.clone(),
             config: arc.config.clone(),
-            health: RwLock::new(HealthSignals {
-                vmm_healthy: arc.health.read().vmm_healthy,
-                vmm_detail: arc.health.read().vmm_detail.clone(),
-                spawn_breaker_open: arc.health.read().spawn_breaker_open,
-                spawn_breaker_detail: arc.health.read().spawn_breaker_detail.clone(),
-                connectors: arc.health.read().connectors.clone(),
-            }),
+            health: Arc::clone(&arc.health),
         });
         mutate(&mut inner);
         Self {
@@ -666,7 +678,16 @@ impl ObservabilityService {
     pub async fn evaluate_readyz(&self) -> ReadyzReport {
         let host = self.inner.probe.host_snapshot();
         let wal_res = self.inner.state.wal_size_bytes().await;
-        let obj_res = self.inner.objects.list_prefix("").await;
+        let obj_res = match ObjectKey::parse(READYZ_PROBE_KEY) {
+            Ok(key) => self
+                .inner
+                .objects
+                .head(&key)
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string()),
+            Err(err) => Err(err.to_string()),
+        };
         let (vmm_backend, spawn_breaker, connectors) = self.evaluate_health_signals();
 
         let pressure_brake = SubsystemHealth {
@@ -701,13 +722,13 @@ impl ObservabilityService {
         };
 
         let object_store = match obj_res {
-            Ok(_) => SubsystemHealth {
+            Ok(()) => SubsystemHealth {
                 ok: true,
                 detail: Some("reachable".to_owned()),
             },
             Err(err) => SubsystemHealth {
                 ok: false,
-                detail: Some(err.to_string()),
+                detail: Some(err),
             },
         };
 

@@ -10,6 +10,7 @@ use ma_core::domain::{
     ArtifactRecord, DiagnosticBundle, FlowRunRecord, InvocationRecord, ListFilter, Page,
 };
 use ma_core::ids::{ArtifactId, FlowRunId, InvocationId};
+use ma_core::manifest::{FlowManifest, WorkspaceSource};
 use ma_core::traits::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +20,12 @@ use crate::server::AppState;
 
 /// Maximum Artifact size eligible for safe inline browser preview (`1 MiB`, ADR-0009).
 pub const MAX_ARTIFACT_PREVIEW_BYTES: usize = 1024 * 1024;
+
+/// Largest Artifact served by `GET /api/v1/artifacts/{id}/content` (`64 MiB`).
+///
+/// Downloads are buffered in memory, and harvest already caps a single Artifact at `50 MiB`, so
+/// anything larger is refused rather than loaded.
+pub const MAX_ARTIFACT_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Strict Content-Security-Policy applied to all Artifact download and preview responses.
 pub const ARTIFACT_CSP: &str = "default-src 'self'; script-src 'none'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -130,41 +137,43 @@ async fn start_flow_run(
         req.input
     };
 
-    // Stage ephemeral `local_path` Workspaces (ADR-0010 / `micro-agents dev`) before running the
-    // Flow and always unlink them upon Flow Run completion.
-    let staging_run_id = FlowRunId::new();
-    let local_leases = if let Some(flow) = bundle.find_flow(&flow_name) {
-        crate::cli::dev::stage_local_workspaces_for_flow(&state.workspaces, flow, &staging_run_id)
-            .await
-            .map_err(|err| {
-                let _ =
-                    crate::cli::dev::cleanup_local_workspaces(&state.workspaces, &staging_run_id);
-                ProblemDetails::unprocessable(err.to_string(), Vec::new())
-                    .with_instance(format!("/api/v1/flows/{flow_name}/runs"))
-            })?
-    } else {
-        Vec::new()
-    };
-
-    let bundle_digest_for_log = digest.clone();
-    let flow_result = state
-        .flow_runner
-        .execute_flow(&bundle, digest, &flow_name, input, None)
-        .await;
-
-    drop(local_leases);
-    if let Err(err) = crate::cli::dev::cleanup_local_workspaces(&state.workspaces, &staging_run_id)
+    let instance = format!("/api/v1/flows/{flow_name}/runs");
+    if !state.allow_local_path_workspaces
+        && bundle
+            .find_flow(&flow_name)
+            .is_some_and(declares_local_path_workspace)
     {
-        tracing::warn!(%err, run_id = %staging_run_id, "failed cleaning up ephemeral local_path workspaces");
+        return Err(ProblemDetails::forbidden(format!(
+            "flow '{flow_name}' uses a local_path workspace, which is only permitted in `micro-agents dev`"
+        ))
+        .with_instance(instance)
+        .into());
     }
 
+    // The Flow Run runs in its own task so that a client disconnect, which drops this handler
+    // future, cannot abandon a half-executed run. The runner stages and removes any
+    // `local_path` Workspace snapshots itself.
+    let bundle_digest_for_log = digest.clone();
+    let available_flows = bundle.flows.len();
+    let runner = state.flow_runner.clone();
+    let run_flow_name = flow_name.clone();
+    let flow_result = tokio::spawn(async move {
+        runner
+            .execute_flow(&bundle, digest, &run_flow_name, input, None)
+            .await
+    })
+    .await
+    .map_err(|err| {
+        tracing::error!(flow = %flow_name, %err, "flow run task failed");
+        ProblemDetails::internal("flow run task failed").with_instance(&instance)
+    })?;
+
     let result = flow_result.map_err(|err| {
-        let instance = format!("/api/v1/flows/{flow_name}/runs");
         if err.is_not_found() {
             tracing::warn!(
                 flow = %flow_name,
                 bundle_digest = %bundle_digest_for_log,
-                available_flows = bundle.flows.len(),
+                available_flows,
                 "flow not found in active manifest bundle"
             );
             ProblemDetails::not_found(err.to_string()).with_instance(instance)
@@ -187,6 +196,14 @@ async fn start_flow_run(
             artifacts: result.artifacts,
         }),
     ))
+}
+
+fn declares_local_path_workspace(flow: &FlowManifest) -> bool {
+    flow.steps.iter().any(|step| {
+        step.workspace
+            .as_ref()
+            .is_some_and(|ws| ws.source == WorkspaceSource::LocalPath)
+    })
 }
 
 async fn list_flow_runs(
@@ -481,6 +498,15 @@ async fn serve_artifact_bytes(
         );
         attach_hardened_artifact_headers(headers);
         return Ok(resp);
+    }
+
+    if art.size_bytes > MAX_ARTIFACT_DOWNLOAD_BYTES {
+        return Err(ProblemDetails::payload_too_large(format!(
+            "artifact '{}' ({} bytes) exceeds the {MAX_ARTIFACT_DOWNLOAD_BYTES}-byte download cap",
+            art.path, art.size_bytes
+        ))
+        .with_instance(instance)
+        .into());
     }
 
     let bytes = state

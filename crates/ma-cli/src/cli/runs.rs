@@ -49,9 +49,12 @@ pub async fn execute_run(
     let body = serde_json::to_value(StartFlowRunRequest { input: input_val })
         .map_err(|err| CliError::operational(err.to_string()))?;
     let resp = client
-        .request(
+        .request_unbounded(
             Method::POST,
-            &format!("/api/v1/flows/{}/runs", args.flow),
+            &format!(
+                "/api/v1/flows/{}/runs",
+                super::encode_path_segment(&args.flow)
+            ),
             Some(&body),
             args.idempotency_key.as_deref(),
         )
@@ -106,12 +109,13 @@ pub async fn execute_inspect(
     client: &OperatorClient,
     json_output: bool,
 ) -> Result<String, CliError> {
+    let id = super::encode_path_segment(&args.id);
     let route = if args.id.starts_with("run_") {
-        format!("/api/v1/flow-runs/{}", args.id)
+        format!("/api/v1/flow-runs/{id}")
     } else if args.id.starts_with("inv_") {
-        format!("/api/v1/invocations/{}", args.id)
+        format!("/api/v1/invocations/{id}")
     } else if args.id.starts_with("art_") {
-        format!("/api/v1/artifacts/{}", args.id)
+        format!("/api/v1/artifacts/{id}")
     } else {
         return Err(CliError::validation(format!(
             "unrecognized identifier '{}'; expected prefix run_, inv_, or art_",

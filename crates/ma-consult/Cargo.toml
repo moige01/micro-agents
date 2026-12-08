@@ -21,7 +21,6 @@ chrono.workspace = true
 dashmap.workspace = true
 hex.workspace = true
 jsonschema.workspace = true
-mime_guess.workspace = true
 minijinja.workspace = true
 parking_lot.workspace = true
 semver.workspace = true

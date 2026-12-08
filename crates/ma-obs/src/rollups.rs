@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc, Weekday};
@@ -27,6 +27,9 @@ use tokio::sync::oneshot;
 use crate::ObsError;
 
 /// Default Prometheus-aligned duration histogram bucket upper bounds (seconds, `5ms` to `10m`).
+///
+/// Metrics whose name ends in [`MILLISECOND_METRIC_SUFFIX`] are bucketed with these bounds scaled
+/// to milliseconds, so `*_ms` samples land in the same `5ms` to `10m` buckets.
 pub const DEFAULT_HISTOGRAM_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0,
 ];
@@ -42,6 +45,15 @@ pub const DEFAULT_1H_TTL_DAYS: u32 = 90;
 
 /// Maximum weekly `1m` SQLite shards fanned out in Rust per query (never SQLite `ATTACH`).
 pub const MAX_1M_QUERY_SHARDS: usize = 2;
+
+/// Metric-name suffix marking samples recorded in milliseconds rather than seconds.
+pub const MILLISECOND_METRIC_SUFFIX: &str = "_ms";
+
+/// Factor converting the configured second-based histogram bounds to millisecond bounds.
+const MILLIS_PER_SECOND: f64 = 1000.0;
+
+/// Most queued samples the writer coalesces after one wake-up before re-checking its flush timer.
+const MAX_SAMPLES_PER_WAKE: usize = 512;
 
 /// Default bounded MPSC channel capacity for non-blocking metric writes.
 const DEFAULT_CHANNEL_CAPACITY: usize = 4096;
@@ -397,6 +409,10 @@ enum WriterCmd {
         filenames: Vec<String>,
         reply: oneshot::Sender<()>,
     },
+    ExpireHourly {
+        cutoff: DateTime<Utc>,
+        reply: oneshot::Sender<Result<usize, MetricsError>>,
+    },
     Shutdown,
 }
 
@@ -522,10 +538,7 @@ impl SqliteMetricsStore {
     /// Returns [`MetricsError`] if the writer thread has stopped or SQLite commit failed.
     pub async fn flush(&self) -> Result<(), MetricsError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .tx
-            .send(WriterCmd::Flush(reply_tx))
-            .map_err(|_send_err| MetricsError::backend("telemetry writer thread stopped"))?;
+        self.send_cmd(WriterCmd::Flush(reply_tx)).await?;
         reply_rx
             .await
             .map_err(|_recv_err| MetricsError::backend("telemetry writer dropped flush reply"))?
@@ -555,35 +568,51 @@ impl SqliteMetricsStore {
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.inner
-            .tx
-            .send(WriterCmd::CloseShards {
-                filenames: expired.clone(),
-                reply: reply_tx,
-            })
-            .map_err(|_send_err| MetricsError::backend("telemetry writer thread stopped"))?;
+        self.send_cmd(WriterCmd::CloseShards {
+            filenames: expired.clone(),
+            reply: reply_tx,
+        })
+        .await?;
         let _ = reply_rx.await;
 
-        let mut removed = 0_usize;
-        for filename in expired {
-            let db_path = self.inner.telemetry_dir.join(&filename);
-            if db_path.exists() {
-                fs::remove_file(&db_path).map_err(|err| {
-                    MetricsError::backend(format!(
-                        "failed unlinking expired rollup shard '{}': {err}",
-                        db_path.display()
-                    ))
-                })?;
-                removed += 1;
-            }
-            for suffix in ["-wal", "-shm"] {
-                let sidecar = self.inner.telemetry_dir.join(format!("{filename}{suffix}"));
-                if sidecar.exists() {
-                    let _ = fs::remove_file(&sidecar);
-                }
-            }
-        }
-        Ok(removed)
+        let dir = self.inner.telemetry_dir.clone();
+        tokio::task::spawn_blocking(move || unlink_shards(&dir, &expired))
+            .await
+            .map_err(|err| MetricsError::backend(format!("rollup expiry task failed: {err}")))?
+    }
+
+    /// Deletes `1h` rollup rows in `telemetry_1h.db` whose hour starts more than `ttl_days`
+    /// before `now`, returning how many rows were removed.
+    ///
+    /// Pass [`DEFAULT_1H_TTL_DAYS`] for the default `90d` retention.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MetricsError`] if the writer thread has stopped or the SQLite `DELETE` fails.
+    pub async fn expire_1h_rollups_before(
+        &self,
+        now: DateTime<Utc>,
+        ttl_days: u32,
+    ) -> Result<usize, MetricsError> {
+        let cutoff = truncate_to_hour(now - chrono::Duration::days(i64::from(ttl_days)));
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd(WriterCmd::ExpireHourly {
+            cutoff,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx
+            .await
+            .map_err(|_recv_err| MetricsError::backend("telemetry writer dropped expiry reply"))?
+    }
+
+    /// Sends `cmd` to the writer thread off the async runtime, since a full channel blocks.
+    async fn send_cmd(&self, cmd: WriterCmd) -> Result<(), MetricsError> {
+        let tx = self.inner.tx.clone();
+        tokio::task::spawn_blocking(move || tx.send(cmd))
+            .await
+            .map_err(|err| MetricsError::backend(format!("telemetry send task failed: {err}")))?
+            .map_err(|_send_err| MetricsError::backend("telemetry writer thread stopped"))
     }
 
     /// Queries rolled-up buckets with exact merged fixed-bucket histograms and `p50`/`p95`/`p99`.
@@ -647,6 +676,54 @@ impl MetricsQuery for SqliteMetricsStore {
     }
 }
 
+fn unlink_shards(telemetry_dir: &Path, filenames: &[String]) -> Result<usize, MetricsError> {
+    let mut removed = 0_usize;
+    for filename in filenames {
+        let db_path = telemetry_dir.join(filename);
+        if db_path.exists() {
+            fs::remove_file(&db_path).map_err(|err| {
+                MetricsError::backend(format!(
+                    "failed unlinking expired rollup shard '{}': {err}",
+                    db_path.display()
+                ))
+            })?;
+            removed += 1;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = telemetry_dir.join(format!("{filename}{suffix}"));
+            if sidecar.exists()
+                && let Err(err) = fs::remove_file(&sidecar)
+            {
+                tracing::warn!(
+                    name: "rollups.expire.sidecar_unlink_failed",
+                    path = %sidecar.display(),
+                    error = %err,
+                    "failed unlinking expired rollup shard sidecar"
+                );
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn expire_hourly_rows(
+    telemetry_dir: &Path,
+    conns: &mut HashMap<String, Connection>,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, MetricsError> {
+    let conn = match conns.entry(HOURLY_ROLLUP_FILENAME.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+        std::collections::hash_map::Entry::Vacant(vac) => {
+            vac.insert(open_rollup_rw(&telemetry_dir.join(HOURLY_ROLLUP_FILENAME))?)
+        }
+    };
+    conn.execute(
+        "DELETE FROM metric_rollups WHERE bucket_ts < ?1",
+        params![cutoff.to_rfc3339()],
+    )
+    .map_err(|err| MetricsError::backend(format!("1h rollup expiry failed: {err}")))
+}
+
 fn truncate_to_minute(ts: DateTime<Utc>) -> DateTime<Utc> {
     ts.with_second(0)
         .and_then(|t| t.with_nanosecond(0))
@@ -663,6 +740,7 @@ fn truncate_to_hour(ts: DateTime<Utc>) -> DateTime<Utc> {
 struct WriterState<'a> {
     telemetry_dir: &'a Path,
     bounds: &'a [f64],
+    ms_bounds: Vec<f64>,
     conns: HashMap<String, Connection>,
     minute_buckets: HashMap<BucketKey, BucketAccum>,
     hourly_buckets: HashMap<BucketKey, BucketAccum>,
@@ -681,11 +759,16 @@ impl WriterState<'_> {
     fn handle_cmd(&mut self, cmd: WriterCmd) -> bool {
         match cmd {
             WriterCmd::Sample(sample) => {
+                let bounds = if sample.name.ends_with(MILLISECOND_METRIC_SUFFIX) {
+                    self.ms_bounds.as_slice()
+                } else {
+                    self.bounds
+                };
                 coalesce_sample(
                     &mut self.minute_buckets,
                     &mut self.hourly_buckets,
                     &sample,
-                    self.bounds,
+                    bounds,
                 );
                 false
             }
@@ -700,6 +783,13 @@ impl WriterState<'_> {
                     self.conns.remove(&name);
                 }
                 let _ = reply.send(());
+                false
+            }
+            WriterCmd::ExpireHourly { cutoff, reply } => {
+                let res = self
+                    .flush()
+                    .and_then(|()| expire_hourly_rows(self.telemetry_dir, &mut self.conns, cutoff));
+                let _ = reply.send(res);
                 false
             }
             WriterCmd::Shutdown => {
@@ -719,29 +809,40 @@ fn writer_loop(
     let mut state = WriterState {
         telemetry_dir,
         bounds,
+        ms_bounds: bounds.iter().map(|b| b * MILLIS_PER_SECOND).collect(),
         conns: HashMap::new(),
         minute_buckets: HashMap::new(),
         hourly_buckets: HashMap::new(),
     };
+    let mut window_start = Instant::now();
 
     loop {
         let cmd = if state.minute_buckets.is_empty() && state.hourly_buckets.is_empty() {
-            match rx.recv() {
-                Ok(c) => Some(c),
-                Err(_) => break,
-            }
+            let Ok(c) = rx.recv() else { break };
+            window_start = Instant::now();
+            Some(c)
         } else {
-            match rx.recv_timeout(flush_interval) {
-                Ok(c) => Some(c),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
+            let remaining = flush_interval.saturating_sub(window_start.elapsed());
+            if remaining.is_zero() {
+                None
+            } else {
+                match rx.recv_timeout(remaining) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         };
 
         let Some(cmd) = cmd else {
             if let Err(err) = state.flush() {
-                tracing::error!(error = %err, "failed committing SQLite telemetry rollup batch");
+                tracing::error!(
+                    name: "rollups.flush.failed",
+                    error = %err,
+                    "failed committing SQLite telemetry rollup batch"
+                );
             }
+            window_start = Instant::now();
             continue;
         };
 
@@ -750,7 +851,7 @@ fn writer_loop(
             return;
         }
         if is_sample {
-            for _ in 0..512 {
+            for _ in 0..MAX_SAMPLES_PER_WAKE {
                 match rx.try_recv() {
                     Ok(more) => {
                         let more_is_sample = matches!(more, WriterCmd::Sample(_));
@@ -938,10 +1039,14 @@ fn open_rollup_rw(path: &Path) -> Result<Connection, MetricsError> {
             path.display()
         ))
     })?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-    )
-    .map_err(|err| MetricsError::backend(format!("failed configuring telemetry pragmas: {err}")))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|err| {
+            MetricsError::backend(format!("failed configuring telemetry pragmas: {err}"))
+        })?;
+    conn.busy_timeout(crate::SQLITE_BUSY_TIMEOUT)
+        .map_err(|err| {
+            MetricsError::backend(format!("failed setting telemetry busy timeout: {err}"))
+        })?;
     conn.execute_batch(ROLLUP_SCHEMA_SQL).map_err(|err| {
         MetricsError::backend(format!("failed initializing rollup schema: {err}"))
     })?;
@@ -1076,6 +1181,18 @@ fn query_single_rollup_db(
             path.display()
         ))
     })?;
+
+    // The writer creates a rollup file before its schema batch runs; until then it holds no rows.
+    let has_rollup_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'metric_rollups')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_err)?;
+    if !has_rollup_table {
+        return Ok(());
+    }
 
     let mut stmt = conn
         .prepare(

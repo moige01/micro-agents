@@ -4,7 +4,7 @@ use ma_core::domain::{FailureClass, FailureCode};
 use ma_scheduler::prep::PrepFailure;
 
 #[test]
-fn prep_failure_exposes_canonical_predicates_display_error_and_backtrace() {
+fn prep_failure_exposes_canonical_predicates_display_and_error() {
     let img_err = PrepFailure::image_prep("registry 503", 42);
     assert!(img_err.is_image_prep());
     assert!(!img_err.is_workspace_prep());
@@ -17,7 +17,6 @@ fn prep_failure_exposes_canonical_predicates_display_error_and_backtrace() {
     assert!(img_err.to_string().contains("registry 503"));
     let dyn_err: &dyn Error = &img_err;
     assert!(dyn_err.source().is_none());
-    let _ = img_err.backtrace();
 
     let ws_err = PrepFailure::workspace_prep("git auth denied", 10, 25).with_transient(false);
     assert!(!ws_err.is_image_prep());

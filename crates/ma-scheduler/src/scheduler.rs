@@ -2,7 +2,7 @@
 //! circuit breaking, pressure brake, graceful `SIGTERM` drain, and crash recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Debug, Formatter};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,12 +28,36 @@ use crate::budget::{BudgetTracker, PriorityTier, QueuedCandidate, select_next_ad
 use crate::error::SchedulerError;
 use crate::lifecycle::{
     CancelReason, CancelSignal, ExecutionRequest, LifecycleDeps, LifecycleResult, SandboxLifecycle,
+    deadline_after,
 };
 use crate::prep::{PreReservationPreparer, PrepFailure, PrepInput, PreparedSandbox};
 use crate::queue_store::{
-    DurableLeaseRow, EnqueueOutcome, EnqueueParams, QueueItemStatus, SchedulerQueueStore,
+    DurableLeaseRow, DurableQueueRow, EnqueueOutcome, EnqueueParams, QueueItemStatus,
+    SchedulerQueueStore,
 };
 use crate::reaper::{ActiveSandboxProvider, OrphanReaper};
+
+/// Image-pull permits used when `max_concurrent_image_pulls` does not fit in `usize`.
+const FALLBACK_PREP_PERMITS: usize = 4;
+
+/// Floor for the dispatch poll interval (`5ms`), so a zero interval cannot busy-spin the loop.
+const MIN_DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Extra wait (`5s`) after `teardown_grace` for force-cancelled survivors to stop, reap, and
+/// unlink their sandbox directory before drain gives up on them.
+const SURVIVOR_TEARDOWN_SLACK: Duration = Duration::from_secs(5);
+
+/// Logs a best-effort persistence write that failed but must not abort the scheduling path.
+fn log_persist_err<T, E: Display>(operation: &'static str, res: Result<T, E>) {
+    if let Err(err) = res {
+        tracing::warn!(
+            name: "scheduler.persist.failed",
+            operation,
+            error = %err,
+            "scheduler persistence write failed"
+        );
+    }
+}
 
 /// Request submitted to [`SandboxScheduler::submit`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +157,8 @@ pub struct RecoveryReport {
     pub recovered_interrupted: usize,
     /// Number of durable `interrupted` Invocations marked failed per policy.
     pub failed_interrupted: usize,
+    /// Number of durable rows whose payload no longer decodes, marked failed.
+    pub failed_undecodable: usize,
 }
 
 /// Summary returned after [`ShutdownHandle::drain`] completes.
@@ -298,7 +324,7 @@ impl SandboxScheduler {
             deps.breaker_cooldown,
         );
         let prep_permits = usize::try_from(deps.scheduler_config.max_concurrent_image_pulls)
-            .unwrap_or(4)
+            .unwrap_or(FALLBACK_PREP_PERMITS)
             .max(1);
 
         let inner = Arc::new(SchedulerInner {
@@ -331,7 +357,7 @@ impl SandboxScheduler {
 
         let scheduler = Self { inner };
         let loop_sched = scheduler.clone();
-        let poll_interval = deps.dispatch_poll_interval.max(Duration::from_millis(5));
+        let poll_interval = deps.dispatch_poll_interval.max(MIN_DISPATCH_POLL_INTERVAL);
         let handle = tokio::spawn(async move {
             loop_sched.dispatch_loop(poll_interval).await;
         });
@@ -386,26 +412,47 @@ impl SandboxScheduler {
             ..RecoveryReport::default()
         };
 
-        let rows = self
-            .inner
-            .queue_store
-            .list_by_statuses(&[QueueItemStatus::Queued, QueueItemStatus::Interrupted])?;
+        let rows = self.inner.queue_store.list_by_statuses(&[
+            QueueItemStatus::Queued,
+            QueueItemStatus::Preparing,
+            QueueItemStatus::Interrupted,
+        ])?;
 
         for row in rows {
-            match row.status {
-                QueueItemStatus::Queued => {
-                    if let Ok(req) =
-                        serde_json::from_str::<ScheduledInvocationRequest>(&row.payload_json)
-                    {
-                        self.restore_queued_entry(req, row.infra_retries_used);
-                        report.recovered_queued += 1;
+            let needs_payload = matches!(
+                (row.status, policy),
+                (QueueItemStatus::Queued | QueueItemStatus::Preparing, _)
+                    | (
+                        QueueItemStatus::Interrupted,
+                        RecoveryPolicy::RequeueQueuedAndInterrupted
+                    )
+            );
+            let decoded = if needs_payload {
+                let Some(req) = self.decode_or_fail(&row)? else {
+                    report.failed_undecodable += 1;
+                    continue;
+                };
+                Some(req)
+            } else {
+                None
+            };
+
+            match (row.status, decoded) {
+                // In-flight preparation does not survive a restart: run it again from the queue.
+                (QueueItemStatus::Queued | QueueItemStatus::Preparing, Some(req)) => {
+                    if row.status == QueueItemStatus::Preparing {
+                        self.inner.queue_store.update_status(
+                            &row.invocation_id,
+                            QueueItemStatus::Queued,
+                            row.infra_retries_used,
+                        )?;
                     }
+                    self.restore_queued_entry(req, row.infra_retries_used);
+                    report.recovered_queued += 1;
                 }
-                QueueItemStatus::Interrupted => match policy {
+                (QueueItemStatus::Interrupted, decoded) => match policy {
                     RecoveryPolicy::RequeueQueuedAndInterrupted => {
-                        if let Ok(mut req) =
-                            serde_json::from_str::<ScheduledInvocationRequest>(&row.payload_json)
-                        {
+                        if let Some(mut req) = decoded {
                             req.execution.attempt = req.execution.attempt.saturating_add(1);
                             self.inner.queue_store.update_status(
                                 &row.invocation_id,
@@ -423,18 +470,23 @@ impl SandboxScheduler {
                             QueueItemStatus::Failed,
                             row.infra_retries_used,
                         )?;
-                        let _ = self
-                            .inner
-                            .state_store
-                            .update_flow_run_status(
-                                &row.flow_run_id,
-                                FlowRunStatus::Failed,
-                                None,
-                                Some(FailureClass::Infra),
-                                Some(FailureCode::DaemonInterrupted),
-                                Some("interrupted invocation marked failed on restart".to_owned()),
-                            )
-                            .await;
+                        log_persist_err(
+                            "state.update_flow_run_status",
+                            self.inner
+                                .state_store
+                                .update_flow_run_status(
+                                    &row.flow_run_id,
+                                    FlowRunStatus::Failed,
+                                    None,
+                                    Some(FailureClass::Infra),
+                                    Some(FailureCode::DaemonInterrupted),
+                                    Some(
+                                        "interrupted invocation marked failed on restart"
+                                            .to_owned(),
+                                    ),
+                                )
+                                .await,
+                        );
                         report.failed_interrupted += 1;
                     }
                 },
@@ -447,6 +499,45 @@ impl SandboxScheduler {
         }
 
         Ok(report)
+    }
+
+    /// Decodes a durable row's payload, marking the row failed when it no longer decodes.
+    fn decode_or_fail(
+        &self,
+        row: &DurableQueueRow,
+    ) -> Result<Option<ScheduledInvocationRequest>, SchedulerError> {
+        match serde_json::from_str::<ScheduledInvocationRequest>(&row.payload_json) {
+            Ok(req) => Ok(Some(req)),
+            Err(err) => {
+                tracing::error!(
+                    name: "scheduler.recovery.decode_failed",
+                    invocation_id = %row.invocation_id,
+                    status = row.status.as_str(),
+                    error = %err,
+                    "undecodable durable queue payload marked failed"
+                );
+                self.inner.queue_store.update_status(
+                    &row.invocation_id,
+                    QueueItemStatus::Failed,
+                    row.infra_retries_used,
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn persist_status(
+        &self,
+        invocation_id: &InvocationId,
+        status: QueueItemStatus,
+        infra_retries_used: u32,
+    ) {
+        log_persist_err(
+            "queue.update_status",
+            self.inner
+                .queue_store
+                .update_status(invocation_id, status, infra_retries_used),
+        );
     }
 
     fn restore_queued_entry(&self, req: ScheduledInvocationRequest, infra_retries_used: u32) {
@@ -502,44 +593,7 @@ impl SandboxScheduler {
 
         match enqueue_res {
             EnqueueOutcome::RejectedCapacity { queued_depth } => {
-                tracing::warn!(invocation_id = %req.execution.invocation_id, flow = %req.flow_name, queued_depth, "scheduler rejected invocation at capacity");
-                let _ = self
-                    .inner
-                    .state_store
-                    .update_flow_run_status(
-                        &req.execution.flow_run_id,
-                        FlowRunStatus::RejectedCapacity,
-                        None,
-                        Some(FailureClass::Resource),
-                        Some(FailureCode::InternalError),
-                        Some(format!(
-                            "queue depth {queued_depth} reached max_queue_depth {}",
-                            self.inner.scheduler_config.max_queue_depth
-                        )),
-                    )
-                    .await;
-                let _ = self
-                    .inner
-                    .state_store
-                    .insert_alert(AlertRecord {
-                        id: AlertId::new(),
-                        code: "capacity_rejected_burst".to_owned(),
-                        severity: "warning".to_owned(),
-                        message: format!(
-                            "rejected invocation '{}' for flow '{}': queue depth {} >= max_queue_depth {}",
-                            req.execution.invocation_id,
-                            req.flow_name,
-                            queued_depth,
-                            self.inner.scheduler_config.max_queue_depth
-                        ),
-                        acknowledged: false,
-                        created_at: Utc::now(),
-                    })
-                    .await;
-                return Err(SchedulerError::capacity_rejected(format!(
-                    "queue depth {queued_depth} reached max_queue_depth {}",
-                    self.inner.scheduler_config.max_queue_depth
-                )));
+                return Err(self.record_capacity_rejection(&req, queued_depth).await);
             }
             EnqueueOutcome::Queued { superseded } => {
                 for entry in superseded {
@@ -550,7 +604,13 @@ impl SandboxScheduler {
         }
 
         let inv_id = req.execution.invocation_id.clone();
-        tracing::debug!(invocation_id = %inv_id, flow = %req.flow_name, priority = ?req.priority, "scheduler enqueued invocation");
+        tracing::debug!(
+            name: "scheduler.submit.enqueued",
+            invocation_id = %inv_id,
+            flow = %req.flow_name,
+            priority = ?req.priority,
+            "scheduler enqueued invocation"
+        );
         let cancel = CancelSignal::new();
         let (tx, rx) = oneshot::channel();
 
@@ -579,6 +639,61 @@ impl SandboxScheduler {
         })
     }
 
+    /// Persists `rejected_capacity` on the Flow Run, raises a `capacity_rejected_burst` alert,
+    /// and returns the error handed back to the submitter.
+    async fn record_capacity_rejection(
+        &self,
+        req: &ScheduledInvocationRequest,
+        queued_depth: u32,
+    ) -> SchedulerError {
+        tracing::warn!(
+            name: "scheduler.submit.rejected_capacity",
+            invocation_id = %req.execution.invocation_id,
+            flow = %req.flow_name,
+            queued_depth,
+            "scheduler rejected invocation at capacity"
+        );
+        log_persist_err(
+            "state.update_flow_run_status",
+            self.inner
+                .state_store
+                .update_flow_run_status(
+                    &req.execution.flow_run_id,
+                    FlowRunStatus::RejectedCapacity,
+                    None,
+                    Some(FailureClass::Resource),
+                    Some(FailureCode::InternalError),
+                    Some(format!(
+                        "queue depth {queued_depth} reached max_queue_depth {}",
+                        self.inner.scheduler_config.max_queue_depth
+                    )),
+                )
+                .await,
+        );
+        log_persist_err("state.insert_alert", self
+                .inner
+                .state_store
+                .insert_alert(AlertRecord {
+                    id: AlertId::new(),
+                    code: "capacity_rejected_burst".to_owned(),
+                    severity: "warning".to_owned(),
+                    message: format!(
+                        "rejected invocation '{}' for flow '{}': queue depth {} >= max_queue_depth {}",
+                        req.execution.invocation_id,
+                        req.flow_name,
+                        queued_depth,
+                        self.inner.scheduler_config.max_queue_depth
+                    ),
+                    acknowledged: false,
+                    created_at: Utc::now(),
+                })
+                .await);
+        SchedulerError::capacity_rejected(format!(
+            "queue depth {queued_depth} reached max_queue_depth {}",
+            self.inner.scheduler_config.max_queue_depth
+        ))
+    }
+
     async fn apply_supersede_cancellation(
         &self,
         invocation_id: &InvocationId,
@@ -595,18 +710,20 @@ impl SandboxScheduler {
             core.queued.remove(invocation_id)
         };
 
-        let _ = self
-            .inner
-            .state_store
-            .update_flow_run_status(
-                flow_run_id,
-                FlowRunStatus::Cancelled,
-                None,
-                Some(FailureClass::Cancelled),
-                Some(FailureCode::Superseded),
-                Some("superseded by newer event under cancel_in_progress".to_owned()),
-            )
-            .await;
+        log_persist_err(
+            "state.update_flow_run_status",
+            self.inner
+                .state_store
+                .update_flow_run_status(
+                    flow_run_id,
+                    FlowRunStatus::Cancelled,
+                    None,
+                    Some(FailureClass::Cancelled),
+                    Some(FailureCode::Superseded),
+                    Some("superseded by newer event under cancel_in_progress".to_owned()),
+                )
+                .await,
+        );
 
         if let Some(mut queued) = removed_queued {
             queued.cancel.cancel(CancelReason::Superseded);
@@ -638,7 +755,10 @@ impl SandboxScheduler {
                 started_at: None,
                 finished_at: Some(now),
             };
-            let _ = self.inner.state_store.upsert_invocation(inv.clone()).await;
+            log_persist_err(
+                "state.upsert_invocation",
+                self.inner.state_store.upsert_invocation(inv.clone()).await,
+            );
             if let Some(reply) = queued.reply.take() {
                 let _ = reply.send(Ok(LifecycleResult {
                     invocation: inv,
@@ -667,40 +787,16 @@ impl SandboxScheduler {
 
         if let Some(mut queued) = removed_queued {
             queued.cancel.cancel(reason);
-            let _ = self.inner.queue_store.update_status(
+            self.persist_status(
                 invocation_id,
                 QueueItemStatus::Cancelled,
                 queued.infra_retries_used,
             );
-            let (class, code) = reason.taxonomy();
-            let now = Utc::now();
-            let inv = InvocationRecord {
-                id: queued.req.execution.invocation_id.clone(),
-                flow_run_id: queued.req.execution.flow_run_id.clone(),
-                parent_invocation_id: queued.req.execution.parent_invocation_id.clone(),
-                step_id: queued.req.execution.step_id.clone(),
-                agent_name: queued.req.execution.agent_name.clone(),
-                agent_version: queued.req.execution.agent_version.clone(),
-                sandbox_id: None,
-                attempt: queued.req.execution.attempt,
-                status: reason.invocation_status(),
-                input_json: queued.req.execution.input_json.clone(),
-                output_json: None,
-                exit_code: None,
-                signal: None,
-                failure_class: Some(class),
-                failure_code: Some(code),
-                error_message: Some(format!("cancelled while queued: {reason:?}")),
-                phase_timings: PhaseTimings {
-                    queue_wait_ms: Some(elapsed_ms(queued.enqueued_at)),
-                    ..PhaseTimings::default()
-                },
-                diagnostic_bundle_key: None,
-                llm_usage: None,
-                created_at: now,
-                started_at: None,
-                finished_at: Some(now),
-            };
+            let inv = cancelled_record(
+                &queued,
+                reason,
+                format!("cancelled while queued: {reason:?}"),
+            );
             if let Some(reply) = queued.reply.take() {
                 let _ = reply.send(Ok(LifecycleResult {
                     invocation: inv,
@@ -754,13 +850,14 @@ impl SandboxScheduler {
         }
 
         // Wait up to shutdown_drain_timeout for active Sandboxes to finish cleanly.
-        let deadline = tokio::time::Instant::now() + self.inner.vmm_config.shutdown_drain_timeout;
+        let deadline = deadline_after(self.inner.vmm_config.shutdown_drain_timeout);
         loop {
-            let remaining_active = self.inner.core.lock().active.len();
-            if remaining_active == 0 {
+            // Create the waiter before checking, so a `notify_waiters` between the check and the
+            // wait is not lost.
+            let notified = self.inner.active_drained_notify.notified();
+            if self.inner.core.lock().active.is_empty() {
                 break;
             }
-            let notified = self.inner.active_drained_notify.notified();
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
@@ -791,14 +888,17 @@ impl SandboxScheduler {
         }
 
         // Wait until all survivors finish two-stage teardown, reap, and unlink sandbox_dir!
-        let force_wait_deadline = tokio::time::Instant::now()
-            + self.inner.vmm_config.teardown_grace
-            + Duration::from_secs(5);
+        let force_wait_deadline = deadline_after(
+            self.inner
+                .vmm_config
+                .teardown_grace
+                .saturating_add(SURVIVOR_TEARDOWN_SLACK),
+        );
         loop {
+            let notified = self.inner.active_drained_notify.notified();
             if self.inner.core.lock().active.is_empty() {
                 break;
             }
-            let notified = self.inner.active_drained_notify.notified();
             let now = tokio::time::Instant::now();
             if now >= force_wait_deadline {
                 break;
@@ -807,22 +907,26 @@ impl SandboxScheduler {
         }
 
         for (inv_id, run_id, _) in &survivors {
-            let _ = self
-                .inner
-                .queue_store
-                .update_status(inv_id, QueueItemStatus::Interrupted, 0);
-            let _ = self
-                .inner
-                .state_store
-                .update_flow_run_status(
-                    run_id,
-                    FlowRunStatus::Interrupted,
-                    None,
-                    Some(FailureClass::Infra),
-                    Some(FailureCode::DaemonInterrupted),
-                    Some("daemon received SIGTERM during active execution".to_owned()),
-                )
-                .await;
+            log_persist_err(
+                "queue.update_status",
+                self.inner
+                    .queue_store
+                    .update_status_keep_retries(inv_id, QueueItemStatus::Interrupted),
+            );
+            log_persist_err(
+                "state.update_flow_run_status",
+                self.inner
+                    .state_store
+                    .update_flow_run_status(
+                        run_id,
+                        FlowRunStatus::Interrupted,
+                        None,
+                        Some(FailureClass::Infra),
+                        Some(FailureCode::DaemonInterrupted),
+                        Some("daemon received SIGTERM during active execution".to_owned()),
+                    )
+                    .await,
+            );
         }
 
         let remaining_queued = self.inner.core.lock().queued.len();
@@ -890,7 +994,7 @@ impl SandboxScheduler {
         };
 
         for mut expired in expired_entries {
-            let _ = self.inner.queue_store.update_status(
+            self.persist_status(
                 &expired.req.execution.invocation_id,
                 QueueItemStatus::Failed,
                 expired.infra_retries_used,
@@ -903,19 +1007,22 @@ impl SandboxScheduler {
         }
 
         if emit_pressure_alert {
-            let _ = self
-                .inner
-                .state_store
-                .insert_alert(AlertRecord {
-                    id: AlertId::new(),
-                    code: "host_pressure_brake_active".to_owned(),
-                    severity: "warning".to_owned(),
-                    message: "host resource pressure brake active; pausing new Sandbox admissions"
-                        .to_owned(),
-                    acknowledged: false,
-                    created_at: Utc::now(),
-                })
-                .await;
+            log_persist_err(
+                "state.insert_alert",
+                self.inner
+                    .state_store
+                    .insert_alert(AlertRecord {
+                        id: AlertId::new(),
+                        code: "host_pressure_brake_active".to_owned(),
+                        severity: "warning".to_owned(),
+                        message:
+                            "host resource pressure brake active; pausing new Sandbox admissions"
+                                .to_owned(),
+                        acknowledged: false,
+                        created_at: Utc::now(),
+                    })
+                    .await,
+            );
         }
 
         if host.pressure_brake_active {
@@ -1012,19 +1119,26 @@ impl SandboxScheduler {
 
     async fn run_pre_reservation_prep(self, mut entry: QueuedEntry) {
         let inv_id = entry.req.execution.invocation_id.clone();
-        let _ = self.inner.queue_store.update_status(
+        self.persist_status(
             &inv_id,
             QueueItemStatus::Preparing,
             entry.infra_retries_used,
         );
 
         let prep_result = {
-            let Ok(_permit) = self.inner.prep_semaphore.acquire().await else {
+            let permit = tokio::select! {
+                biased;
+                () = entry.cancel.cancelled() => None,
+                permit = self.inner.prep_semaphore.acquire() => permit.ok(),
+            };
+            let Some(_permit) = permit else {
                 self.inner.core.lock().preparing.remove(&inv_id);
+                self.finalize_cancelled(entry).await;
                 return;
             };
             if entry.cancel.is_cancelled() {
                 self.inner.core.lock().preparing.remove(&inv_id);
+                self.finalize_cancelled(entry).await;
                 return;
             }
             let input = PrepInput {
@@ -1037,6 +1151,7 @@ impl SandboxScheduler {
         self.inner.core.lock().preparing.remove(&inv_id);
 
         if entry.cancel.is_cancelled() {
+            self.finalize_cancelled(entry).await;
             return;
         }
 
@@ -1051,11 +1166,7 @@ impl SandboxScheduler {
                     .clone_from(&prepared.workspace_block_path);
                 entry.prepared = Some(prepared);
 
-                let _ = self.inner.queue_store.update_status(
-                    &inv_id,
-                    QueueItemStatus::Queued,
-                    entry.infra_retries_used,
-                );
+                self.persist_status(&inv_id, QueueItemStatus::Queued, entry.infra_retries_used);
                 self.inner.core.lock().queued.insert(inv_id, entry);
                 self.inner.dispatch_notify.notify_one();
             }
@@ -1066,11 +1177,7 @@ impl SandboxScheduler {
                 {
                     entry.infra_retries_used = entry.infra_retries_used.saturating_add(1);
                     entry.req.execution.attempt = entry.req.execution.attempt.saturating_add(1);
-                    let _ = self.inner.queue_store.update_status(
-                        &inv_id,
-                        QueueItemStatus::Queued,
-                        entry.infra_retries_used,
-                    );
+                    self.persist_status(&inv_id, QueueItemStatus::Queued, entry.infra_retries_used);
                     self.inner.core.lock().queued.insert(inv_id, entry);
                     self.inner.dispatch_notify.notify_one();
                 } else {
@@ -1080,13 +1187,47 @@ impl SandboxScheduler {
         }
     }
 
-    async fn finalize_prep_failure(&self, mut entry: QueuedEntry, prep_fail: PrepFailure) {
-        let inv_id = entry.req.execution.invocation_id.clone();
-        let _ = self.inner.queue_store.update_status(
-            &inv_id,
-            QueueItemStatus::Failed,
+    /// Settles an Invocation cancelled before it reached a Sandbox: persists its terminal queue
+    /// status and Invocation record, then answers the submitter.
+    async fn finalize_cancelled(&self, mut entry: QueuedEntry) {
+        let reason = entry
+            .cancel
+            .reason()
+            .unwrap_or(CancelReason::DaemonInterrupted);
+        let queue_status = if reason.invocation_status() == InvocationStatus::Interrupted {
+            QueueItemStatus::Interrupted
+        } else {
+            QueueItemStatus::Cancelled
+        };
+        self.persist_status(
+            &entry.req.execution.invocation_id,
+            queue_status,
             entry.infra_retries_used,
         );
+        let inv = cancelled_record(
+            &entry,
+            reason,
+            format!("cancelled while preparing: {reason:?}"),
+        );
+        log_persist_err(
+            "state.upsert_invocation",
+            self.inner.state_store.upsert_invocation(inv.clone()).await,
+        );
+        if let Some(reply) = entry.reply.take() {
+            let _ = reply.send(Ok(LifecycleResult {
+                invocation: inv,
+                sandbox_id: SandboxId::new(),
+                artifacts: Vec::new(),
+                diagnostic_bundle: None,
+                vmm_boot_fault: false,
+                infra_retryable: false,
+            }));
+        }
+    }
+
+    async fn finalize_prep_failure(&self, mut entry: QueuedEntry, prep_fail: PrepFailure) {
+        let inv_id = entry.req.execution.invocation_id.clone();
+        self.persist_status(&inv_id, QueueItemStatus::Failed, entry.infra_retries_used);
 
         let now = Utc::now();
         let timings = PhaseTimings {
@@ -1151,7 +1292,10 @@ impl SandboxScheduler {
             started_at: Some(now),
             finished_at: Some(now),
         };
-        let _ = self.inner.state_store.upsert_invocation(inv.clone()).await;
+        log_persist_err(
+            "state.upsert_invocation",
+            self.inner.state_store.upsert_invocation(inv.clone()).await,
+        );
 
         if let Some(reply) = entry.reply.take() {
             let _ = reply.send(Ok(LifecycleResult {
@@ -1179,7 +1323,7 @@ impl SandboxScheduler {
             .join("sandboxes")
             .join(sandbox_id.as_str());
 
-        let _ = self
+        let lease_res = self
             .inner
             .queue_store
             .record_lease_acquired(&DurableLeaseRow {
@@ -1190,11 +1334,8 @@ impl SandboxScheduler {
                 resources,
                 acquired_at: Utc::now(),
             });
-        let _ = self.inner.queue_store.update_status(
-            &inv_id,
-            QueueItemStatus::Running,
-            entry.infra_retries_used,
-        );
+        log_persist_err("queue.record_lease_acquired", lease_res);
+        self.persist_status(&inv_id, QueueItemStatus::Running, entry.infra_retries_used);
 
         entry.req.execution.queue_wait_ms = elapsed_ms(entry.enqueued_at);
         let outcome = self
@@ -1210,7 +1351,18 @@ impl SandboxScheduler {
         // STRICT LEASE-UNTIL-REAPED INVARIANT:
         // Only delete SQLite lease row and release RAM/vCPU/disk budget AFTER execute_with_sandbox_id
         // has stopped, destroyed, and unlinked `<runtime_dir>/sandboxes/<sandbox_id>/`!
-        let _ = self.inner.queue_store.delete_lease(&sandbox_id);
+        if let Err(first) = self.inner.queue_store.delete_lease(&sandbox_id) {
+            tracing::warn!(
+                name: "scheduler.lease.delete_retry",
+                sandbox_id = %sandbox_id,
+                error = %first,
+                "lease delete failed; retrying once"
+            );
+            log_persist_err(
+                "queue.delete_lease",
+                self.inner.queue_store.delete_lease(&sandbox_id),
+            );
+        }
 
         let (tripped_breaker, should_retry) = {
             let mut core = self.inner.core.lock();
@@ -1220,6 +1372,9 @@ impl SandboxScheduler {
             let mut tripped = false;
             let mut retry = false;
 
+            if outcome.is_err() {
+                core.breaker.record_probe_inconclusive();
+            }
             if let Ok(ref res) = outcome {
                 if res.vmm_boot_fault {
                     tripped = core.breaker.record_vmm_boot_failure(Instant::now());
@@ -1227,6 +1382,8 @@ impl SandboxScheduler {
                     || res.invocation.phase_timings.exec_ms.is_some()
                 {
                     core.breaker.record_vmm_boot_success();
+                } else {
+                    core.breaker.record_probe_inconclusive();
                 }
 
                 if res.infra_retryable
@@ -1245,31 +1402,29 @@ impl SandboxScheduler {
         };
 
         if tripped_breaker {
-            let _ = self
-                .inner
-                .state_store
-                .insert_alert(AlertRecord {
-                    id: AlertId::new(),
-                    code: "spawn_breaker_open".to_owned(),
-                    severity: "critical".to_owned(),
-                    message: format!(
-                        "VMM spawn_breaker opened after {} consecutive boot/spawn faults",
-                        self.inner.scheduler_config.spawn_breaker_threshold
-                    ),
-                    acknowledged: false,
-                    created_at: Utc::now(),
-                })
-                .await;
+            log_persist_err(
+                "state.insert_alert",
+                self.inner
+                    .state_store
+                    .insert_alert(AlertRecord {
+                        id: AlertId::new(),
+                        code: "spawn_breaker_open".to_owned(),
+                        severity: "critical".to_owned(),
+                        message: format!(
+                            "VMM spawn_breaker opened after {} consecutive boot/spawn faults",
+                            self.inner.scheduler_config.spawn_breaker_threshold
+                        ),
+                        acknowledged: false,
+                        created_at: Utc::now(),
+                    })
+                    .await,
+            );
         }
 
         if should_retry {
             entry.infra_retries_used = entry.infra_retries_used.saturating_add(1);
             entry.req.execution.attempt = entry.req.execution.attempt.saturating_add(1);
-            let _ = self.inner.queue_store.update_status(
-                &inv_id,
-                QueueItemStatus::Queued,
-                entry.infra_retries_used,
-            );
+            self.persist_status(&inv_id, QueueItemStatus::Queued, entry.infra_retries_used);
             self.inner.core.lock().queued.insert(inv_id, entry);
             self.inner.dispatch_notify.notify_one();
             return;
@@ -1284,11 +1439,7 @@ impl SandboxScheduler {
             },
             Err(_) => QueueItemStatus::Failed,
         };
-        let _ = self.inner.queue_store.update_status(
-            &inv_id,
-            terminal_queue_status,
-            entry.infra_retries_used,
-        );
+        self.persist_status(&inv_id, terminal_queue_status, entry.infra_retries_used);
 
         if let Some(reply) = entry.reply.take() {
             let _ = reply.send(outcome);
@@ -1305,4 +1456,41 @@ enum DispatchAction {
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Builds the terminal [`InvocationRecord`] for an Invocation cancelled before it got a Sandbox.
+fn cancelled_record(
+    entry: &QueuedEntry,
+    reason: CancelReason,
+    message: String,
+) -> InvocationRecord {
+    let (class, code) = reason.taxonomy();
+    let now = Utc::now();
+    InvocationRecord {
+        id: entry.req.execution.invocation_id.clone(),
+        flow_run_id: entry.req.execution.flow_run_id.clone(),
+        parent_invocation_id: entry.req.execution.parent_invocation_id.clone(),
+        step_id: entry.req.execution.step_id.clone(),
+        agent_name: entry.req.execution.agent_name.clone(),
+        agent_version: entry.req.execution.agent_version.clone(),
+        sandbox_id: None,
+        attempt: entry.req.execution.attempt,
+        status: reason.invocation_status(),
+        input_json: entry.req.execution.input_json.clone(),
+        output_json: None,
+        exit_code: None,
+        signal: None,
+        failure_class: Some(class),
+        failure_code: Some(code),
+        error_message: Some(message),
+        phase_timings: PhaseTimings {
+            queue_wait_ms: Some(elapsed_ms(entry.enqueued_at)),
+            ..PhaseTimings::default()
+        },
+        diagnostic_bundle_key: None,
+        llm_usage: None,
+        created_at: now,
+        started_at: None,
+        finished_at: Some(now),
+    }
 }

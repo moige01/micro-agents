@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ma_core::traits::SecretError;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// Environment variable providing an encoded master key directly.
@@ -25,7 +25,7 @@ pub const ENV_CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
 pub const SYSTEMD_MASTER_KEY_CREDENTIAL: &str = "master.key";
 
 /// 256-bit AES-GCM master key with zeroize-on-drop and redacted [`Debug`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct MasterKey(Zeroizing<[u8; 32]>);
 
 impl MasterKey {
@@ -43,67 +43,69 @@ impl MasterKey {
         Self(Zeroizing::new(bytes))
     }
 
-    /// Parses a master key from encoded text (64 hex chars, `base64:<...>`, or passphrase).
+    /// Parses a master key from encoded text: 64 hex chars or `base64:<32 bytes>`.
     ///
     /// # Errors
     ///
-    /// Returns [`SecretError`] if the encoded key input is empty or contains malformed `base64:`.
+    /// Returns [`SecretError`] if the input is empty or is neither a 64-character hex key nor a
+    /// `base64:` key decoding to exactly 32 bytes. Passphrases are rejected.
     pub fn from_encoded(encoded: &str) -> Result<Self, SecretError> {
         let trimmed = encoded.trim();
         if trimmed.is_empty() {
             return Err(SecretError::invalid_input("master key must not be empty"));
         }
-        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            let decoded = hex::decode(trimmed).map_err(|err| {
-                SecretError::invalid_input(format!("invalid hex master key: {err}"))
-            })?;
-            let key: [u8; 32] = decoded.try_into().map_err(|_bytes| {
-                SecretError::invalid_input("hex master key must decode to 32 bytes")
-            })?;
-            return Ok(Self::from_bytes(key));
-        }
-        if let Some(b64) = trimmed.strip_prefix("base64:") {
-            let decoded = STANDARD.decode(b64.trim()).map_err(|err| {
+        let decoded = if let Some(b64) = trimmed.strip_prefix("base64:") {
+            Zeroizing::new(STANDARD.decode(b64.trim()).map_err(|err| {
                 SecretError::invalid_input(format!("invalid base64 master key: {err}"))
-            })?;
-            let key: [u8; 32] = decoded.try_into().map_err(|_bytes| {
-                SecretError::invalid_input("base64 master key must decode to exactly 32 bytes")
-            })?;
-            return Ok(Self::from_bytes(key));
-        }
+            })?)
+        } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Zeroizing::new(hex::decode(trimmed).map_err(|err| {
+                SecretError::invalid_input(format!("invalid hex master key: {err}"))
+            })?)
+        } else {
+            return Err(SecretError::invalid_input(
+                "master key must be 64 hex chars or base64:<32 bytes>",
+            ));
+        };
+        Self::from_slice(&decoded)
+    }
 
-        // Derive a deterministic 256-bit key from arbitrary non-empty passphrase material.
-        let digest = Sha256::digest(trimmed.as_bytes());
-        let mut key = [0_u8; 32];
-        key.copy_from_slice(&digest);
-        Ok(Self::from_bytes(key))
+    fn from_slice(bytes: &[u8]) -> Result<Self, SecretError> {
+        let mut key = Zeroizing::new([0_u8; 32]);
+        if bytes.len() != key.len() {
+            return Err(SecretError::invalid_input(
+                "master key must decode to exactly 32 bytes",
+            ));
+        }
+        key.copy_from_slice(bytes);
+        Ok(Self(key))
     }
 
     /// Reads and decodes a master key from a file on disk.
+    ///
+    /// The file holds either 32 raw key bytes or the text encodings accepted by
+    /// [`MasterKey::from_encoded`].
     ///
     /// # Errors
     ///
     /// Returns [`SecretError`] if the file cannot be read or contains invalid key material.
     pub fn load_from_file(path: &Path) -> Result<Self, SecretError> {
-        let raw = fs::read(path).map_err(|err| {
+        let raw = Zeroizing::new(fs::read(path).map_err(|err| {
             SecretError::backend(format!(
                 "failed reading master key file '{}': {err}",
                 path.display()
             ))
-        })?;
+        })?);
         if raw.len() == 32 && std::str::from_utf8(&raw).is_err() {
-            let key: [u8; 32] = raw
-                .try_into()
-                .map_err(|_bytes| SecretError::invalid_input("master key must be 32 bytes"))?;
-            return Ok(Self::from_bytes(key));
+            return Self::from_slice(&raw);
         }
-        let text = String::from_utf8(raw).map_err(|err| {
+        let text = std::str::from_utf8(&raw).map_err(|err| {
             SecretError::invalid_input(format!(
                 "master key file '{}' is neither 32 raw bytes nor valid UTF-8: {err}",
                 path.display()
             ))
         })?;
-        Self::from_encoded(&text)
+        Self::from_encoded(text)
     }
 
     /// Loads a master key following host precedence:
@@ -154,6 +156,14 @@ impl MasterKey {
         Zeroizing::new(hex::encode(*self.0))
     }
 }
+
+impl PartialEq for MasterKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&*other.0).into()
+    }
+}
+
+impl Eq for MasterKey {}
 
 impl Debug for MasterKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {

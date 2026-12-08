@@ -5,6 +5,7 @@ pub mod firecracker;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod pid_file;
 pub mod probe;
+pub mod scratch;
 pub mod vz;
 
 pub use fake::{FakeExecContext, FakeGuestScenario, FakeSandboxBackend, FakeSandboxHandle};

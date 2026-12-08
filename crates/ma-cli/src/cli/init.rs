@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
-use ma_core::config::RuntimeConfig;
+use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
 use ma_core::ids::is_valid_sha256_hex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -40,6 +41,20 @@ pub const LAUNCHD_PLIST_FILENAME: &str = "io.micro-agents.daemon.plist";
 /// Minimum extra seconds added above `vmm.shutdown_drain_timeout` for OS service stop timeouts
 /// (`TimeoutStopSec=45s` > `shutdown_drain_timeout=30s` per ADR-0009).
 const SERVICE_STOP_HEADROOM_SECS: u64 = 15;
+
+/// Floor for the generated service stop timeout: the default 30 s drain plus
+/// [`SERVICE_STOP_HEADROOM_SECS`], kept even when `shutdown_drain_timeout` is configured lower.
+const MIN_SERVICE_STOP_SECS: u64 = 45;
+
+/// Binary path written into generated service files; the documented install location.
+const DEFAULT_SERVICE_BINARY: &str = "/usr/local/bin/micro-agents";
+
+/// Upper bound on establishing a TCP/TLS connection to an asset server.
+const ASSET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound on a stalled asset download: the longest wait for the next body bytes, so large
+/// rootfs images on slow links still finish while a dead server fails instead of hanging `init`.
+const ASSET_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Target operating system platform for asset filtering and OS service generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
@@ -182,8 +197,9 @@ pub async fn initialize_host(
     runtime_dir_override: Option<&Path>,
 ) -> Result<InitReport> {
     let platform = args.platform.unwrap_or_else(TargetPlatform::host_default);
-    let runtime_dir = runtime_dir_override
-        .map_or_else(|| RuntimeConfig::default().runtime_dir, Path::to_path_buf);
+    let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+    let runtime_dir =
+        resolve_runtime_dir(args.force, config_path, runtime_dir_override, &env_vars)?;
 
     let mut created_dirs = Vec::with_capacity(CANONICAL_RUNTIME_SUBDIRS.len());
     for sub in CANONICAL_RUNTIME_SUBDIRS {
@@ -193,8 +209,10 @@ pub async fn initialize_host(
         created_dirs.push((*sub).to_owned());
     }
 
-    let runtime_toml_path =
-        config_path.map_or_else(|| runtime_dir.join("runtime.toml"), Path::to_path_buf);
+    let runtime_toml_path = match config_path {
+        Some(path) => absolute_path(path)?,
+        None => runtime_dir.join("runtime.toml"),
+    };
     let runtime_toml_written = if !runtime_toml_path.exists() || args.force {
         if let Some(parent) = runtime_toml_path.parent()
             && !parent.as_os_str().is_empty()
@@ -237,7 +255,7 @@ pub async fn initialize_host(
         fs::create_dir_all(&out_dir).with_context(|| {
             format!("failed creating service output dir '{}'", out_dir.display())
         })?;
-        let binary_path = Path::new("/usr/local/bin/micro-agents");
+        let binary_path = Path::new(DEFAULT_SERVICE_BINARY);
         let (filename, content) = match platform {
             TargetPlatform::Linux => (
                 SYSTEMD_UNIT_FILENAME,
@@ -266,6 +284,38 @@ pub async fn initialize_host(
         checksums_path,
         service_files,
     })
+}
+
+/// Resolves the absolute `<runtime_dir>` that `init` provisions.
+///
+/// Precedence matches the daemon: `--runtime-dir`, then `MICRO_AGENTS__RUNTIME_DIR`, then the
+/// `runtime_dir` of an existing `--config` file (ignored with `--force`, which rewrites it), then
+/// the built-in default.
+fn resolve_runtime_dir(
+    force: bool,
+    config_path: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    let existing = match config_path {
+        Some(path) if !force && path.exists() => Some(
+            fs::read_to_string(path)
+                .with_context(|| format!("failed reading config '{}'", path.display()))?,
+        ),
+        _ => None,
+    };
+    let overrides = ConfigOverrides {
+        runtime_dir: runtime_dir_override.map(Path::to_path_buf),
+        ..ConfigOverrides::default()
+    };
+    let config = load_runtime_config(existing.as_deref(), env_vars, &overrides)
+        .context("failed resolving runtime_dir for init")?;
+    absolute_path(&config.runtime_dir)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    std::path::absolute(path)
+        .with_context(|| format!("failed resolving absolute path for '{}'", path.display()))
 }
 
 fn read_shutdown_drain_secs(runtime_toml_path: &Path) -> u64 {
@@ -309,7 +359,11 @@ async fn install_verified_assets(
     })?;
 
     let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(ASSET_CONNECT_TIMEOUT)
+        .read_timeout(ASSET_READ_TIMEOUT)
+        .build()
+        .context("failed building HTTP client for asset downloads")?;
 
     // Stage and verify every selected asset into temporary files first so any mismatch leaves
     // zero tampered or partial asset files in `<runtime_dir>/assets/`.
@@ -344,14 +398,18 @@ async fn install_verified_assets(
         version: manifest.version,
         assets: BTreeMap::new(),
     };
-    for item in staged {
-        atomic_replace_file(&item.tmp_path, &item.dest_path).with_context(|| {
-            format!(
+    let mut pending = staged.into_iter();
+    while let Some(item) = pending.next() {
+        if let Err(err) = atomic_replace_file(&item.tmp_path, &item.dest_path) {
+            for leftover in std::iter::once(&item).chain(pending.as_slice()) {
+                let _ = fs::remove_file(&leftover.tmp_path);
+            }
+            return Err(err.context(format!(
                 "failed installing verified asset '{}' to '{}'",
                 item.name,
                 item.dest_path.display()
-            )
-        })?;
+            )));
+        }
         installed.push(item.name.clone());
         checksums.assets.insert(item.name, item.record);
     }
@@ -536,14 +594,6 @@ fn set_asset_permissions(_path: &Path, _executable: bool) -> Result<()> {
 }
 
 pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        if dest.exists() {
-            fs::remove_file(dest).with_context(|| {
-                format!("failed removing existing destination '{}'", dest.display())
-            })?;
-        }
-    }
     fs::rename(src, dest).with_context(|| {
         format!(
             "failed renaming '{}' to '{}'",
@@ -587,7 +637,7 @@ pub fn render_systemd_unit(
 ) -> String {
     let timeout_stop_secs = shutdown_drain_timeout_secs
         .saturating_add(SERVICE_STOP_HEADROOM_SECS)
-        .max(45);
+        .max(MIN_SERVICE_STOP_SECS);
     let bin = binary_path.display();
     let cfg = config_path.display();
     let rt = runtime_dir.display();
@@ -636,7 +686,7 @@ pub fn render_launchd_plist(
 ) -> String {
     let exit_timeout_secs = shutdown_drain_timeout_secs
         .saturating_add(SERVICE_STOP_HEADROOM_SECS)
-        .max(45);
+        .max(MIN_SERVICE_STOP_SECS);
     let bin = xml_escape(&binary_path.display().to_string());
     let cfg = xml_escape(&config_path.display().to_string());
     let rt = xml_escape(&runtime_dir.display().to_string());

@@ -4,6 +4,7 @@ use std::backtrace::Backtrace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::time::Duration;
 
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,18 @@ use crate::ids::is_valid_sha256_hex;
 use crate::manifest::{
     AgentManifest, FlowManifest, MANIFEST_SCHEMA_VERSION, ManifestBundle, StepKind, TriggerManifest,
 };
+
+/// Longest accepted agent `timeout`.
+///
+/// One week covers any realistic coding-agent run while keeping deadline arithmetic
+/// (`Instant + timeout`) far from overflow on every platform clock.
+pub const MAX_AGENT_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Largest accepted step `retries.max`.
+///
+/// Each retry boots a fresh Sandbox, so more than 100 attempts only burns capacity; the bound
+/// also keeps attempt counters far from integer overflow.
+pub const MAX_STEP_RETRIES: u32 = 100;
 
 /// Strictness mode governing OCI digest pinning during manifest validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,22 +139,79 @@ pub fn validate_bundle(
     validate_agents(bundle, mode, &mut report);
     validate_flows(bundle, runtime_config, &mut report);
     validate_static_consultation_cycles(bundle, &mut report);
+    validate_local_path_workspaces(bundle, mode, &mut report);
 
     report
+}
+
+/// Error returned when a CEL expression is empty or fails to compile.
+#[derive(Debug)]
+pub struct CelSyntaxError {
+    message: String,
+    backtrace: Backtrace,
+}
+
+impl CelSyntaxError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Returns the captured backtrace for diagnostics.
+    #[must_use]
+    pub fn backtrace(&self) -> &Backtrace {
+        &self.backtrace
+    }
+}
+
+impl Display for CelSyntaxError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl Error for CelSyntaxError {}
+
+/// Rejects `source: local_path` Workspaces outside dev mode, since they snapshot host directories.
+fn validate_local_path_workspaces(
+    bundle: &ManifestBundle,
+    mode: ValidationMode,
+    report: &mut ValidationReport,
+) {
+    if mode != ValidationMode::Strict {
+        return;
+    }
+    for flow in &bundle.flows {
+        for step in &flow.steps {
+            if step
+                .workspace
+                .as_ref()
+                .is_some_and(|ws| ws.source == crate::manifest::WorkspaceSource::LocalPath)
+            {
+                report.push(
+                    "local_path_workspace_not_allowed",
+                    format!("flows.{}.steps.{}.workspace.source", flow.name, step.id),
+                    "local_path workspaces snapshot host directories and are only permitted in `micro-agents dev`",
+                );
+            }
+        }
+    }
 }
 
 /// Validates a single CEL expression for V1 syntax compatibility.
 ///
 /// # Errors
 ///
-/// Returns an error message when the CEL expression fails to compile.
-pub fn validate_cel_expression(expr: &str) -> Result<(), String> {
+/// Returns [`CelSyntaxError`] when the expression is empty or fails to compile.
+pub fn validate_cel_expression(expr: &str) -> Result<(), CelSyntaxError> {
     if expr.trim().is_empty() {
-        return Err("CEL expression must not be empty".to_owned());
+        return Err(CelSyntaxError::new("CEL expression must not be empty"));
     }
     cel_interpreter::Program::compile(expr)
         .map(|_prog| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| CelSyntaxError::new(err.to_string()))
 }
 
 /// Exports JSON Schemas for `trigger`, `agent`, `flow`, and `runtime-config` (`--export-schemas`).
@@ -199,6 +269,24 @@ fn validate_triggers(
                 &loc,
                 format!("duplicate trigger name '{}'", trigger.name),
             );
+        }
+        if trigger.connector == "cron" {
+            match trigger.schedule.as_deref() {
+                None => report.push(
+                    "invalid_cron_schedule",
+                    format!("{loc}.schedule"),
+                    "cron trigger must declare a schedule",
+                ),
+                Some(schedule) => {
+                    if let Err(err) = schedule.parse::<croner::Cron>() {
+                        report.push(
+                            "invalid_cron_schedule",
+                            format!("{loc}.schedule"),
+                            format!("cron schedule '{schedule}' cannot be parsed: {err}"),
+                        );
+                    }
+                }
+            }
         }
         if let Some(cfg) = runtime_config {
             if let Some(cred) = &trigger.webhook_credential
@@ -258,6 +346,16 @@ fn validate_agents(bundle: &ManifestBundle, mode: ValidationMode, report: &mut V
                 format!(
                     "OCI image '{}' must be pinned with '@sha256:<64 hex>' outside dev mode",
                     agent.image
+                ),
+            );
+        }
+        if agent.timeout.is_zero() || agent.timeout > MAX_AGENT_TIMEOUT {
+            report.push(
+                "invalid_timeout",
+                format!("{loc}.timeout"),
+                format!(
+                    "agent timeout must be greater than zero and at most {}",
+                    humantime::format_duration(MAX_AGENT_TIMEOUT)
                 ),
             );
         }
@@ -370,6 +468,14 @@ fn validate_flows(
                     reason,
                 );
             }
+            validate_secret_bindings(
+                bundle,
+                Some(&cbinding.agent),
+                &cbinding.secrets,
+                &format!("{loc}.consultations.{cname}.secrets"),
+                runtime_config,
+                report,
+            );
         }
 
         validate_flow_steps(bundle, flow, &bound_connectors, runtime_config, report);
@@ -422,6 +528,19 @@ fn validate_flow_steps(
             );
         }
 
+        if let Some(retries) = &step.retries
+            && retries.max > MAX_STEP_RETRIES
+        {
+            report.push(
+                "invalid_retries",
+                format!("{step_loc}.retries.max"),
+                format!(
+                    "retries.max is {}, at most {MAX_STEP_RETRIES} is allowed",
+                    retries.max
+                ),
+            );
+        }
+
         match step.kind {
             StepKind::Invocation => {
                 validate_invocation_step(
@@ -438,6 +557,14 @@ fn validate_flow_steps(
                 validate_action_step(step, &step_loc, bound_connectors, runtime_config, report);
             }
         }
+        validate_step_profile_refs(
+            bundle,
+            step,
+            &step_loc,
+            bound_connectors,
+            runtime_config,
+            report,
+        );
     }
 
     if has_dag_cycle(flow) {
@@ -614,6 +741,126 @@ fn validate_credential_coverage(
                 ),
             );
         }
+    }
+}
+
+fn validate_step_profile_refs(
+    bundle: &ManifestBundle,
+    step: &crate::manifest::FlowStep,
+    step_loc: &str,
+    bound_connectors: &BTreeSet<&str>,
+    runtime_config: Option<&RuntimeConfig>,
+    report: &mut ValidationReport,
+) {
+    let agent_ref = match step.kind {
+        StepKind::Invocation => step.agent.as_deref(),
+        StepKind::Action => None,
+    };
+    validate_secret_bindings(
+        bundle,
+        agent_ref,
+        &step.secrets,
+        &format!("{step_loc}.secrets"),
+        runtime_config,
+        report,
+    );
+    validate_connector_profiles(
+        step.connector.as_deref(),
+        &step.credential_by_connector,
+        step.credential.as_deref(),
+        step_loc,
+        bound_connectors,
+        runtime_config,
+        report,
+    );
+    if let Some(ws) = &step.workspace {
+        validate_connector_profiles(
+            ws.connector.as_deref(),
+            &ws.credential_by_connector,
+            ws.credential.as_deref(),
+            &format!("{step_loc}.workspace"),
+            bound_connectors,
+            runtime_config,
+            report,
+        );
+    }
+}
+
+/// Checks `slot -> profile` bindings: slots must be declared by the resolved agent, and
+/// profiles must exist in `runtime.toml` when a runtime config is supplied.
+fn validate_secret_bindings(
+    bundle: &ManifestBundle,
+    agent_ref: Option<&str>,
+    bindings: &BTreeMap<String, String>,
+    loc: &str,
+    runtime_config: Option<&RuntimeConfig>,
+    report: &mut ValidationReport,
+) {
+    let agent = agent_ref.and_then(|r| bundle.resolve_agent(r));
+    for (slot, profile) in bindings {
+        if let Some(agent) = agent
+            && !agent.secrets.contains_key(slot)
+        {
+            report.push(
+                "unknown_secret_slot",
+                format!("{loc}.{slot}"),
+                format!(
+                    "agent '{}@{}' declares no secret slot '{slot}'",
+                    agent.name, agent.version
+                ),
+            );
+        }
+        push_if_unknown_profile(profile, &format!("{loc}.{slot}"), runtime_config, report);
+    }
+}
+
+/// Checks the profiles named by `credential` and by `credential_by_connector` entries that
+/// [`validate_credential_coverage`] does not already cover.
+fn validate_connector_profiles(
+    connector: Option<&str>,
+    cred_map: &BTreeMap<String, String>,
+    credential: Option<&str>,
+    loc: &str,
+    bound_connectors: &BTreeSet<&str>,
+    runtime_config: Option<&RuntimeConfig>,
+    report: &mut ValidationReport,
+) {
+    let coverage_checked = connector.is_some_and(is_dynamic_event_connector);
+    for (conn, profile) in cred_map {
+        if coverage_checked && bound_connectors.contains(conn.as_str()) {
+            continue;
+        }
+        push_if_unknown_profile(
+            profile,
+            &format!("{loc}.credential_by_connector.{conn}"),
+            runtime_config,
+            report,
+        );
+    }
+    if let Some(profile) = credential {
+        push_if_unknown_profile(
+            profile,
+            &format!("{loc}.credential"),
+            runtime_config,
+            report,
+        );
+    }
+}
+
+fn push_if_unknown_profile(
+    profile: &str,
+    loc: &str,
+    runtime_config: Option<&RuntimeConfig>,
+    report: &mut ValidationReport,
+) {
+    if let Some(cfg) = runtime_config
+        && !cfg.credentials.contains_key(profile)
+    {
+        report.push(
+            "unknown_credential_profile",
+            loc,
+            format!("credential profile '{profile}' is not defined in runtime.toml"),
+        );
     }
 }
 

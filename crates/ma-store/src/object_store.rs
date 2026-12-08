@@ -9,7 +9,7 @@ use bytes::Bytes;
 use ma_core::ids::ObjectKey;
 use ma_core::traits::{ObjectMeta, ObjectStore, ObjectStoreError};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use ulid::Ulid;
 use walkdir::WalkDir;
 
@@ -71,7 +71,7 @@ impl ObjectStore for LocalFsObjectStore {
         let parent = dest.parent().ok_or_else(|| {
             ObjectStoreError::invalid_input(format!("object key '{key}' has no parent dir"))
         })?;
-        fs::create_dir_all(parent).map_err(|err| {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| {
             ObjectStoreError::backend(format!(
                 "failed creating parent directory '{}': {err}",
                 parent.display()
@@ -79,60 +79,24 @@ impl ObjectStore for LocalFsObjectStore {
         })?;
 
         let tmp_path = parent.join(format!(".tmp.{}", Ulid::new()));
-        let mut file = fs::File::create(&tmp_path).map_err(|err| {
+        let file = tokio::fs::File::create(&tmp_path).await.map_err(|err| {
             ObjectStoreError::backend(format!(
                 "failed creating temp file '{}': {err}",
                 tmp_path.display()
             ))
         })?;
 
-        let mut hasher = Sha256::new();
-        let mut total_bytes: u64 = 0;
-        let mut buf = vec![0_u8; 64 * 1024];
-
-        loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(n) => n,
-                Err(err) => {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(ObjectStoreError::backend(format!(
-                        "stream read failed for '{key}': {err}"
-                    )));
-                }
-            };
-            if n == 0 {
-                break;
+        let outcome = copy_hashed(reader, file, key, max_bytes).await;
+        let (hasher, total_bytes) = match outcome {
+            Ok(done) => done,
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err);
             }
-            total_bytes = total_bytes.saturating_add(n as u64);
-            if total_bytes > max_bytes {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ObjectStoreError::invalid_input(format!(
-                    "stream for '{key}' exceeded max_bytes ceiling of {max_bytes}"
-                )));
-            }
-            hasher.update(&buf[..n]);
-            if let Err(err) = file.write_all(&buf[..n]) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ObjectStoreError::backend(format!(
-                    "stream write failed for '{key}': {err}"
-                )));
-            }
-        }
+        };
 
-        if let Err(err) = file.sync_all() {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ObjectStoreError::backend(format!(
-                "fsync failed for '{key}': {err}"
-            )));
-        }
-        drop(file);
-
-        if let Err(err) = fs::rename(&tmp_path, &dest) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = tokio::fs::rename(&tmp_path, &dest).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(ObjectStoreError::backend(format!(
                 "atomic rename failed for '{}': {err}",
                 dest.display()
@@ -236,6 +200,43 @@ impl ObjectStore for LocalFsObjectStore {
         .await
         .map_err(|err| ObjectStoreError::backend(format!("object delete task failed: {err}")))?
     }
+}
+
+/// Read buffer for streamed uploads: large enough to amortize syscalls on multi-MiB artifacts,
+/// small enough to keep per-upload memory negligible under concurrent harvests.
+const STREAM_COPY_BUFFER_BYTES: usize = 64 * 1024;
+
+async fn copy_hashed(
+    reader: &mut (dyn AsyncRead + Unpin + Send),
+    mut file: tokio::fs::File,
+    key: &ObjectKey,
+    max_bytes: u64,
+) -> Result<(Sha256, u64), ObjectStoreError> {
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buf = vec![0_u8; STREAM_COPY_BUFFER_BYTES];
+    loop {
+        let n = reader.read(&mut buf).await.map_err(|err| {
+            ObjectStoreError::backend(format!("stream read failed for '{key}': {err}"))
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_bytes {
+            return Err(ObjectStoreError::invalid_input(format!(
+                "stream for '{key}' exceeded max_bytes ceiling of {max_bytes}"
+            )));
+        }
+        hasher.update(&buf[..n]);
+        file.write_all(&buf[..n]).await.map_err(|err| {
+            ObjectStoreError::backend(format!("stream write failed for '{key}': {err}"))
+        })?;
+    }
+    file.sync_all()
+        .await
+        .map_err(|err| ObjectStoreError::backend(format!("fsync failed for '{key}': {err}")))?;
+    Ok((hasher, total_bytes))
 }
 
 fn atomic_write_bytes(

@@ -125,10 +125,9 @@ macro_rules! define_prefixed_id {
                         actual: s.to_owned(),
                     }));
                 };
-                if Ulid::from_string(rest).is_err() {
-                    return Err(IdError::new(ErrorKind::Ulid(s.to_owned())));
-                }
-                Ok(Self(s.to_owned()))
+                let ulid = Ulid::from_string(rest)
+                    .map_err(|_err| IdError::new(ErrorKind::Ulid(s.to_owned())))?;
+                Ok(Self(format!("{}{ulid}", Self::PREFIX)))
             }
         }
 

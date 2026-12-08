@@ -18,6 +18,9 @@ use serde_json::Value;
 use crate::problem::{ApiResult, ProblemDetails};
 use crate::server::AppState;
 
+/// Fixed `detail` for `500` responses on the public webhook listener.
+const WEBHOOK_INTERNAL_ERROR_DETAIL: &str = "internal error";
+
 /// Query parameters for cursor-paginated `GET /api/v1/dead-letters`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListDeadLettersQuery {
@@ -63,11 +66,14 @@ pub async fn handle_webhook_ingress(
     let instance = format!("/webhooks/v1/{trigger_name}");
     let max_bytes = state.trigger_ingestor.max_webhook_payload_bytes();
 
-    let Some(digest) = state
-        .bundles
-        .active_digest()
+    let Some((digest, bundle)) = state
+        .active_bundle
+        .load_active(&state.bundles)
         .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(&instance))?
+        .map_err(|err| {
+            tracing::error!(%err, trigger = %trigger_name, "webhook ingress failed loading the active bundle");
+            ProblemDetails::internal(WEBHOOK_INTERNAL_ERROR_DETAIL).with_instance(&instance)
+        })?
     else {
         return Err(ProblemDetails::not_found(format!(
             "webhook trigger '{trigger_name}' not found"
@@ -75,12 +81,6 @@ pub async fn handle_webhook_ingress(
         .with_instance(&instance)
         .into());
     };
-
-    let bundle = state
-        .bundles
-        .load_bundle(&digest)
-        .await
-        .map_err(|err| ProblemDetails::internal(err.to_string()).with_instance(&instance))?;
 
     if !bundle.triggers.iter().any(|t| t.name == trigger_name) {
         return Err(ProblemDetails::not_found(format!(
@@ -113,7 +113,7 @@ pub async fn handle_webhook_ingress(
         .trigger_ingestor
         .ingest_http_webhook(&bundle, &digest, &trigger_name, &req, Utc::now())
         .await
-        .map_err(|err| map_ingest_error(&err, &instance))?;
+        .map_err(|err| map_webhook_ingest_error(&err, &trigger_name, &instance))?;
 
     Ok((StatusCode::ACCEPTED, Json(outcome)))
 }
@@ -211,6 +211,26 @@ async fn replay_dead_letter(
         .map_err(|err| map_ingest_error(&err, &instance))?;
 
     Ok((StatusCode::ACCEPTED, Json(outcome)))
+}
+
+/// Public webhook callers only learn that the runtime failed, never why; the cause is logged.
+fn map_webhook_ingest_error(
+    err: &IngestError,
+    trigger_name: &str,
+    instance: &str,
+) -> crate::problem::ApiError {
+    let is_caller_error = err.is_not_found()
+        || err.is_unauthorized()
+        || err.is_forbidden()
+        || err.is_payload_too_large()
+        || err.is_bad_request();
+    if is_caller_error {
+        return map_ingest_error(err, instance);
+    }
+    tracing::error!(%err, trigger = %trigger_name, "webhook ingestion failed");
+    ProblemDetails::internal(WEBHOOK_INTERNAL_ERROR_DETAIL)
+        .with_instance(instance)
+        .into()
 }
 
 fn map_ingest_error(err: &IngestError, instance: &str) -> crate::problem::ApiError {

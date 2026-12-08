@@ -41,6 +41,10 @@ enum ErrorKind {
     NotFound(BundleDigest),
     Storage(ObjectStoreError),
     Codec(String),
+    DigestMismatch {
+        expected: BundleDigest,
+        actual: BundleDigest,
+    },
 }
 
 impl BundleError {
@@ -61,6 +65,12 @@ impl BundleError {
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(*self.kind, ErrorKind::NotFound(_))
+    }
+
+    /// Returns `true` when a stored bundle's content does not hash to the digest it is filed under.
+    #[must_use]
+    pub fn is_digest_mismatch(&self) -> bool {
+        matches!(*self.kind, ErrorKind::DigestMismatch { .. })
     }
 
     /// Returns the underlying validation error when [`Self::is_validation`] is `true`.
@@ -86,6 +96,10 @@ impl Display for BundleError {
             ErrorKind::NotFound(digest) => write!(f, "manifest bundle '{digest}' not found"),
             ErrorKind::Storage(err) => write!(f, "bundle object store error: {err}"),
             ErrorKind::Codec(msg) => write!(f, "bundle serialization error: {msg}"),
+            ErrorKind::DigestMismatch { expected, actual } => write!(
+                f,
+                "manifest bundle '{expected}' failed integrity check: content hashes to '{actual}'"
+            ),
         }
     }
 }
@@ -252,17 +266,28 @@ impl<S: ObjectStore> BundleStore<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`BundleError`] if the bundle is not found or cannot be deserialized.
+    /// Returns [`BundleError`] if the bundle is not found, cannot be deserialized, or its content
+    /// no longer hashes to `digest` (see [`BundleError::is_digest_mismatch`]).
     pub async fn load_bundle(&self, digest: &BundleDigest) -> Result<ManifestBundle, BundleError> {
         let key = bundle_json_key(digest);
-        match self.store.get(&key).await {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|err| BundleError::new(ErrorKind::Codec(err.to_string()))),
+        let bytes = match self.store.get(&key).await {
+            Ok(bytes) => bytes,
             Err(err) if err.is_not_found() => {
-                Err(BundleError::new(ErrorKind::NotFound(digest.clone())))
+                return Err(BundleError::new(ErrorKind::NotFound(digest.clone())));
             }
-            Err(err) => Err(BundleError::from(err)),
+            Err(err) => return Err(BundleError::from(err)),
+        };
+        let bundle: ManifestBundle = serde_json::from_slice(&bytes)
+            .map_err(|err| BundleError::new(ErrorKind::Codec(err.to_string())))?;
+        let actual = compute_bundle_digest(&bundle)
+            .map_err(|err| BundleError::new(ErrorKind::Codec(err.to_string())))?;
+        if actual != *digest {
+            return Err(BundleError::new(ErrorKind::DigestMismatch {
+                expected: digest.clone(),
+                actual,
+            }));
         }
+        Ok(bundle)
     }
 
     /// Atomically switches `manifests/active.json` to an already-published [`BundleDigest`].

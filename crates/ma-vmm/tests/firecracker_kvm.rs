@@ -7,11 +7,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ma_core::ids::{InvocationId, SandboxId};
-use ma_core::traits::{SandboxBackend, SandboxSpec};
+use ma_core::traits::{AsyncStream, SandboxBackend, SandboxHandle, SandboxSpec};
 use ma_proto::{
     GuestControlMsg, HostControlMsg, LogFrame, MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN,
-    MAX_TRANSFER_FRAME_LEN, PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS,
-    PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
+    MAX_TRANSFER_FRAME_LEN, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER,
+    PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
     read_frame_limited_async, write_frame_limited_async,
 };
 use ma_vmm::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
@@ -20,12 +20,18 @@ use ma_vmm::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delega
 use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig};
 use sha2::{Digest, Sha256};
 
-fn kvm_test_config(
-    isolation: IsolationMode,
-) -> Option<(FirecrackerConfig, String, Option<PathBuf>)> {
-    if std::env::var("MICRO_AGENTS_KVM_TESTS").as_deref() != Ok("1") {
-        return None;
-    }
+/// Builds the backend config from the KVM test environment.
+///
+/// # Panics
+///
+/// Panics when `MICRO_AGENTS_KVM_TESTS` is not `1`, so `--ignored` runs on a host without the
+/// KVM setup fail loudly instead of passing without exercising anything.
+fn kvm_test_config(isolation: IsolationMode) -> (FirecrackerConfig, String, Option<PathBuf>) {
+    assert_eq!(
+        std::env::var("MICRO_AGENTS_KVM_TESTS").as_deref(),
+        Ok("1"),
+        "set MICRO_AGENTS_KVM_TESTS=1 (and the asset variables) to run this ignored test"
+    );
     let assets_dir = PathBuf::from(
         std::env::var("MICRO_AGENTS_KVM_ASSETS_DIR")
             .unwrap_or_else(|_| "/var/lib/micro-agents/assets".to_owned()),
@@ -52,7 +58,7 @@ fn kvm_test_config(
         guest_cid: DEFAULT_GUEST_VSOCK_CID,
         kvm_device_path: PathBuf::from(DEFAULT_KVM_DEVICE_PATH),
     };
-    Some((config, rootfs, workspace))
+    (config, rootfs, workspace)
 }
 
 #[tokio::test]
@@ -62,9 +68,7 @@ fn kvm_test_config(
     reason = "end-to-end 6-phase real Firecracker KVM integration test"
 )]
 async fn real_firecracker_boots_five_port_lifecycle_cleanly_with_zero_virtio_net() {
-    let Some((config, rootfs, workspace)) = kvm_test_config(IsolationMode::Direct) else {
-        return;
-    };
+    let (config, rootfs, workspace) = kvm_test_config(IsolationMode::Direct);
     let tmp = tempfile::tempdir().unwrap();
     let backend = FirecrackerBackend::new(config);
 
@@ -271,9 +275,7 @@ async fn real_firecracker_boots_five_port_lifecycle_cleanly_with_zero_virtio_net
 )]
 async fn real_firecracker_enforces_rootless_immutability_and_rejects_harvest_symlinks_and_hardlinks()
  {
-    let Some((config, rootfs, workspace)) = kvm_test_config(IsolationMode::Direct) else {
-        return;
-    };
+    let (config, rootfs, workspace) = kvm_test_config(IsolationMode::Direct);
     let tmp = tempfile::tempdir().unwrap();
     let backend = FirecrackerBackend::new(config);
     let spec = SandboxSpec {
@@ -473,82 +475,128 @@ async fn real_firecracker_enforces_rootless_immutability_and_rejects_harvest_sym
 #[tokio::test]
 #[ignore = "requires Linux/WSL 2 with /dev/kvm, vmlinux, initramfs, and firecracker (MICRO_AGENTS_KVM_TESTS=1)"]
 async fn real_firecracker_routes_egress_over_loopback_port_5002_and_blocks_airgapped() {
-    let Some((config, rootfs, _)) = kvm_test_config(IsolationMode::Direct) else {
-        return;
-    };
+    let (config, rootfs, _) = kvm_test_config(IsolationMode::Direct);
     let tmp = tempfile::tempdir().unwrap();
     let backend = FirecrackerBackend::new(config);
-    let spec = SandboxSpec {
+    let spec = |name: &str, egress_enabled: bool| SandboxSpec {
         sandbox_id: SandboxId::new(),
         invocation_id: InvocationId::new(),
-        agent_name: "kvm-egress".to_owned(),
-        agent_version: "1.0.0".to_owned(),
-        image: rootfs,
-        vcpus: 1,
-        memory_mib: 256,
-        scratch_disk_mib: 128,
-        workspace_block_path: None,
-        workspace_mode: WorkspaceMode::None,
-        egress_enabled: true,
-        sandbox_dir: tmp.path().join("sbx_egress"),
-    };
-    let handle = backend.spawn(spec).await.unwrap();
-    let _p5002_accept = tokio::spawn(async move {
-        let _ = handle.accept_port(PORT_EGRESS_PROXY).await;
-        let _ = handle.destroy().await;
-    });
-}
-
-#[tokio::test]
-#[ignore = "requires Linux/WSL 2 with /dev/kvm, vmlinux, initramfs, and firecracker (MICRO_AGENTS_KVM_TESTS=1)"]
-async fn real_firecracker_consults_second_sandbox_over_port_5003_sharing_ro_workspace() {
-    let Some((config, rootfs, workspace)) = kvm_test_config(IsolationMode::Direct) else {
-        return;
-    };
-    let tmp = tempfile::tempdir().unwrap();
-    let backend = FirecrackerBackend::new(config);
-    let parent_spec = SandboxSpec {
-        sandbox_id: SandboxId::new(),
-        invocation_id: InvocationId::new(),
-        agent_name: "code-reviewer".to_owned(),
+        agent_name: name.to_owned(),
         agent_version: "1.0.0".to_owned(),
         image: rootfs.clone(),
         vcpus: 1,
         memory_mib: 256,
         scratch_disk_mib: 128,
-        workspace_block_path: workspace.clone(),
-        workspace_mode: WorkspaceMode::ReadOnly,
-        egress_enabled: false,
-        sandbox_dir: tmp.path().join("sbx_parent"),
+        workspace_block_path: None,
+        workspace_mode: WorkspaceMode::None,
+        egress_enabled,
+        sandbox_dir: tmp.path().join(format!("sbx_{name}")),
     };
-    let child_spec = SandboxSpec {
+
+    // Egress-enabled: the guest exposes a loopback proxy, and a connection to it opens Port 5002.
+    let handle = backend.spawn(spec("egress", true)).await.unwrap();
+    let mut ctrl = expect_ready(handle.as_ref()).await;
+    let proxy_port = prepare(&mut ctrl, WorkspaceMode::None, true).await;
+    assert!(
+        proxy_port.is_some(),
+        "egress-enabled sandbox must expose a loopback proxy port"
+    );
+    stage_empty(handle.as_ref(), &mut ctrl).await;
+    send_exec(
+        &mut ctrl,
+        "curl -s -m 3 -o /dev/null \"$HTTP_PROXY\" || wget -q -T 3 -O /dev/null \"$HTTP_PROXY\" || true",
+    )
+    .await;
+    let logs = drain_logs(handle.as_ref()).await;
+    let egress_stream = tokio::time::timeout(GUEST_WAIT, handle.accept_port(PORT_EGRESS_PROXY))
+        .await
+        .expect("guest loopback proxy never opened Port 5002")
+        .unwrap();
+    drop(egress_stream);
+    let exited = wait_exited(&mut ctrl).await;
+    assert!(matches!(exited, GuestControlMsg::Exited { .. }));
+    let _ = logs.await;
+    handle.destroy().await.unwrap();
+
+    // Air-gapped: no proxy port and no proxy variables in the agent environment.
+    let handle = backend.spawn(spec("airgapped", false)).await.unwrap();
+    let mut ctrl = expect_ready(handle.as_ref()).await;
+    assert_eq!(prepare(&mut ctrl, WorkspaceMode::None, false).await, None);
+    stage_empty(handle.as_ref(), &mut ctrl).await;
+    send_exec(
+        &mut ctrl,
+        "test -z \"$HTTP_PROXY$HTTPS_PROXY\" && test \"$(ls /sys/class/net)\" = \"lo\"",
+    )
+    .await;
+    let logs = drain_logs(handle.as_ref()).await;
+    assert_eq!(
+        wait_exited(&mut ctrl).await,
+        GuestControlMsg::Exited {
+            exit_code: Some(0),
+            signal: None,
+        },
+        "air-gapped sandbox must have no proxy variables and no network interface besides lo"
+    );
+    let _ = logs.await;
+    handle.destroy().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Linux/WSL 2 with /dev/kvm, vmlinux, initramfs, firecracker, and MICRO_AGENTS_KVM_WORKSPACE (MICRO_AGENTS_KVM_TESTS=1)"]
+async fn real_firecracker_boots_two_sandboxes_sharing_one_ro_workspace() {
+    let (config, rootfs, workspace) = kvm_test_config(IsolationMode::Direct);
+    let workspace = workspace.expect("set MICRO_AGENTS_KVM_WORKSPACE to a read-only ext4 image");
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = FirecrackerBackend::new(config);
+    let spec = |name: &str| SandboxSpec {
         sandbox_id: SandboxId::new(),
         invocation_id: InvocationId::new(),
-        agent_name: "sheriff".to_owned(),
+        agent_name: name.to_owned(),
         agent_version: "1.0.0".to_owned(),
-        image: rootfs,
+        image: rootfs.clone(),
         vcpus: 1,
         memory_mib: 256,
         scratch_disk_mib: 128,
-        workspace_block_path: workspace,
+        workspace_block_path: Some(workspace.clone()),
         workspace_mode: WorkspaceMode::ReadOnly,
         egress_enabled: false,
-        sandbox_dir: tmp.path().join("sbx_child"),
+        sandbox_dir: tmp.path().join(format!("sbx_{name}")),
     };
-    let parent = backend.spawn(parent_spec).await.unwrap();
-    let child = backend.spawn(child_spec).await.unwrap();
-    assert_eq!(PORT_CONSULT, 5003);
+    let parent = backend.spawn(spec("code-reviewer")).await.unwrap();
+    let child = backend.spawn(spec("sheriff")).await.unwrap();
+
+    // Both sandboxes mount the same image read-only at the same time.
+    for handle in [parent.as_ref(), child.as_ref()] {
+        let mut ctrl = expect_ready(handle).await;
+        assert_eq!(
+            prepare(&mut ctrl, WorkspaceMode::ReadOnly, false).await,
+            None
+        );
+        stage_empty(handle, &mut ctrl).await;
+        send_exec(
+            &mut ctrl,
+            "test -d /workspace && ! touch /workspace/.ma-write-probe 2>/dev/null",
+        )
+        .await;
+        let logs = drain_logs(handle).await;
+        assert_eq!(
+            wait_exited(&mut ctrl).await,
+            GuestControlMsg::Exited {
+                exit_code: Some(0),
+                signal: None,
+            },
+            "shared workspace must be mounted and read-only in every sandbox"
+        );
+        let _ = logs.await;
+    }
     parent.destroy().await.unwrap();
     child.destroy().await.unwrap();
 }
 
 #[tokio::test]
-#[ignore = "requires Linux/WSL 2 with /dev/kvm, delegated cgroup v2, and optional jailer (MICRO_AGENTS_KVM_TESTS=1)"]
-async fn real_firecracker_classifies_cgroup_oom_prevents_orphans_and_supports_jailer() {
-    let Some((config, rootfs, _)) = kvm_test_config(IsolationMode::Jailer(JailerConfig::default()))
-    else {
-        return;
-    };
+#[ignore = "requires Linux/WSL 2 with /dev/kvm, delegated cgroup v2, and the jailer binary (MICRO_AGENTS_KVM_TESTS=1)"]
+async fn real_firecracker_jailer_boots_and_leaves_no_orphan_vmm_after_destroy() {
+    let (config, rootfs, _) = kvm_test_config(IsolationMode::Jailer(JailerConfig::default()));
     let tmp = tempfile::tempdir().unwrap();
     let backend = FirecrackerBackend::new(config);
     let spec = SandboxSpec {
@@ -565,8 +613,152 @@ async fn real_firecracker_classifies_cgroup_oom_prevents_orphans_and_supports_ja
         egress_enabled: false,
         sandbox_dir: tmp.path().join("sbx_jailer"),
     };
-    if let Ok(handle) = backend.spawn(spec).await {
-        let _ = handle.stop(Duration::from_secs(2)).await;
-        let _ = handle.destroy().await;
+    let handle = backend.spawn(spec).await.expect("jailer spawn");
+    let pid = handle.pid().expect("jailed VMM pid");
+    let _ctrl = expect_ready(handle.as_ref()).await;
+
+    let exit = handle.stop(Duration::from_secs(2)).await.unwrap();
+    assert!(
+        !exit.oom_killed,
+        "an idle 128 MiB sandbox must not be OOM-killed"
+    );
+    handle.destroy().await.unwrap();
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "jailed VMM process {pid} must not outlive destroy()"
+    );
+}
+
+/// Upper bound for one guest round trip (boot, exec, port open) on a KVM host.
+const GUEST_WAIT: Duration = Duration::from_secs(30);
+
+/// Accepts the control port and checks the guest's `Ready` handshake.
+async fn expect_ready(handle: &dyn SandboxHandle) -> Box<dyn AsyncStream> {
+    let mut ctrl = tokio::time::timeout(GUEST_WAIT, handle.accept_port(PORT_CONTROL))
+        .await
+        .expect("guest never opened the control port")
+        .unwrap();
+    let ready: GuestControlMsg = read_frame_limited_async(&mut ctrl, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            ready,
+            GuestControlMsg::Ready {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ),
+        "unexpected first control frame: {ready:?}"
+    );
+    ctrl
+}
+
+/// Sends `Prepare` and returns the guest's advertised loopback proxy port.
+async fn prepare(
+    ctrl: &mut Box<dyn AsyncStream>,
+    workspace_mode: WorkspaceMode,
+    egress_enabled: bool,
+) -> Option<u16> {
+    write_frame_limited_async(
+        &mut *ctrl,
+        &HostControlMsg::Prepare {
+            workspace_mode,
+            egress_enabled,
+            proxy_ca_pem: None,
+            agent_uid: 1000,
+            agent_gid: 1000,
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    match read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN)
+        .await
+        .unwrap()
+    {
+        GuestControlMsg::Prepared { proxy_port } => proxy_port,
+        other => panic!("expected Prepared, got {other:?}"),
     }
+}
+
+/// Stages an empty manifest so the guest moves to `Staged`.
+async fn stage_empty(handle: &dyn SandboxHandle, ctrl: &mut Box<dyn AsyncStream>) {
+    write_frame_limited_async(
+        &mut *ctrl,
+        &HostControlMsg::Stage {
+            manifest: StageManifest { files: Vec::new() },
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    let mut stage = tokio::time::timeout(GUEST_WAIT, handle.accept_port(PORT_TRANSFER))
+        .await
+        .expect("guest never opened the transfer port")
+        .unwrap();
+    write_frame_limited_async(
+        &mut stage,
+        &TransferMsg::TransferDone {
+            file_count: 0,
+            total_bytes: 0,
+        },
+        MAX_TRANSFER_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+    drop(stage);
+    assert_eq!(
+        read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN)
+            .await
+            .unwrap(),
+        GuestControlMsg::Staged
+    );
+}
+
+/// Starts `script` under `/bin/sh -c` as the agent process.
+async fn send_exec(ctrl: &mut Box<dyn AsyncStream>, script: &str) {
+    write_frame_limited_async(
+        &mut *ctrl,
+        &HostControlMsg::Exec {
+            command: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .await
+    .unwrap();
+}
+
+/// Accepts the log port and drains it in the background.
+async fn drain_logs(handle: &dyn SandboxHandle) -> tokio::task::JoinHandle<()> {
+    let mut logs = tokio::time::timeout(GUEST_WAIT, handle.accept_port(PORT_LOGS))
+        .await
+        .expect("guest never opened the log port")
+        .unwrap();
+    tokio::spawn(async move {
+        while read_frame_limited_async::<_, LogFrame>(&mut logs, MAX_LOG_FRAME_LEN)
+            .await
+            .is_ok()
+        {}
+    })
+}
+
+/// Reads control frames, skipping heartbeats, until the agent process exits.
+async fn wait_exited(ctrl: &mut Box<dyn AsyncStream>) -> GuestControlMsg {
+    tokio::time::timeout(GUEST_WAIT, async {
+        loop {
+            match read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN)
+                .await
+                .unwrap()
+            {
+                GuestControlMsg::Heartbeat { .. } => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("agent process never exited")
 }

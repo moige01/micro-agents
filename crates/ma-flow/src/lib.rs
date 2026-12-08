@@ -7,5 +7,5 @@ mod runner;
 mod sandbox;
 pub mod triggers;
 
-pub use runner::{FlowError, FlowRunResult, FlowRunner};
+pub use runner::{ActiveSandboxes, FlowError, FlowRunResult, FlowRunner};
 pub use sandbox::ActiveSandboxHandle;

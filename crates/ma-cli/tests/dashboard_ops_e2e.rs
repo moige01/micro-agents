@@ -1,3 +1,7 @@
+#[path = "common/operator_token.rs"]
+mod operator_token;
+
+use operator_token::token_cfg;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,16 +10,13 @@ use bytes::Bytes;
 use chrono::Utc;
 use http::{StatusCode, header};
 use ma_cli::problem::PROBLEM_JSON_CONTENT_TYPE;
-use ma_cli::server::auth::hash_bearer_token;
 use ma_cli::server::dashboard::{
     DASHBOARD_CSP, MAX_EMBEDDED_DASHBOARD_COMPRESSED_BYTES, embedded_asset_bytes,
     embedded_dashboard_stats,
 };
 use ma_cli::server::runs::ARTIFACT_CSP;
 use ma_cli::server::{DaemonOptions, start_daemon_with_options};
-use ma_core::config::{
-    ListenersConfig, OperatorListenerConfig, OperatorRole, OperatorTokenConfig, RuntimeConfig,
-};
+use ma_core::config::{ListenersConfig, OperatorListenerConfig, OperatorRole, RuntimeConfig};
 use ma_core::domain::{
     ActionRecord, ActionStatus, ArtifactRecord, DeadLetterRecord, FlowRunRecord, FlowRunStatus,
     InvocationRecord, InvocationStatus, PhaseTimings,
@@ -35,15 +36,6 @@ use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::{FakeGuestScenario, FakeResourceProbe, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-fn token_cfg(name: &str, role: OperatorRole, raw: &str) -> OperatorTokenConfig {
-    OperatorTokenConfig {
-        name: name.to_owned(),
-        role,
-        token_sha256: Some(hash_bearer_token(raw)),
-        secret: None,
-    }
-}
 
 fn minimal_replay_bundle() -> ManifestBundle {
     ManifestBundle {

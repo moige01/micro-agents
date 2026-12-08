@@ -75,6 +75,67 @@ fn master_key_loads_from_file_load_credential_and_env_and_redacts_debug() {
     assert_eq!(from_env, generated);
 }
 
+#[test]
+fn master_key_rejects_passphrases_and_malformed_key_encodings() {
+    let generated = MasterKey::generate();
+    let hex_key = generated.to_hex();
+    let b64_key = base64_encode(generated.as_bytes());
+
+    for bad in [
+        "correct horse battery staple",
+        &hex_key[..63],
+        &format!("{}0", hex_key.as_str()),
+        &b64_key,
+        "base64:dG9vLXNob3J0",
+    ] {
+        let err = MasterKey::from_encoded(bad).unwrap_err();
+        assert!(err.is_invalid_input(), "expected invalid_input for {bad:?}");
+    }
+
+    assert_eq!(
+        MasterKey::from_encoded(&format!("base64:{b64_key}")).unwrap(),
+        generated
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let passphrase_file = tmp.path().join("passphrase.key");
+    fs::write(&passphrase_file, "hunter2 is my master key\n").unwrap();
+    assert!(
+        MasterKey::load_from_file(&passphrase_file)
+            .unwrap_err()
+            .is_invalid_input()
+    );
+
+    let mut env = BTreeMap::new();
+    env.insert("MICRO_AGENTS_MASTER_KEY".to_owned(), "hunter2".to_owned());
+    assert!(
+        MasterKey::load_from_sources(None, &env)
+            .unwrap_err()
+            .is_invalid_input()
+    );
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[tokio::test]
 async fn env_file_provider_parses_quotes_comments_and_reloads_live() {
     let tmp = TempDir::new().unwrap();

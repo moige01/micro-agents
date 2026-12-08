@@ -726,7 +726,7 @@ ma-consult fetch <inv_id> <artifact_name> [--out-dir <dir>]
 - **Proveedores**:
   - `encrypted_file` (default): almacena secretos cifrados con **AES-256-GCM** en `<runtime_dir>/secrets.enc` con permisos `0600`.
   - `env_file`: lee pares clave-valor desde un archivo `.env` (útil en pruebas locales).
-- **Precedencia de la Master Key** (clave de 256 bits en 64 hex, `base64:<...>`, 32 bytes crudos o passphrase derivada con SHA-256):
+- **Precedencia de la Master Key** (clave de 256 bits en 64 hex, `base64:<32 bytes>` o 32 bytes crudos en un archivo de clave; se rechazan passphrases y cualquier otro formato):
   1. `secrets.master_key_file` en `runtime.toml`
   2. `CREDENTIALS_DIRECTORY/master.key` (`systemd` `LoadCredential=`)
   3. Variable `MICRO_AGENTS_MASTER_KEY_FILE`
@@ -854,7 +854,7 @@ Compilado dentro del binario mediante la feature `embed-ui` (activa por defecto)
 | `daemon` | `micro-agents daemon [--backend firecracker\|vz\|fake]` — Arranca el servicio en producción con manejo de `SIGTERM` y `SIGHUP`. |
 | `dev` | `micro-agents dev [--manifests <dir>] [--http-bind 127.0.0.1:8080] [--backend fake\|firecracker\|vz] [--debounce-ms 150]` — Entorno de desarrollo local con hot-reload de manifiestos (mantiene el último bundle válido si un edit falla), relajación `@sha256` y Dashboard auto-autenticado. |
 | `status` | `micro-agents status` — Consulta estado del daemon, backend, bundle activo y tamaño del WAL. |
-| `secrets` | `micro-agents secrets list` / `set <name> [--value \| --value-file \| --from-env]` / `delete <name>` / `rotate-key [--new-key-file \| --new-key-hex]` — Gestión local cifrada de secretos con recarga en vivo (nunca sobre HTTP remoto). |
+| `secrets` | `micro-agents secrets list` / `set <name> [--value \| --value-file \| --from-env]` / `delete <name>` / `rotate-key [--new-key-file <ruta>] [--new-key-from-env <VAR>]` — Gestión local cifrada de secretos con recarga en vivo (nunca sobre HTTP remoto). |
 | `run` | `micro-agents run <flow> [--input '<json>'\|@file] [--follow] [--idempotency-key <k>]` — Lanza un Flow manualmente. |
 | `inspect` | `micro-agents inspect <run_...\|inv_...\|art_...>` — Inspecciona detalle completo de un Flow Run, Invocation o Artifact. |
 | `trigger` | `micro-agents trigger <name> --event '<json>'\|@file [--idempotency-key <k>]` — Envía un Trigger Event local a un Trigger. |

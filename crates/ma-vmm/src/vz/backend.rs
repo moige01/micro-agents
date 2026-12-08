@@ -293,10 +293,10 @@ impl SandboxBackend for VzBackend {
 #[cfg(target_os = "macos")]
 mod macos_backend {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, OpenOptions};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -313,8 +313,14 @@ mod macos_backend {
         VZ_PID_FILE_NAME, VzConfig, build_default_unix_vsock_endpoints, build_vz_launch_plan,
     };
     use crate::firecracker::backend::resolve_rootfs_image_path;
-    use crate::firecracker::cgroup::BYTES_PER_MIB;
     use crate::pid_file::PidRecord;
+    use crate::scratch::create_sparse_ext4;
+
+    /// Pause after spawning the helper before checking it is still alive, so entitlement and
+    /// configuration failures (which exit within milliseconds) surface as spawn errors.
+    const HELPER_LIVENESS_DELAY: Duration = Duration::from_millis(25);
+    /// Stop grace used by `destroy`, which tears the Sandbox down regardless of the outcome.
+    const DESTROY_STOP_GRACE: Duration = Duration::from_millis(250);
 
     struct ActiveSandboxGuard {
         id: SandboxId,
@@ -373,7 +379,7 @@ mod macos_backend {
         })?;
 
         let scratch_path = spec.sandbox_dir.join("scratch.ext4");
-        create_sparse_ext4_scratch(&scratch_path, spec.scratch_disk_mib)?;
+        create_sparse_ext4(&find_mke2fs_binary(), &scratch_path, spec.scratch_disk_mib).await?;
 
         // Pre-bind ALL 5 Guest-to-Host Unix listeners BEFORE spawning `micro-agents-vz-helper`
         // so PID 1 Guest Supervisor never races on connect.
@@ -438,7 +444,7 @@ mod macos_backend {
         }
 
         // Quick liveness sanity check so immediate entitlement/config crashes surface clearly.
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(HELPER_LIVENESS_DELAY).await;
         if let Ok(Some(status)) = child.try_wait() {
             let detail =
                 fs::read_to_string(spec.sandbox_dir.join("helper.log")).unwrap_or_default();
@@ -487,10 +493,13 @@ mod macos_backend {
 
         async fn stop(&self, grace: Duration) -> Result<VmmExitStatus, VmmError> {
             let mut guard = self.state.lock().await;
-            // Closing the parent-death pipe triggers immediate kqueue EV_EOF teardown in helper.
-            let _ = guard.parent_death_pipe.take();
+            let HelperChildState {
+                child,
+                parent_death_pipe,
+            } = &mut *guard;
 
-            let Some(child) = guard.child.as_mut() else {
+            let Some(child_ref) = child.as_mut() else {
+                let _ = parent_death_pipe.take();
                 return Ok(VmmExitStatus {
                     exit_code: Some(0),
                     signal: None,
@@ -498,8 +507,9 @@ mod macos_backend {
                 });
             };
 
-            if let Ok(Some(status)) = child.try_wait() {
-                guard.child = None;
+            if let Ok(Some(status)) = child_ref.try_wait() {
+                let _ = parent_death_pipe.take();
+                *child = None;
                 return Ok(VmmExitStatus {
                     exit_code: status.code(),
                     signal: status.signal(),
@@ -507,17 +517,20 @@ mod macos_backend {
                 });
             }
 
-            if let Some(raw_pid) = child.id()
+            // SIGTERM asks the helper for a graceful guest stop; the parent-death pipe stays open
+            // because closing it makes the helper force-stop the VM immediately.
+            if let Some(raw_pid) = child_ref.id()
                 && let Ok(pid_t) = libc::pid_t::try_from(raw_pid)
             {
-                // SAFETY: Signaling our owned `micro-agents-vz-helper` child process.
+                // SAFETY: `kill` takes plain integers; `pid_t` is our own un-reaped helper child.
                 unsafe {
                     libc::kill(pid_t, libc::SIGTERM);
                 }
             }
 
-            if let Ok(Ok(status)) = tokio::time::timeout(grace, child.wait()).await {
-                guard.child = None;
+            if let Ok(Ok(status)) = tokio::time::timeout(grace, child_ref.wait()).await {
+                let _ = parent_death_pipe.take();
+                *child = None;
                 return Ok(VmmExitStatus {
                     exit_code: status.code(),
                     signal: status.signal(),
@@ -525,9 +538,10 @@ mod macos_backend {
                 });
             }
 
-            let _ = child.kill().await;
-            let status = child.wait().await.ok();
-            guard.child = None;
+            let _ = parent_death_pipe.take();
+            let _ = child_ref.kill().await;
+            let status = child_ref.wait().await.ok();
+            *child = None;
 
             Ok(VmmExitStatus {
                 exit_code: status.and_then(|s| s.code()),
@@ -537,7 +551,7 @@ mod macos_backend {
         }
 
         async fn destroy(&self) -> Result<(), VmmError> {
-            let _ = self.stop(Duration::from_millis(250)).await;
+            let _ = self.stop(DESTROY_STOP_GRACE).await;
             if self.sandbox_dir.exists() {
                 fs::remove_dir_all(&self.sandbox_dir).map_err(|err| {
                     VmmError::backend(format!(
@@ -571,51 +585,6 @@ mod macos_backend {
             }
         }
         PathBuf::from("mke2fs")
-    }
-
-    fn create_sparse_ext4_scratch(scratch_path: &Path, size_mib: u64) -> Result<(), VmmError> {
-        let size_bytes = size_mib.max(16).saturating_mul(BYTES_PER_MIB);
-        let file = File::create(scratch_path).map_err(|err| {
-            VmmError::backend(format!(
-                "failed creating sparse scratch disk '{}': {err}",
-                scratch_path.display()
-            ))
-        })?;
-        file.set_len(size_bytes).map_err(|err| {
-            VmmError::backend(format!(
-                "failed sizing sparse scratch disk '{}': {err}",
-                scratch_path.display()
-            ))
-        })?;
-        drop(file);
-
-        let mke2fs = find_mke2fs_binary();
-        let output = Command::new(&mke2fs)
-            .args([
-                "-t",
-                "ext4",
-                "-q",
-                "-F",
-                "-E",
-                "lazy_itable_init=0,lazy_journal_init=0",
-            ])
-            .arg(scratch_path)
-            .output()
-            .map_err(|err| {
-                VmmError::backend(format!(
-                    "failed running '{}' to format scratch disk '{}': {err} (install e2fsprogs via `brew install e2fsprogs`)",
-                    mke2fs.display(),
-                    scratch_path.display()
-                ))
-            })?;
-        if !output.status.success() {
-            return Err(VmmError::backend(format!(
-                "mke2fs failed formatting '{}': {}",
-                scratch_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        Ok(())
     }
 
     /// Kills the recorded `micro-agents-vz-helper` child, but only while its PID still names it.

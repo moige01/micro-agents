@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -105,6 +106,11 @@ fn tls_client_config_trusting_pem(ca_pem: &[u8]) -> Arc<ClientConfig> {
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(cfg)
 }
+
+/// Upper bound for polling asynchronous proxy side effects; generous for slow CI hosts.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Interval between polls of asynchronous proxy side effects.
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Spawns a local HTTPS server using its own ephemeral CA for `host` and returns `(addr, ca_pem)`.
 async fn spawn_https_server<F, Fut, B>(host: &str, handler: F) -> (SocketAddr, Vec<u8>)
@@ -407,20 +413,30 @@ async fn selective_mitm_substitutes_sentinel_on_bound_host_and_blind_connect_pre
     let resp_str = std::str::from_utf8(&resp_buf[..n]).unwrap();
     assert!(resp_str.starts_with("HTTP/1.1 403"));
 
-    // Verify SNI mismatch and plaintext denial recorded in audit
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    audit.flush().await.expect("flush audit");
-    let denies = audit
-        .query(AuditFilter {
-            decision: Some("deny".to_owned()),
-            limit: 20,
-            ..AuditFilter::default()
-        })
-        .await
-        .expect("query denies");
-    let reasons: Vec<Option<&str>> = denies.items.iter().map(|e| e.reason.as_deref()).collect();
-    assert!(reasons.contains(&Some("sni_mismatch")));
-    assert!(reasons.contains(&Some("plaintext_http_denied")));
+    // Verify SNI mismatch and plaintext denial recorded in audit (written by spawned proxy tasks).
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    loop {
+        audit.flush().await.expect("flush audit");
+        let denies = audit
+            .query(AuditFilter {
+                decision: Some("deny".to_owned()),
+                limit: 20,
+                ..AuditFilter::default()
+            })
+            .await
+            .expect("query denies");
+        let reasons: Vec<Option<&str>> = denies.items.iter().map(|e| e.reason.as_deref()).collect();
+        if reasons.contains(&Some("sni_mismatch"))
+            && reasons.contains(&Some("plaintext_http_denied"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected sni_mismatch and plaintext_http_denied audit entries, got {reasons:?}"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
 }
 
 #[tokio::test]
@@ -494,9 +510,17 @@ async fn sentinel_exfiltration_block_and_flag_vs_terminate_sandbox() {
         SqliteStateStore::open(tmp.path().join("state").join("runtime.db")).expect("state db"),
     );
 
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let hits = Arc::clone(&upstream_hits);
     let (github_addr, github_ca_pem) =
-        spawn_https_server::<_, _, Full<Bytes>>("api.github.com", |_req| async move {
-            panic!("upstream must NEVER receive exfiltrated sentinel request");
+        spawn_https_server::<_, _, Full<Bytes>>("api.github.com", move |_req| {
+            hits.fetch_add(1, Ordering::SeqCst);
+            async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()
+            }
         })
         .await;
 
@@ -617,6 +641,11 @@ async fn sentinel_exfiltration_block_and_flag_vs_terminate_sandbox() {
 
     let alerts_after = state_store.list_alerts(None, 10).await.expect("alerts");
     assert_eq!(alerts_after.items.len(), 2);
+    assert_eq!(
+        upstream_hits.load(Ordering::SeqCst),
+        0,
+        "sentinel requests must never reach upstream"
+    );
 }
 
 #[expect(
@@ -939,8 +968,15 @@ async fn zero_buffer_sse_streams_chunks_incrementally_extracts_tokens_enforces_q
             .contains("\"output_tokens\":77")
     );
 
-    // Give async audit spawn a brief moment, then verify passive LLM token usage
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Usage is recorded by a spawned audit task after the body completes; poll until it lands.
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    while proxy.llm_usage().output_tokens == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "llm usage never recorded"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
     assert_eq!(
         proxy.llm_usage(),
         LlmTokenUsage {
@@ -1081,8 +1117,14 @@ async fn selective_mitm_reaps_idle_keep_alive_connections_and_logs_authority_on_
     // 3. Keep `sender1` alive in the idle keep-alive pool past `idle_timeout` (150ms).
     //    Selective-MITM MUST reap the idle tunnel and release its connection permit without
     //    recording a false-positive egress denial.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(proxy.counters_snapshot().active_connections, 0);
+    let deadline = tokio::time::Instant::now() + WAIT_LIMIT;
+    while proxy.counters_snapshot().active_connections != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "idle tunnel was never reaped"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
     assert_eq!(
         proxy.recent_egress_denials(),
         vec!["openrouter.ai:443 (quota_connections_exceeded)".to_owned()]
@@ -1102,4 +1144,376 @@ async fn selective_mitm_reaps_idle_keep_alive_connections_and_logs_authority_on_
             .await
             .expect("request 3 succeeds after idle reap");
     assert_eq!(resp3.status(), StatusCode::OK);
+}
+
+async fn flushed_deny_reasons(audit: &SqliteAuditStore) -> Vec<String> {
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    audit.flush().await.expect("flush audit");
+    audit
+        .query(AuditFilter {
+            decision: Some("deny".to_owned()),
+            limit: 100,
+            ..AuditFilter::default()
+        })
+        .await
+        .expect("query denies")
+        .items
+        .into_iter()
+        .filter_map(|e| e.reason)
+        .collect()
+}
+
+fn proxy_for(
+    policy: EffectiveEgressPolicy,
+    audit: &Arc<SqliteAuditStore>,
+    secrets: InMemorySecretProvider,
+    dialer: OverrideDialer,
+    upstream_ca_pem: Option<&[u8]>,
+) -> CredentialProxy {
+    CredentialProxy::new(CredentialProxyConfig {
+        flow_run_id: FlowRunId::new(),
+        invocation_id: InvocationId::new(),
+        policy,
+        secrets: Arc::new(secrets),
+        dialer: Arc::new(dialer),
+        audit_store: Arc::clone(audit) as Arc<dyn AuditStore>,
+        state_store: None,
+        upstream_tls_config: upstream_ca_pem.map(tls_client_config_trusting_pem),
+    })
+    .expect("proxy")
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test walking every Host pinning and sentinel placement case over one MITM host"
+)]
+#[tokio::test]
+async fn mitm_pins_upstream_host_and_substitutes_sentinels_only_in_their_bound_header() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_server = Arc::clone(&hits);
+    let (addr, ca_pem) = spawn_https_server("api.anthropic.com", move |req| {
+        hits_server.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let header = |name: &str| {
+                req.headers()
+                    .get(name)
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                    .unwrap_or_default()
+            };
+            let body = format!(
+                "host={};uri={};key={};auth={}",
+                header("host"),
+                req.uri(),
+                header("x-api-key"),
+                header("authorization")
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let api_key = SentinelToken::generate();
+    let bearer = SentinelToken::generate();
+    let policy = EffectiveEgressPolicy::builder()
+        .credential(CredentialBinding {
+            sentinel: api_key.clone(),
+            secret_name: "anthropic_api_key".to_owned(),
+            allowed_hosts: vec!["api.anthropic.com".to_owned()],
+            header: Some("x-api-key".to_owned()),
+            prefix: None,
+        })
+        .credential(CredentialBinding {
+            sentinel: bearer.clone(),
+            secret_name: "anthropic_bearer".to_owned(),
+            allowed_hosts: vec!["api.anthropic.com".to_owned()],
+            header: Some("authorization".to_owned()),
+            prefix: Some("Bearer ".to_owned()),
+        })
+        .build()
+        .expect("policy");
+    let secrets = InMemorySecretProvider::with_secret("anthropic_api_key", "sk-ant-real-key");
+    secrets
+        .set_secret(
+            "anthropic_bearer",
+            SecretBytes::new(b"sk-ant-real-bearer".to_vec()),
+        )
+        .await
+        .expect("set bearer secret");
+    let proxy = proxy_for(
+        policy,
+        &audit,
+        secrets,
+        OverrideDialer::new().with_route("api.anthropic.com", addr),
+        Some(&ca_pem),
+    );
+    let guest_tls = tls_client_config_trusting_pem(proxy.ca_pem().expect("ca"));
+    let send = |req: Request<Full<Bytes>>| {
+        let proxy = proxy.clone();
+        let guest_tls = Arc::clone(&guest_tls);
+        async move {
+            let resp = https_request_through_proxy(
+                &proxy,
+                "api.anthropic.com",
+                "api.anthropic.com",
+                guest_tls,
+                req,
+            )
+            .await
+            .expect("response through MITM tunnel");
+            let status = resp.status();
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let get = || Request::builder().method(Method::GET);
+
+    // A Host header naming another site is refused before anything reaches upstream.
+    let (status, _) = send(
+        get()
+            .uri("/v1/models")
+            .header("host", "evil.example")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // So is an absolute-form URI naming another site.
+    let (status, _) = send(
+        get()
+            .uri("https://evil.example/v1/models")
+            .header("host", "api.anthropic.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // A case/trailing-dot variant of the tunnel host is accepted; upstream sees the canonical
+    // Host and an origin-form URI, and both bound headers are substituted.
+    let (status, body) = send(
+        get()
+            .uri("https://API.anthropic.com./v1/models?x=1")
+            .header("host", "API.Anthropic.com.")
+            .header("x-api-key", api_key.expose_str())
+            .header("authorization", format!("Bearer {}", bearer.expose_str()))
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        "host=api.anthropic.com;uri=/v1/models?x=1;key=sk-ant-real-key;auth=Bearer sk-ant-real-bearer"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Sentinels outside their bound header are never substituted or forwarded.
+    let misplaced = [
+        get()
+            .uri(format!("/v1/models?key={}", api_key.expose_str()))
+            .header("host", "api.anthropic.com"),
+        get()
+            .uri("/v1/models")
+            .header("host", "api.anthropic.com")
+            .header("x-api-key", api_key.expose_str())
+            .header("x-debug", api_key.expose_str()),
+        get()
+            .uri("/v1/models")
+            .header("host", "api.anthropic.com")
+            .header("authorization", format!("Token {}", bearer.expose_str())),
+        get()
+            .uri("/v1/models")
+            .header("host", "api.anthropic.com")
+            .header("x-api-key", format!("{},extra", api_key.expose_str())),
+    ];
+    for builder in misplaced {
+        let (status, _) = send(builder.body(Full::new(Bytes::new())).unwrap()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let reasons = flushed_deny_reasons(&audit).await;
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|r| r.as_str() == "host_header_mismatch")
+            .count(),
+        2
+    );
+    assert_eq!(
+        reasons
+            .iter()
+            .filter(|r| r.as_str() == "sentinel_misplaced")
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn connect_to_a_port_no_rule_names_is_denied_with_port_not_allowed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["registry.npmjs.org"])
+        .build()
+        .expect("policy");
+    let proxy = proxy_for(
+        policy,
+        &audit,
+        InMemorySecretProvider::default(),
+        OverrideDialer::new(),
+        None,
+    );
+
+    let (code, _tunnel) = open_connect_tunnel(&proxy, "registry.npmjs.org:8443").await;
+    assert_eq!(code, 403);
+    let (code, _tunnel) = open_connect_tunnel(&proxy, "registry.npmjs.org:22").await;
+    assert_eq!(code, 403);
+
+    let reasons = flushed_deny_reasons(&audit).await;
+    assert_eq!(reasons, vec!["port_not_allowed", "port_not_allowed"]);
+}
+
+#[tokio::test]
+async fn denied_connects_count_against_the_request_rate_quota() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["registry.npmjs.org"])
+        .quotas(EgressQuotas {
+            max_requests_per_minute: 2,
+            ..EgressQuotas::default()
+        })
+        .build()
+        .expect("policy");
+    let proxy = proxy_for(
+        policy,
+        &audit,
+        InMemorySecretProvider::default(),
+        OverrideDialer::new(),
+        None,
+    );
+
+    let mut codes = Vec::new();
+    for _ in 0..3 {
+        let (code, _tunnel) = open_connect_tunnel(&proxy, "evil.example:443").await;
+        codes.push(code);
+    }
+    assert_eq!(codes, vec![403, 403, 429]);
+    let reasons = flushed_deny_reasons(&audit).await;
+    assert!(reasons.contains(&"quota_rate_exceeded".to_owned()));
+}
+
+#[tokio::test]
+async fn mitm_request_outlives_idle_timeout_while_upstream_is_slow_and_updates_counters() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let (addr, ca_pem) = spawn_https_server("api.github.com", |_req| async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(Full::new(Bytes::from_static(b"slow-ok")))
+            .unwrap()
+    })
+    .await;
+    let policy = EffectiveEgressPolicy::builder()
+        .l7_profile("api.github.com", L7Profile::RestReadOnly)
+        .quotas(EgressQuotas {
+            idle_timeout: std::time::Duration::from_millis(150),
+            ..EgressQuotas::default()
+        })
+        .build()
+        .expect("policy");
+    let proxy = proxy_for(
+        policy,
+        &audit,
+        InMemorySecretProvider::default(),
+        OverrideDialer::new().with_route("api.github.com", addr),
+        Some(&ca_pem),
+    );
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/repos/acme/payments")
+        .header("host", "api.github.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = https_request_through_proxy(
+        &proxy,
+        "api.github.com",
+        "api.github.com",
+        tls_client_config_trusting_pem(proxy.ca_pem().expect("ca")),
+        req,
+    )
+    .await
+    .expect("slow upstream response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(body.as_ref(), b"slow-ok");
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let counters = proxy.counters_snapshot();
+    assert_eq!(counters.requests_allowed, 1);
+    assert_eq!(counters.bytes_received, 7);
+}
+
+#[tokio::test]
+async fn blind_tunnel_keeps_streaming_download_while_client_is_silent() {
+    let tmp = TempDir::new().expect("tempdir");
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).expect("audit"));
+    let (addr, ca_pem) = spawn_https_server("registry.npmjs.org", |_req| async {
+        let (tx, rx) = mpsc::channel::<Bytes>(8);
+        tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let _ = tx.send(Bytes::from_static(b"chunk;")).await;
+            }
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(ChannelBody { rx })
+            .unwrap()
+    })
+    .await;
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["registry.npmjs.org"])
+        .quotas(EgressQuotas {
+            idle_timeout: std::time::Duration::from_millis(250),
+            ..EgressQuotas::default()
+        })
+        .build()
+        .expect("policy");
+    let proxy = proxy_for(
+        policy,
+        &audit,
+        InMemorySecretProvider::default(),
+        OverrideDialer::new().with_route("registry.npmjs.org", addr),
+        None,
+    );
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/big.tgz")
+        .header("host", "registry.npmjs.org")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = https_request_through_proxy(
+        &proxy,
+        "registry.npmjs.org",
+        "registry.npmjs.org",
+        tls_client_config_trusting_pem(&ca_pem),
+        req,
+    )
+    .await
+    .expect("blind tunnel response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(body.as_ref(), "chunk;".repeat(6).as_bytes());
 }

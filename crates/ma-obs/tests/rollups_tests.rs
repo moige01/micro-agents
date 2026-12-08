@@ -284,3 +284,29 @@ async fn bounded_mpsc_drops_excess_writes_without_blocking_and_increments_drop_c
         "overflowing bounded MPSC channel must increment telemetry_dropped_total without blocking"
     );
 }
+
+#[tokio::test]
+async fn quantile_queries_treat_a_rollup_db_without_schema_as_empty() {
+    let tmp = TempDir::new().unwrap();
+    let telemetry_dir = tmp.path().join("telemetry");
+    let store = SqliteMetricsStore::open(&telemetry_dir, RollupStoreConfig::default()).unwrap();
+
+    // A writer that has just created the file has not run its schema batch yet.
+    let now = Utc.with_ymd_and_hms(2026, 3, 9, 12, 0, 0).unwrap();
+    std::fs::File::create(telemetry_dir.join(HOURLY_ROLLUP_FILENAME)).unwrap();
+    std::fs::File::create(telemetry_dir.join(weekly_rollup_filename(now))).unwrap();
+
+    for step_secs in [60, 3600] {
+        let points = store
+            .query_quantiles(&QuantileQuery {
+                metric: "invocations_total".to_owned(),
+                start: now - chrono::Duration::hours(2),
+                end: now,
+                step_secs,
+                labels_filter: BTreeMap::new(),
+            })
+            .await
+            .unwrap_or_else(|err| panic!("step {step_secs}: {err}"));
+        assert!(points.is_empty(), "step {step_secs}: {points:?}");
+    }
+}

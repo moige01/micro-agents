@@ -1,9 +1,10 @@
 //! `/api/v1/bundles` listing, publishing, and atomic activation routes.
 
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use ma_core::config::OperatorRole;
 use ma_core::ids::BundleDigest;
 use ma_core::manifest::ManifestBundle;
 use ma_core::validate::ValidationMode;
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::problem::{ApiResult, ProblemDetails};
 use crate::server::AppState;
+use crate::server::auth::AuthPrincipal;
 
 /// Response payload for `GET /api/v1/bundles`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,7 +28,8 @@ pub struct BundlesListResponse {
 pub struct PublishBundleRequest {
     /// Manifest bundle to validate and publish.
     pub bundle: ManifestBundle,
-    /// When `true`, relaxes `@sha256` OCI digest pinning (dev mode).
+    /// When `true`, validates in dev mode: mutable OCI tags and `local_path` Workspaces are
+    /// accepted. Over HTTP this requires the `admin` role.
     #[serde(default)]
     pub dev: bool,
 }
@@ -63,10 +66,26 @@ async fn list_bundles(State(state): State<AppState>) -> ApiResult<Json<BundlesLi
     }))
 }
 
+/// Publishes and activates a bundle.
+///
+/// Dev-mode validation (unpinned images, `local_path` Workspaces) is reserved for the local IPC
+/// socket and Admin-role HTTP principals.
 async fn publish_bundle(
     State(state): State<AppState>,
+    principal: Option<Extension<AuthPrincipal>>,
     Json(req): Json<PublishBundleRequest>,
 ) -> ApiResult<(StatusCode, Json<BundleActivationResponse>)> {
+    if req.dev
+        && let Some(Extension(principal)) = principal
+        && principal.role != OperatorRole::Admin
+    {
+        return Err(ProblemDetails::forbidden(format!(
+            "role '{}' may not publish with dev-mode validation; an admin token is required",
+            principal.role
+        ))
+        .with_instance("/api/v1/bundles")
+        .into());
+    }
     let mode = if req.dev {
         ValidationMode::Dev
     } else {

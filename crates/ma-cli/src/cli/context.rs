@@ -8,15 +8,32 @@ use std::fmt::{self, Debug, Display, Formatter};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, header};
+use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use url::{Host, Url};
 
 use crate::ipc::{IpcResponse, LocalIpcClient};
 use crate::problem::ProblemDetails;
 use crate::server::auth::IDEMPOTENCY_KEY_HEADER;
+
+/// Upper bound on opening the TCP/TLS connection to a remote Operator API.
+///
+/// Ten seconds tolerates a slow TLS handshake over a congested link while still reporting an
+/// unreachable host (exit code `3`) promptly instead of hanging the terminal.
+pub const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on one bounded Operator API call: connect, send, wait, and read the body.
+///
+/// The slowest bounded call is an Action approval, which re-submits to the VCS provider under
+/// that client's own 60 s request timeout; 120 s leaves margin for it. `micro-agents run` and
+/// `logs -f` are exempt because the daemon answers a Flow Run only when it finishes and keeps a
+/// log follow open for as long as the Invocation runs.
+pub const CLI_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Environment variable selecting a named `--context` from `cli.toml`.
 pub const ENV_CLI_CONTEXT: &str = "MICRO_AGENTS_CONTEXT";
@@ -161,7 +178,7 @@ impl Error for CliError {}
 
 impl From<anyhow::Error> for CliError {
     fn from(err: anyhow::Error) -> Self {
-        Self::operational(err.to_string())
+        Self::operational(format!("{err:#}"))
     }
 }
 
@@ -398,6 +415,7 @@ impl OperatorClient {
 
         if let Some(url) = &profile.url {
             let token = resolve_profile_token(profile)?;
+            validate_remote_url(url, token.is_some())?;
             return Ok(Self::RemoteHttp {
                 base_url: url.trim_end_matches('/').to_owned(),
                 token,
@@ -429,10 +447,14 @@ impl OperatorClient {
 
     /// Sends an HTTP/1.1 request to the target daemon over UDS or authenticated remote HTTP(S).
     ///
+    /// The whole call, including reading the response body, is bounded by
+    /// [`CLI_REQUEST_TIMEOUT`]. Use [`OperatorClient::request_unbounded`] for calls the daemon
+    /// answers only when a Flow Run finishes.
+    ///
     /// # Errors
     ///
-    /// Maps connection failures to exit code `3` (`Unreachable`) and HTTP error responses via
-    /// [`CliError::from_http_status`].
+    /// Maps connection failures and timeouts to exit code `3` (`Unreachable`). HTTP error
+    /// responses are returned as-is for callers to map via [`CliError::from_http_status`].
     pub async fn request(
         &self,
         method: Method,
@@ -440,40 +462,105 @@ impl OperatorClient {
         json_body: Option<&Value>,
         idempotency_key: Option<&str>,
     ) -> Result<IpcResponse, CliError> {
+        self.send_collect(
+            method,
+            path_and_query,
+            json_body,
+            idempotency_key,
+            Some(CLI_REQUEST_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Sends a request bounded only by the connect timeout, for calls that last as long as a Flow Run.
+    ///
+    /// # Errors
+    ///
+    /// Maps connection failures to exit code `3` (`Unreachable`) and body read failures to `1`.
+    pub async fn request_unbounded(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        json_body: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<IpcResponse, CliError> {
+        self.send_collect(method, path_and_query, json_body, idempotency_key, None)
+            .await
+    }
+
+    /// Sends a `GET`-style request and returns as soon as response headers arrive.
+    ///
+    /// The body is read incrementally through [`StreamingResponse::next_chunk`], so long-lived
+    /// Server-Sent Events streams render while the daemon is still producing them.
+    ///
+    /// # Errors
+    ///
+    /// Maps connection failures to exit code `3` (`Unreachable`).
+    pub async fn request_stream(
+        &self,
+        method: Method,
+        path_and_query: &str,
+    ) -> Result<StreamingResponse, CliError> {
+        self.send(method, path_and_query, None, None).await
+    }
+
+    async fn send_collect(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        json_body: Option<&Value>,
+        idempotency_key: Option<&str>,
+        deadline: Option<Duration>,
+    ) -> Result<IpcResponse, CliError> {
+        let exchange = async {
+            let mut resp = self
+                .send(method, path_and_query, json_body, idempotency_key)
+                .await?;
+            let body = resp.collect_body().await?;
+            Ok(IpcResponse {
+                status: resp.status,
+                headers: resp.headers,
+                body,
+            })
+        };
+        match deadline {
+            Some(limit) => tokio::time::timeout(limit, exchange)
+                .await
+                .map_err(|_elapsed| {
+                    CliError::unreachable(format!(
+                        "timed out after {}s waiting for the daemon to answer '{path_and_query}'",
+                        limit.as_secs()
+                    ))
+                })?,
+            None => exchange.await,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path_and_query: &str,
+        json_body: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<StreamingResponse, CliError> {
         match self {
             Self::LocalUds(sock_path) => {
-                let client = LocalIpcClient::new(sock_path);
-                let resp = client
-                    .request(method, path_and_query, json_body)
+                let resp = LocalIpcClient::new(sock_path)
+                    .request_streaming(method, path_and_query, json_body, idempotency_key)
                     .await
-                    .map_err(|err| CliError::unreachable(err.to_string()))?;
-                Ok(resp)
+                    .map_err(|err| CliError::unreachable(format!("{err:#}")))?;
+                Ok(StreamingResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: ResponseBody::Local(resp.body),
+                })
             }
             Self::RemoteHttp {
                 base_url,
                 token,
                 ca_cert,
             } => {
-                let mut builder = reqwest::Client::builder();
-                if let Some(ca_path) = ca_cert {
-                    let pem = fs::read(ca_path).map_err(|err| {
-                        CliError::validation(format!(
-                            "failed reading context ca_cert '{}': {err}",
-                            ca_path.display()
-                        ))
-                    })?;
-                    let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
-                        CliError::validation(format!(
-                            "invalid PEM in context ca_cert '{}': {err}",
-                            ca_path.display()
-                        ))
-                    })?;
-                    builder = builder.add_root_certificate(cert);
-                }
-                let http_client = builder.build().map_err(|err| {
-                    CliError::operational(format!("failed building HTTP client: {err}"))
-                })?;
-
+                let http_client = build_remote_client(ca_cert.as_deref())?;
                 let url = format!("{base_url}{path_and_query}");
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|err| CliError::validation(format!("invalid HTTP method: {err}")))?;
@@ -493,19 +580,119 @@ impl OperatorClient {
                 let resp = req.send().await.map_err(|err| {
                     CliError::unreachable(format!("failed connecting to '{url}': {err}"))
                 })?;
-                let status = resp.status();
-                let headers: HeaderMap = resp.headers().clone();
-                let body: Bytes = resp.bytes().await.map_err(|err| {
-                    CliError::operational(format!("failed reading HTTP response: {err}"))
-                })?;
-
-                Ok(IpcResponse {
-                    status,
-                    headers,
-                    body,
+                Ok(StreamingResponse {
+                    status: resp.status(),
+                    headers: resp.headers().clone(),
+                    body: ResponseBody::Remote(resp),
                 })
             }
         }
+    }
+}
+
+/// Operator API response whose body is read incrementally as the daemon sends it.
+#[derive(Debug)]
+pub struct StreamingResponse {
+    /// HTTP status code.
+    pub status: StatusCode,
+    /// HTTP response headers.
+    pub headers: HeaderMap,
+    body: ResponseBody,
+}
+
+#[derive(Debug)]
+enum ResponseBody {
+    Local(hyper::body::Incoming),
+    Remote(reqwest::Response),
+}
+
+impl StreamingResponse {
+    /// Returns the next chunk of body bytes, or `None` once the daemon has ended the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operational error (exit code `1`) when the connection fails mid-body.
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, CliError> {
+        match &mut self.body {
+            ResponseBody::Local(body) => loop {
+                match body.frame().await {
+                    None => return Ok(None),
+                    Some(Err(err)) => {
+                        return Err(CliError::operational(format!(
+                            "failed reading daemon response: {err}"
+                        )));
+                    }
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Ok(Some(data));
+                        }
+                    }
+                }
+            },
+            ResponseBody::Remote(resp) => resp.chunk().await.map_err(|err| {
+                CliError::operational(format!("failed reading HTTP response: {err}"))
+            }),
+        }
+    }
+
+    /// Reads the rest of the body into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an operational error (exit code `1`) when the connection fails mid-body.
+    pub async fn collect_body(&mut self) -> Result<Bytes, CliError> {
+        let mut buf = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Bytes::from(buf))
+    }
+}
+
+fn build_remote_client(ca_cert: Option<&Path>) -> Result<reqwest::Client, CliError> {
+    let mut builder = reqwest::Client::builder().connect_timeout(REMOTE_CONNECT_TIMEOUT);
+    if let Some(ca_path) = ca_cert {
+        let pem = fs::read(ca_path).map_err(|err| {
+            CliError::validation(format!(
+                "failed reading context ca_cert '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
+            CliError::validation(format!(
+                "invalid PEM in context ca_cert '{}': {err}",
+                ca_path.display()
+            ))
+        })?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|err| CliError::operational(format!("failed building HTTP client: {err}")))
+}
+
+/// Checks a context `url`, refusing to send a bearer token in cleartext to a non-loopback host.
+fn validate_remote_url(raw: &str, has_token: bool) -> Result<(), CliError> {
+    let url = Url::parse(raw)
+        .map_err(|err| CliError::validation(format!("invalid context url '{raw}': {err}")))?;
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if !has_token || is_loopback_host(&url) => Ok(()),
+        "http" => Err(CliError::validation(format!(
+            "refusing to send a bearer token over plain http to '{raw}'; use an https:// context url"
+        ))),
+        other => Err(CliError::validation(format!(
+            "unsupported context url scheme '{other}' in '{raw}'; expected http or https"
+        ))),
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -537,4 +724,49 @@ fn resolve_profile_token(profile: &ContextProfile) -> Result<Option<String>, Cli
         return Ok(Some(trimmed.to_owned()));
     }
     Ok(profile.token.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliError, CliExitCode, validate_remote_url};
+
+    #[test]
+    fn bearer_token_over_plain_http_to_remote_host_is_refused() {
+        let err = validate_remote_url("http://agents.example.com", true).unwrap_err();
+        assert_eq!(err.exit_code(), CliExitCode::Validation);
+        assert!(err.to_string().contains("plain http"), "{err}");
+    }
+
+    #[test]
+    fn plain_http_is_allowed_for_loopback_or_without_token() {
+        validate_remote_url("http://127.0.0.1:8080", true).unwrap();
+        validate_remote_url("http://[::1]:8080", true).unwrap();
+        validate_remote_url("http://localhost:8080", true).unwrap();
+        validate_remote_url("http://agents.example.com", false).unwrap();
+        validate_remote_url("https://agents.example.com", true).unwrap();
+    }
+
+    #[test]
+    fn unsupported_or_malformed_context_urls_are_validation_errors() {
+        for raw in ["ftp://agents.example.com", "not a url"] {
+            let err = validate_remote_url(raw, false).unwrap_err();
+            assert_eq!(err.exit_code(), CliExitCode::Validation, "{raw}");
+        }
+    }
+
+    #[test]
+    fn anyhow_conversion_keeps_the_underlying_cause() {
+        let err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "Address in use",
+        ))
+        .context("failed binding Unix socket '/x/run/runtime.sock'");
+        let cli: CliError = err.into();
+        let rendered = cli.to_string();
+        assert!(
+            rendered.contains("failed binding Unix socket"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Address in use"), "{rendered}");
+    }
 }

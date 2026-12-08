@@ -608,7 +608,8 @@ async fn guest_side_safety_checks_reject_symlinks_hardlinks_non_regular_cross_de
     fs::write(good_run.path().join("output.json"), br#"{"ok":true}"#).unwrap();
     fs::write(good_run.path().join("artifacts/patch.diff"), b"+new line\n").unwrap();
 
-    let store = LocalFsObjectStore::new(TempDir::new().unwrap().path().join("objects")).unwrap();
+    let store_tmp = TempDir::new().unwrap();
+    let store = LocalFsObjectStore::new(store_tmp.path().join("objects")).unwrap();
     let run_id = FlowRunId::new();
     let inv_id = InvocationId::new();
     let (mut host_side, mut guest_side) = tokio::io::duplex(128 * 1024);

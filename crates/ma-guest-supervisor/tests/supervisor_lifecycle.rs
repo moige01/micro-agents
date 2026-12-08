@@ -32,6 +32,7 @@ struct FakeGuestState {
     rootfs_mounted: bool,
     workspace_mode: Option<WorkspaceMode>,
     installed_ca: Option<Vec<u8>>,
+    pending_stage: BTreeMap<String, Vec<u8>>,
     staged_files: BTreeMap<String, (Vec<u8>, bool, u32, u32)>,
     writable_dirs_prepared: Option<(u32, u32)>,
     last_exec: Option<ExecRequest>,
@@ -157,7 +158,41 @@ impl ManagedChild for FakeChild {
     }
 }
 
+struct FakeStagedWriter {
+    path: String,
+    state: Arc<Mutex<FakeGuestState>>,
+}
+
+impl Write for FakeStagedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_stage
+            .entry(self.path.clone())
+            .or_default()
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl GuestRuntime for FakeGuestRuntime {
+    fn create_staged_file(&self, rel_path: &str) -> Result<Box<dyn Write + Send>, SupervisorError> {
+        self.state
+            .lock()
+            .unwrap()
+            .pending_stage
+            .insert(rel_path.to_owned(), Vec::new());
+        Ok(Box::new(FakeStagedWriter {
+            path: rel_path.to_owned(),
+            state: Arc::clone(&self.state),
+        }))
+    }
+
     fn mount_rootfs_and_opt(&self) -> Result<RootfsContext, SupervisorError> {
         self.state.lock().unwrap().rootfs_mounted = true;
         Ok(RootfsContext {
@@ -179,18 +214,21 @@ impl GuestRuntime for FakeGuestRuntime {
         clippy::similar_names,
         reason = "POSIX agent_uid and agent_gid match GuestRuntime signature"
     )]
-    fn write_staged_file(
+    fn commit_staged_file(
         &self,
         rel_path: &str,
-        data: &[u8],
         read_only: bool,
         agent_uid: u32,
         agent_gid: u32,
     ) -> Result<(), SupervisorError> {
-        self.state.lock().unwrap().staged_files.insert(
-            rel_path.to_owned(),
-            (data.to_vec(), read_only, agent_uid, agent_gid),
-        );
+        let mut state = self.state.lock().unwrap();
+        let data = state
+            .pending_stage
+            .remove(rel_path)
+            .expect("commit_staged_file called without create_staged_file");
+        state
+            .staged_files
+            .insert(rel_path.to_owned(), (data, read_only, agent_uid, agent_gid));
         Ok(())
     }
 
@@ -378,7 +416,7 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
 
     // Verify loopback proxy forwards to Host Port 5002 right now!
     let proxy_thread = thread::spawn(move || {
-        let (mut p5002, _) = l_proxy.accept().unwrap();
+        let mut p5002 = accept_with_timeout(&l_proxy, Duration::from_secs(2));
         let mut buf = [0_u8; 4];
         p5002.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"PING");
@@ -410,7 +448,7 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
         MAX_CONTROL_FRAME_LEN,
     )
     .unwrap();
-    let (mut stage_stream, _) = l_transfer.accept().unwrap();
+    let mut stage_stream = accept_with_timeout(&l_transfer, Duration::from_secs(2));
     write_frame_limited(
         &mut stage_stream,
         &TransferMsg::StageFileStart {
@@ -466,7 +504,7 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
     )
     .unwrap();
 
-    let (mut logs_stream, _) = l_logs.accept().unwrap();
+    let mut logs_stream = accept_with_timeout(&l_logs, Duration::from_secs(2));
     let log_reader = thread::spawn(move || {
         let mut frames = Vec::new();
         while let Ok(frame) = read_frame_limited::<_, LogFrame>(&mut logs_stream, MAX_LOG_FRAME_LEN)
@@ -519,7 +557,7 @@ fn full_five_port_supervisor_lifecycle_executes_ready_to_shutdown() {
         MAX_CONTROL_FRAME_LEN,
     )
     .unwrap();
-    let (mut harvest_stream, _) = l_transfer.accept().unwrap();
+    let mut harvest_stream = accept_with_timeout(&l_transfer, Duration::from_secs(2));
     let mut harvested_paths = Vec::new();
     loop {
         match read_frame_limited::<_, TransferMsg>(&mut harvest_stream, MAX_TRANSFER_FRAME_LEN)
@@ -633,7 +671,7 @@ fn cancel_escalates_from_sigterm_to_sigkill_and_reaps_before_exited() {
         MAX_CONTROL_FRAME_LEN,
     )
     .unwrap();
-    let (mut stage_stream, _) = l_transfer.accept().unwrap();
+    let mut stage_stream = accept_with_timeout(&l_transfer, Duration::from_secs(2));
     write_frame_limited(
         &mut stage_stream,
         &TransferMsg::TransferDone {
@@ -657,7 +695,7 @@ fn cancel_escalates_from_sigterm_to_sigkill_and_reaps_before_exited() {
         MAX_CONTROL_FRAME_LEN,
     )
     .unwrap();
-    let (_logs, _) = l_logs.accept().unwrap();
+    let _logs = accept_with_timeout(&l_logs, Duration::from_secs(2));
 
     // Send Cancel with short grace period; child ignores SIGTERM so supervisor must escalate to SIGKILL.
     write_frame_limited(
@@ -735,4 +773,241 @@ fn out_of_order_exec_before_stage_emits_invalid_state_error() {
 
     write_frame_limited(&mut ctrl, &HostControlMsg::Shutdown, MAX_CONTROL_FRAME_LEN).unwrap();
     sup_handle.join().unwrap();
+}
+
+struct MinimalSupervisor {
+    ctrl: TcpStream,
+    l_logs: TcpListener,
+    l_transfer: TcpListener,
+    handle: thread::JoinHandle<Result<(), SupervisorError>>,
+    _run_root: tempfile::TempDir,
+}
+
+fn start_minimal_supervisor(child_behavior: FakeChildBehavior) -> MinimalSupervisor {
+    let run_root = tempfile::tempdir().unwrap();
+    let l_ctrl = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l_logs = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l_transfer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let transport = Arc::new(
+        TcpHostTransport::new()
+            .with_port(PORT_CONTROL, l_ctrl.local_addr().unwrap())
+            .with_port(PORT_LOGS, l_logs.local_addr().unwrap())
+            .with_port(PORT_TRANSFER, l_transfer.local_addr().unwrap()),
+    );
+    let runtime = Arc::new(FakeGuestRuntime {
+        run_root: run_root.path().to_path_buf(),
+        oci_env: Vec::new(),
+        state: Arc::new(Mutex::new(FakeGuestState::default())),
+        child_behavior,
+    });
+    let handle = thread::spawn(move || {
+        let mut sup = GuestSupervisor::with_config(
+            runtime,
+            transport,
+            SupervisorConfig {
+                heartbeat_interval: Duration::from_secs(60),
+                poll_interval: Duration::from_millis(5),
+            },
+        );
+        sup.run()
+    });
+    let mut ctrl = accept_with_timeout(&l_ctrl, Duration::from_secs(2));
+    ctrl.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let _ready: GuestControlMsg = read_frame_limited(&mut ctrl, MAX_CONTROL_FRAME_LEN).unwrap();
+    MinimalSupervisor {
+        ctrl,
+        l_logs,
+        l_transfer,
+        handle,
+        _run_root: run_root,
+    }
+}
+
+#[expect(
+    clippy::similar_names,
+    reason = "POSIX agent_uid and agent_gid match the Prepare message fields"
+)]
+fn send_prepare(ctrl: &mut TcpStream, agent_uid: u32, agent_gid: u32) -> GuestControlMsg {
+    write_frame_limited(
+        &mut *ctrl,
+        &HostControlMsg::Prepare {
+            workspace_mode: WorkspaceMode::None,
+            egress_enabled: false,
+            proxy_ca_pem: None,
+            agent_uid,
+            agent_gid,
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    read_frame_limited(ctrl, MAX_CONTROL_FRAME_LEN).unwrap()
+}
+
+fn send_empty_stage(sup: &mut MinimalSupervisor) {
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Stage {
+            manifest: StageManifest::default(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    let mut stage_stream = accept_with_timeout(&sup.l_transfer, Duration::from_secs(2));
+    write_frame_limited(
+        &mut stage_stream,
+        &TransferMsg::TransferDone {
+            file_count: 0,
+            total_bytes: 0,
+        },
+        MAX_TRANSFER_FRAME_LEN,
+    )
+    .unwrap();
+    drop(stage_stream);
+    let staged: GuestControlMsg = read_frame_limited(&mut sup.ctrl, MAX_CONTROL_FRAME_LEN).unwrap();
+    assert_eq!(staged, GuestControlMsg::Staged);
+}
+
+fn assert_security_violation(msg: &GuestControlMsg) {
+    assert!(
+        matches!(msg, GuestControlMsg::Error { code, .. } if code == "security_violation"),
+        "expected security_violation error, got {msg:?}"
+    );
+}
+
+#[test]
+fn prepare_rejects_root_agent_uid() {
+    let mut sup =
+        start_minimal_supervisor(FakeChildBehavior::HangUntilKilled { ignore_term: false });
+
+    assert_security_violation(&send_prepare(&mut sup.ctrl, 0, 1000));
+
+    let err = sup.handle.join().unwrap().unwrap_err();
+    assert!(err.is_security_violation());
+}
+
+#[test]
+fn prepare_rejects_root_agent_gid() {
+    let mut sup =
+        start_minimal_supervisor(FakeChildBehavior::HangUntilKilled { ignore_term: false });
+
+    assert_security_violation(&send_prepare(&mut sup.ctrl, 1000, 0));
+
+    let err = sup.handle.join().unwrap().unwrap_err();
+    assert!(err.is_security_violation());
+}
+
+#[test]
+fn stage_rejects_file_missing_from_manifest() {
+    let mut sup =
+        start_minimal_supervisor(FakeChildBehavior::HangUntilKilled { ignore_term: false });
+    assert_eq!(
+        send_prepare(&mut sup.ctrl, 1000, 1000),
+        GuestControlMsg::Prepared { proxy_port: None }
+    );
+
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Stage {
+            manifest: StageManifest::default(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    let mut stage_stream = accept_with_timeout(&sup.l_transfer, Duration::from_secs(2));
+    let body = b"unlisted";
+    write_frame_limited(
+        &mut stage_stream,
+        &TransferMsg::StageFileStart {
+            path: "inputs/unlisted.txt".to_owned(),
+            size_bytes: body.len() as u64,
+            sha256: hex::encode(Sha256::digest(body)),
+            read_only: true,
+        },
+        MAX_TRANSFER_FRAME_LEN,
+    )
+    .unwrap();
+
+    let reply: GuestControlMsg = read_frame_limited(&mut sup.ctrl, MAX_CONTROL_FRAME_LEN).unwrap();
+    assert_security_violation(&reply);
+    let err = sup.handle.join().unwrap().unwrap_err();
+    assert!(err.is_security_violation());
+}
+
+#[test]
+fn stage_rejects_read_only_flag_that_contradicts_manifest() {
+    let mut sup =
+        start_minimal_supervisor(FakeChildBehavior::HangUntilKilled { ignore_term: false });
+    send_prepare(&mut sup.ctrl, 1000, 1000);
+    let body = b"prompt";
+    let sha = hex::encode(Sha256::digest(body));
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Stage {
+            manifest: StageManifest {
+                files: vec![StageFileEntry {
+                    path: "prompt.md".to_owned(),
+                    size_bytes: body.len() as u64,
+                    sha256: sha.clone(),
+                    read_only: true,
+                }],
+            },
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    let mut stage_stream = accept_with_timeout(&sup.l_transfer, Duration::from_secs(2));
+    write_frame_limited(
+        &mut stage_stream,
+        &TransferMsg::StageFileStart {
+            path: "prompt.md".to_owned(),
+            size_bytes: body.len() as u64,
+            sha256: sha,
+            read_only: false,
+        },
+        MAX_TRANSFER_FRAME_LEN,
+    )
+    .unwrap();
+
+    let reply: GuestControlMsg = read_frame_limited(&mut sup.ctrl, MAX_CONTROL_FRAME_LEN).unwrap();
+    assert_security_violation(&reply);
+    let err = sup.handle.join().unwrap().unwrap_err();
+    assert!(err.is_security_violation());
+}
+
+#[test]
+fn cancel_with_maximum_grace_does_not_panic() {
+    let mut sup =
+        start_minimal_supervisor(FakeChildBehavior::HangUntilKilled { ignore_term: true });
+    send_prepare(&mut sup.ctrl, 1000, 1000);
+    send_empty_stage(&mut sup);
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Exec {
+            command: "/bin/sleep".to_owned(),
+            args: vec!["60".to_owned()],
+            env: Vec::new(),
+            workdir: "/".to_owned(),
+        },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    let _logs = accept_with_timeout(&sup.l_logs, Duration::from_secs(2));
+
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Cancel { grace_ms: u64::MAX },
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+    write_frame_limited(
+        &mut sup.ctrl,
+        &HostControlMsg::Shutdown,
+        MAX_CONTROL_FRAME_LEN,
+    )
+    .unwrap();
+
+    sup.handle
+        .join()
+        .expect("supervisor thread must not panic on a huge cancel grace")
+        .unwrap();
 }

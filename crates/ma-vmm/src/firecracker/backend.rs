@@ -15,7 +15,13 @@ use parking_lot::Mutex as SyncMutex;
 
 use crate::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
 use crate::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root};
-use crate::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig};
+use crate::firecracker::isolation::{
+    DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig, jail_exec_dir, sanitize_jailer_id,
+};
+
+/// Prefix of a `jailer` instance directory created for a Sandbox: [`SandboxId`] values start
+/// with `sbx_`, which [`sanitize_jailer_id`] turns into `sbx-`.
+const JAILED_SANDBOX_ID_PREFIX: &str = "sbx-";
 
 /// Canonical 5 Guest-to-Host `virtio-vsock` ports bound synchronously BEFORE Firecracker starts.
 pub const ALL_VSOCK_PORTS: [u32; 5] = [
@@ -25,6 +31,10 @@ pub const ALL_VSOCK_PORTS: [u32; 5] = [
     PORT_LOGS,
     PORT_TRANSFER,
 ];
+
+/// Default wait for Firecracker to create its API socket; covers `jailer` chroot setup and a
+/// cold page cache on a loaded host.
+pub const DEFAULT_API_SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Operational configuration for [`FirecrackerBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +84,7 @@ impl FirecrackerConfig {
             isolation,
             cgroup_root: detect_delegated_cgroup_root(),
             vmm_memory_overhead_mib: DEFAULT_VMM_MEMORY_OVERHEAD_MIB,
-            api_socket_timeout: Duration::from_secs(5),
+            api_socket_timeout: DEFAULT_API_SOCKET_TIMEOUT,
             boot_args: DEFAULT_BOOT_ARGS.to_owned(),
             guest_cid: DEFAULT_GUEST_VSOCK_CID,
             kvm_device_path: PathBuf::from(DEFAULT_KVM_DEVICE_PATH),
@@ -197,12 +207,9 @@ impl SandboxBackend for FirecrackerBackend {
             &active,
         ));
 
+        // Sandbox directories first: their PID files kill stale VMMs before jails are removed.
         let sandboxes_dir = runtime_dir.join("sandboxes");
-        let Ok(entries) = fs::read_dir(&sandboxes_dir) else {
-            return Ok(reaped);
-        };
-
-        for entry in entries.flatten() {
+        for entry in fs::read_dir(&sandboxes_dir).into_iter().flatten().flatten() {
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -222,8 +229,37 @@ impl SandboxBackend for FirecrackerBackend {
             }
         }
 
+        if let IsolationMode::Jailer(jailer) = &self.config.isolation {
+            reaped = reaped.saturating_add(reap_stale_jails(
+                &jail_exec_dir(&self.config.firecracker_binary, jailer),
+                &active,
+            ));
+        }
+
         Ok(reaped)
     }
+}
+
+/// Removes `jailer` instance directories (`<exec_dir>/sbx-*`) that belong to no live Sandbox.
+fn reap_stale_jails(exec_dir: &Path, active: &BTreeSet<SandboxId>) -> u32 {
+    let live: BTreeSet<String> = active
+        .iter()
+        .filter_map(|id| sanitize_jailer_id(id).ok())
+        .collect();
+    let Ok(entries) = fs::read_dir(exec_dir) else {
+        return 0;
+    };
+    let mut count = 0_u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(JAILED_SANDBOX_ID_PREFIX) || live.contains(&name) {
+            continue;
+        }
+        if entry.path().is_dir() && fs::remove_dir_all(entry.path()).is_ok() {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 fn reap_stale_cgroups_platform(cgroup_root: Option<&Path>, active: &BTreeSet<SandboxId>) -> u32 {
@@ -241,10 +277,11 @@ fn reap_stale_cgroups_platform(cgroup_root: Option<&Path>, active: &BTreeSet<San
 #[cfg(target_os = "linux")]
 mod linux_backend {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{self, OpenOptions};
+    use std::os::unix::fs::{PermissionsExt, chown};
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -262,16 +299,91 @@ mod linux_backend {
     use crate::firecracker::api::{
         InstanceAction, VmPlanInput, build_vm_boot_plan, firecracker_put_uds, send_put_json_async,
     };
-    use crate::firecracker::cgroup::{BYTES_PER_MIB, CgroupLeaf, compute_cgroup_memory_max_bytes};
+    use crate::firecracker::cgroup::{CgroupLeaf, compute_cgroup_memory_max_bytes};
     use crate::firecracker::isolation::{
-        IsolationMode, build_direct_launch_spec, build_jailer_launch_spec, check_kvm_device,
+        IsolationMode, JailerConfig, LaunchSpec, build_direct_launch_spec,
+        build_jailer_launch_spec, check_kvm_device, jailer_cgroup_dir,
         pre_exec_set_pdeathsig_sigkill,
     };
+    use crate::firecracker::jail::{JailLayout, stage_read_only_input};
+    use crate::firecracker::watchdog::ParentDeathWatchdog;
     use crate::pid_file::PidRecord;
+    use crate::scratch::create_sparse_ext4;
 
     const PID_FILE_NAME: &str = "vmm.pid";
     const CONSOLE_LOG_NAME: &str = "console.log";
     const API_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    /// `mke2fs` from e2fsprogs, resolved through `PATH`.
+    const MKE2FS_BINARY: &str = "mke2fs";
+    /// Upper bound on one Firecracker API request. A healthy VMM answers in milliseconds, even
+    /// for `InstanceStart`, so this only fires when the VMM is wedged.
+    const API_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Wait between `SIGTERM` and `SIGKILL` once the requested stop grace has run out; long
+    /// enough for Firecracker to flush its logs.
+    const SIGTERM_GRACE: Duration = Duration::from_millis(250);
+    /// Stop grace used by `destroy`, which tears the Sandbox down regardless of the outcome.
+    const DESTROY_STOP_GRACE: Duration = Duration::from_millis(100);
+    /// Jail `run` directory: the jailed uid creates its API and `virtio-vsock` sockets there.
+    const JAIL_RUN_DIR_MODE: u32 = 0o700;
+    /// Writable scratch disk and pre-bound vsock listeners: only the jailed uid may use them.
+    const JAIL_PRIVATE_MODE: u32 = 0o600;
+
+    /// Ownership and layout of one `jailer` chroot prepared before Firecracker starts.
+    struct JailContext {
+        layout: JailLayout,
+        uid: u32,
+        gid: u32,
+    }
+
+    impl JailContext {
+        fn prepare(launch: &LaunchSpec, jailer: &JailerConfig) -> Result<Self, VmmError> {
+            let chroot_root = launch.chroot_root.clone().ok_or_else(|| {
+                VmmError::backend("jailer launch specification has no chroot root")
+            })?;
+            let ctx = Self {
+                layout: JailLayout::new(chroot_root),
+                uid: jailer.uid,
+                gid: jailer.gid,
+            };
+            let run_dir = ctx.layout.run_dir_host_path();
+            fs::create_dir_all(&run_dir).map_err(|err| {
+                VmmError::backend(format!(
+                    "failed creating jail run dir '{}': {err}",
+                    run_dir.display()
+                ))
+            })?;
+            ctx.hand_over(&run_dir, JAIL_RUN_DIR_MODE)?;
+            Ok(ctx)
+        }
+
+        /// Gives `path` to the jailed uid/gid with `mode`.
+        fn hand_over(&self, path: &Path, mode: u32) -> Result<(), VmmError> {
+            chown(path, Some(self.uid), Some(self.gid))
+                .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+                .map_err(|err| {
+                    VmmError::backend(format!(
+                        "failed handing '{}' to jailer uid {} gid {}: {err}",
+                        path.display(),
+                        self.uid,
+                        self.gid
+                    ))
+                })
+        }
+
+        fn stage_inputs(&self, host_plan: &VmPlanInput) -> Result<(), VmmError> {
+            for input in self.layout.read_only_inputs(host_plan) {
+                stage_read_only_input(&input.source, &input.destination, self.uid, self.gid)
+                    .map_err(|err| {
+                        VmmError::backend(format!(
+                            "failed staging '{}' into jail as '{}': {err}",
+                            input.source.display(),
+                            input.destination.display()
+                        ))
+                    })?;
+            }
+            Ok(())
+        }
+    }
 
     struct ActiveSandboxGuard {
         id: SandboxId,
@@ -299,6 +411,13 @@ mod linux_backend {
         api_sock: PathBuf,
         sandbox_dir: PathBuf,
         cgroup: Option<CgroupLeaf>,
+        /// `jailer` instance directory (`<chroot_base>/<exec>/<id>`) removed by `destroy`.
+        jail_dir: Option<PathBuf>,
+        /// `cgroup v2` directory `jailer` created for this instance, removed by `destroy`.
+        jailer_cgroup: Option<PathBuf>,
+        /// Kills a jailed Firecracker if the daemon dies, since `jailer`'s uid drop clears
+        /// `PR_SET_PDEATHSIG`.
+        _watchdog: Option<ParentDeathWatchdog>,
         // Dropped last so `cgroup` and `sandbox_dir` are torn down before unregistering.
         _active_guard: ActiveSandboxGuard,
     }
@@ -343,10 +462,46 @@ mod linux_backend {
             ))
         })?;
 
-        let scratch_path = spec.sandbox_dir.join("scratch.ext4");
-        create_sparse_ext4_scratch(&scratch_path, spec.scratch_disk_mib)?;
+        let api_sock_direct = spec.sandbox_dir.join("firecracker.sock");
+        let _ = fs::remove_file(&api_sock_direct);
 
-        let vsock_base = spec.sandbox_dir.join("vsock.sock");
+        let launch = match &config.isolation {
+            IsolationMode::Direct => build_direct_launch_spec(
+                &config.firecracker_binary,
+                &spec.sandbox_id,
+                &api_sock_direct,
+            ),
+            IsolationMode::Jailer(jailer_cfg) => {
+                build_jailer_launch_spec(&config.firecracker_binary, &spec.sandbox_id, jailer_cfg)?
+            }
+        };
+        let (jail, jailer_cgroup) = match &config.isolation {
+            IsolationMode::Direct => (None, None),
+            IsolationMode::Jailer(jailer_cfg) => (
+                Some(JailContext::prepare(&launch, jailer_cfg)?),
+                jailer_cgroup_dir(&config.firecracker_binary, &spec.sandbox_id, jailer_cfg)?,
+            ),
+        };
+
+        // A jailed Firecracker can only open files inside its chroot, so its scratch disk and
+        // vsock sockets are created there directly.
+        let (scratch_path, vsock_base) = match &jail {
+            None => (
+                spec.sandbox_dir.join("scratch.ext4"),
+                spec.sandbox_dir.join("vsock.sock"),
+            ),
+            Some(ctx) => (ctx.layout.scratch_host_path(), ctx.layout.vsock_host_path()),
+        };
+        create_sparse_ext4(
+            Path::new(MKE2FS_BINARY),
+            &scratch_path,
+            spec.scratch_disk_mib,
+        )
+        .await?;
+        if let Some(ctx) = &jail {
+            ctx.hand_over(&scratch_path, JAIL_PRIVATE_MODE)?;
+        }
+
         let _ = fs::remove_file(&vsock_base);
 
         // CRITICAL WSL 2 / Linux Firecracker invariant: bind & listen on ALL 5 Guest-to-Host
@@ -361,20 +516,29 @@ mod linux_backend {
                     sock_path.display()
                 ))
             })?;
+            if let Some(ctx) = &jail {
+                ctx.hand_over(&sock_path, JAIL_PRIVATE_MODE)?;
+            }
             listeners.insert(port, Arc::new(listener));
         }
 
-        let api_sock_direct = spec.sandbox_dir.join("firecracker.sock");
-        let _ = fs::remove_file(&api_sock_direct);
-
-        let launch = match &config.isolation {
-            IsolationMode::Direct => build_direct_launch_spec(
-                &config.firecracker_binary,
-                &spec.sandbox_id,
-                &api_sock_direct,
-            ),
-            IsolationMode::Jailer(jailer_cfg) => {
-                build_jailer_launch_spec(&config.firecracker_binary, &spec.sandbox_id, jailer_cfg)?
+        let host_plan = VmPlanInput {
+            vcpus: spec.vcpus,
+            memory_mib: spec.memory_mib,
+            kernel_image_path: config.kernel_image_path.clone(),
+            initramfs_path: config.initramfs_path.clone(),
+            boot_args: config.boot_args.clone(),
+            rootfs_path,
+            scratch_path,
+            workspace_path: spec.workspace_block_path,
+            vsock_uds_path: vsock_base,
+            guest_cid: config.guest_cid,
+        };
+        let plan = match &jail {
+            None => build_vm_boot_plan(&host_plan)?,
+            Some(ctx) => {
+                ctx.stage_inputs(&host_plan)?;
+                build_vm_boot_plan(&ctx.layout.jail_plan(&host_plan))?
             }
         };
 
@@ -424,7 +588,8 @@ mod linux_backend {
             .stderr(Stdio::from(console_err))
             .kill_on_drop(true);
 
-        // SAFETY: `pre_exec_set_pdeathsig_sigkill` invokes only async-signal-safe `prctl`/`getppid`/`_exit`.
+        // SAFETY: the closure runs between `fork` and `exec`; `pre_exec_set_pdeathsig_sigkill`
+        // only makes async-signal-safe calls (`prctl`, `getppid`, `_exit`) and never allocates.
         unsafe { cmd.pre_exec(move || pre_exec_set_pdeathsig_sigkill(parent_pid)) };
 
         let mut child = cmd.spawn().map_err(|err| {
@@ -434,6 +599,14 @@ mod linux_backend {
             ))
         })?;
         let pid = child.id();
+        let watchdog = match (&jail, pid) {
+            (Some(_), Some(raw_pid)) => Some(ParentDeathWatchdog::spawn(raw_pid).map_err(|err| {
+                VmmError::backend(format!(
+                    "failed arming parent-death watchdog for jailed Firecracker PID {raw_pid}: {err}"
+                ))
+            })?),
+            _ => None,
+        };
         tracing::debug!(
             sandbox_id = %spec.sandbox_id,
             program = %launch.program.display(),
@@ -472,27 +645,23 @@ mod linux_backend {
             "Firecracker API socket ready"
         );
 
-        let plan = build_vm_boot_plan(&VmPlanInput {
-            vcpus: spec.vcpus,
-            memory_mib: spec.memory_mib,
-            kernel_image_path: config.kernel_image_path.clone(),
-            initramfs_path: config.initramfs_path.clone(),
-            boot_args: config.boot_args.clone(),
-            rootfs_path,
-            scratch_path,
-            workspace_path: spec.workspace_block_path,
-            vsock_uds_path: vsock_base,
-            guest_cid: config.guest_cid,
+        let mut api_stream = tokio::time::timeout(
+            API_REQUEST_TIMEOUT,
+            UnixStream::connect(&launch.effective_api_sock),
+        )
+        .await
+        .map_err(|elapsed| {
+            VmmError::backend(format!(
+                "timed out connecting to Firecracker API '{}': {elapsed}",
+                launch.effective_api_sock.display()
+            ))
+        })?
+        .map_err(|err| {
+            VmmError::backend(format!(
+                "failed connecting to Firecracker API '{}': {err}",
+                launch.effective_api_sock.display()
+            ))
         })?;
-
-        let mut api_stream = UnixStream::connect(&launch.effective_api_sock)
-            .await
-            .map_err(|err| {
-                VmmError::backend(format!(
-                    "failed connecting to Firecracker API '{}': {err}",
-                    launch.effective_api_sock.display()
-                ))
-            })?;
 
         for call in &plan {
             tracing::trace!(
@@ -501,7 +670,17 @@ mod linux_backend {
                 body = %call.body_json,
                 "sending Firecracker configuration PUT"
             );
-            send_put_json_async(&mut api_stream, &call.path, &call.body_json).await?;
+            tokio::time::timeout(
+                API_REQUEST_TIMEOUT,
+                send_put_json_async(&mut api_stream, &call.path, &call.body_json),
+            )
+            .await
+            .map_err(|elapsed| {
+                VmmError::backend(format!(
+                    "Firecracker API PUT {} timed out after {API_REQUEST_TIMEOUT:?}: {elapsed}",
+                    call.path
+                ))
+            })??;
         }
         tracing::debug!(
             sandbox_id = %spec.sandbox_id,
@@ -517,6 +696,11 @@ mod linux_backend {
             api_sock: launch.effective_api_sock,
             sandbox_dir: spec.sandbox_dir,
             cgroup,
+            jail_dir: jail
+                .as_ref()
+                .and_then(|ctx| ctx.layout.instance_dir().map(Path::to_path_buf)),
+            jailer_cgroup,
+            _watchdog: watchdog,
             _active_guard: active_guard,
         }))
     }
@@ -573,7 +757,11 @@ mod linux_backend {
 
             // Try clean guest reboot via Firecracker Ctrl+Alt+Del before signaling.
             if let Ok(action_json) = serde_json::to_string(&InstanceAction::send_ctrl_alt_del()) {
-                let _ = firecracker_put_uds(&self.api_sock, "/actions", &action_json).await;
+                let _ = tokio::time::timeout(
+                    API_REQUEST_TIMEOUT.min(grace),
+                    firecracker_put_uds(&self.api_sock, "/actions", &action_json),
+                )
+                .await;
             }
 
             if let Ok(Ok(status)) = tokio::time::timeout(grace, child.wait()).await {
@@ -595,9 +783,7 @@ mod linux_backend {
                     libc::kill(pid_t, libc::SIGTERM);
                 }
             }
-            if let Ok(Ok(status)) =
-                tokio::time::timeout(Duration::from_millis(250), child.wait()).await
-            {
+            if let Ok(Ok(status)) = tokio::time::timeout(SIGTERM_GRACE, child.wait()).await {
                 let oom_killed = self.read_oom_killed();
                 *guard = None;
                 return Ok(VmmExitStatus {
@@ -623,10 +809,24 @@ mod linux_backend {
         }
 
         async fn destroy(&self) -> Result<(), VmmError> {
-            let _ = self.stop(Duration::from_millis(100)).await;
+            let _ = self.stop(DESTROY_STOP_GRACE).await;
             if let Some(cg) = &self.cgroup {
                 let _ = cg.kill_all();
                 let _ = cg.remove();
+            }
+            if let Some(cg_dir) = &self.jailer_cgroup {
+                // Best effort: the directory only empties once the jailed VMM has been reaped.
+                let _ = fs::remove_dir(cg_dir);
+            }
+            if let Some(jail_dir) = &self.jail_dir
+                && jail_dir.exists()
+            {
+                fs::remove_dir_all(jail_dir).map_err(|err| {
+                    VmmError::backend(format!(
+                        "failed removing jail dir '{}': {err}",
+                        jail_dir.display()
+                    ))
+                })?;
             }
             if self.sandbox_dir.exists() {
                 fs::remove_dir_all(&self.sandbox_dir).map_err(|err| {
@@ -659,49 +859,6 @@ mod linux_backend {
             return Err(VmmError::not_found(format!(
                 "{label} not found at '{}'",
                 path.display()
-            )));
-        }
-        Ok(())
-    }
-
-    fn create_sparse_ext4_scratch(scratch_path: &Path, size_mib: u64) -> Result<(), VmmError> {
-        let size_bytes = size_mib.max(16).saturating_mul(BYTES_PER_MIB);
-        let file = File::create(scratch_path).map_err(|err| {
-            VmmError::backend(format!(
-                "failed creating sparse scratch disk '{}': {err}",
-                scratch_path.display()
-            ))
-        })?;
-        file.set_len(size_bytes).map_err(|err| {
-            VmmError::backend(format!(
-                "failed sizing sparse scratch disk '{}': {err}",
-                scratch_path.display()
-            ))
-        })?;
-        drop(file);
-
-        let output = Command::new("mke2fs")
-            .args([
-                "-t",
-                "ext4",
-                "-q",
-                "-F",
-                "-E",
-                "lazy_itable_init=0,lazy_journal_init=0",
-            ])
-            .arg(scratch_path)
-            .output()
-            .map_err(|err| {
-                VmmError::backend(format!(
-                    "failed running mke2fs to format scratch disk '{}': {err}",
-                    scratch_path.display()
-                ))
-            })?;
-        if !output.status.success() {
-            return Err(VmmError::backend(format!(
-                "mke2fs failed formatting '{}': {}",
-                scratch_path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
         Ok(())

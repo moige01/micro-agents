@@ -3,6 +3,9 @@
     reason = "end-to-end reference scenario verification exercises full cross-component daemon flows"
 )]
 
+#[path = "common/webhook_sig.rs"]
+mod webhook_sig;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
@@ -11,6 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use webhook_sig::sign_hmac;
 
 use axum::Json;
 use axum::Router;
@@ -20,7 +24,6 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use bytes::Bytes;
-use hmac::{Hmac, Mac};
 use http::{Method, Request as HttpRequest};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -52,13 +55,10 @@ use ma_vmm::probe::FakeResourceProbe;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-
-type HmacSha256 = Hmac<Sha256>;
 
 const RAW_ANTHROPIC_SECRET: &str = "sk-ant-real-v1-secret-9999";
 const GH_WEBHOOK_SECRET: &str = "gh_ref_webhook_hmac_secret";
@@ -495,12 +495,6 @@ async fn spawn_mock_vcs_server(state: Arc<Mutex<MockVcsState>>) -> String {
     format!("http://{addr}")
 }
 
-fn sign_gh(secret: &[u8], body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
 // ---------------------------------------------------------------------------
 // Guest-side Real Port 5002 (Credential Proxy) & Port 5003 (Consultation) Helpers
 // ---------------------------------------------------------------------------
@@ -835,8 +829,18 @@ async fn reference_bundle_validates_and_publishes_atomically_verbatim() {
     assert_eq!(validate_json["agents"], 2);
     assert_eq!(validate_json["flows"], 1);
 
-    // 2. Verify CEL expression used in `flows/pr-review.yaml` post-review.params.warnings
-    let warnings_expr = "has(steps.review.output.consultation_warnings) ? steps.review.output.consultation_warnings : []";
+    // 2. Verify the CEL expression shipped in `flows/pr-review.yaml` post-review.params.warnings
+    let reference_bundle = ma_core::manifest::load_bundle_from_dir(&bundle_dir).unwrap();
+    let warnings_expr = reference_bundle
+        .find_flow("pr-review")
+        .expect("pr-review flow")
+        .steps
+        .iter()
+        .find(|s| s.id == "post-review")
+        .expect("post-review step")
+        .params["warnings"]
+        .clone();
+    let warnings_expr = warnings_expr.as_str();
     let ctx_without_warnings = CelContext::new().with_step_output(
         "review",
         json!({
@@ -1162,7 +1166,7 @@ async fn auto_review_path_github_webhook_and_gitlab_etag_poll_with_422_folding_a
         .header("X-GitHub-Delivery", "ref-e2e-gh-42")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &gh_payload),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &gh_payload),
         )
         .body(gh_payload)
         .send()
@@ -1410,7 +1414,7 @@ async fn graceful_consultation_degradation_when_sheriff_fails_or_times_out() {
         .header("X-GitHub-Delivery", "ref-degrade-crash")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &gh_fail_body),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &gh_fail_body),
         )
         .body(gh_fail_body)
         .send()
@@ -1462,7 +1466,7 @@ async fn graceful_consultation_degradation_when_sheriff_fails_or_times_out() {
         .header("X-GitHub-Delivery", "ref-degrade-timeout")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &gh_timeout_body),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &gh_timeout_body),
         )
         .body(gh_timeout_body)
         .send()
@@ -1537,7 +1541,7 @@ async fn human_approval_via_cli_and_dashboard_api_and_superseding_push_409_cance
         .header("X-GitHub-Delivery", "ref-approve-55")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &pr55_body),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &pr55_body),
         )
         .body(pr55_body)
         .send()
@@ -1648,7 +1652,7 @@ async fn human_approval_via_cli_and_dashboard_api_and_superseding_push_409_cance
         .header("X-GitHub-Delivery", "ref-sup-77-1")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &pr77_first),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &pr77_first),
         )
         .body(pr77_first)
         .send()
@@ -1701,7 +1705,7 @@ async fn human_approval_via_cli_and_dashboard_api_and_superseding_push_409_cance
         .header("X-GitHub-Delivery", "ref-sup-77-2")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &pr77_second),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &pr77_second),
         )
         .body(pr77_second)
         .send()
@@ -1880,7 +1884,7 @@ async fn security_and_observability_invariants_end_to_end() {
         .header("X-GitHub-Delivery", "ref-sec-obs-88")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &payload),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &payload),
         )
         .body(payload)
         .send()
@@ -2136,9 +2140,11 @@ async fn security_and_observability_invariants_end_to_end() {
 #[tokio::test]
 #[ignore = "requires Linux/WSL 2 with /dev/kvm, vmlinux, initramfs, rootfs.ext4, and firecracker (MICRO_AGENTS_KVM_TESTS=1)"]
 async fn real_kvm_firecracker_reference_scenario_e2e() {
-    if std::env::var("MICRO_AGENTS_KVM_TESTS").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("MICRO_AGENTS_KVM_TESTS").as_deref(),
+        Ok("1"),
+        "set MICRO_AGENTS_KVM_TESTS=1 (and the asset variables) to run this ignored test"
+    );
 
     let assets_dir = PathBuf::from(
         std::env::var("MICRO_AGENTS_KVM_ASSETS_DIR")
@@ -2268,7 +2274,7 @@ async fn real_kvm_firecracker_reference_scenario_e2e() {
         .header("X-GitHub-Delivery", "kvm-ref-101")
         .header(
             "X-Hub-Signature-256",
-            sign_gh(GH_WEBHOOK_SECRET.as_bytes(), &payload),
+            sign_hmac(GH_WEBHOOK_SECRET.as_bytes(), &payload),
         )
         .body(payload)
         .send()

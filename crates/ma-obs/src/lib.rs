@@ -12,3 +12,11 @@ pub mod rollups;
 pub mod service;
 
 pub use error::ObsError;
+
+/// SQLite `busy_timeout` (`5s`) for telemetry and trace databases: long enough to ride out a
+/// concurrent WAL checkpoint, short enough that a wedged writer surfaces as an error.
+const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Up-front slot allocation for replay rings; larger rings grow on demand instead of reserving
+/// their full capacity for every idle subscriber.
+const INITIAL_REPLAY_ALLOC: usize = 64;

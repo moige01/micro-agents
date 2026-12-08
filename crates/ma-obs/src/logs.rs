@@ -194,7 +194,7 @@ impl LogBus {
             guard.channels.insert(
                 invocation_id.clone(),
                 InvocationChannel {
-                    replay: VecDeque::with_capacity(replay_cap.min(64)),
+                    replay: VecDeque::with_capacity(replay_cap.min(crate::INITIAL_REPLAY_ALLOC)),
                     replay_cap,
                     tx,
                     finished: false,
@@ -218,7 +218,7 @@ impl LogBus {
         let channel = guard.channels.entry(entry_inv.clone()).or_insert_with(|| {
             let (tx, _rx) = broadcast::channel(broadcast_capacity);
             InvocationChannel {
-                replay: VecDeque::with_capacity(replay_cap.min(64)),
+                replay: VecDeque::with_capacity(replay_cap.min(crate::INITIAL_REPLAY_ALLOC)),
                 replay_cap,
                 tx,
                 finished: false,
@@ -561,7 +561,9 @@ pub struct CliStdoutResult {
 }
 
 /// Options controlling Port `5004` log ingestion, secret redaction, spooling, and stdout parsing.
-#[derive(Debug, Clone)]
+///
+/// `Debug` reports how many extra secrets are bound, never their values.
+#[derive(Clone)]
 pub struct LogIngestOptions {
     /// Coding agent CLI profile used to parse structured stdout and token usage.
     pub cli_profile: CliProfile,
@@ -569,6 +571,16 @@ pub struct LogIngestOptions {
     pub extra_secrets: Vec<String>,
     /// Bounded head+tail Object Store spool configuration.
     pub spool: LogSpoolConfig,
+}
+
+impl Debug for LogIngestOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogIngestOptions")
+            .field("cli_profile", &self.cli_profile)
+            .field("extra_secrets", &self.extra_secrets.len())
+            .field("spool", &self.spool)
+            .finish()
+    }
 }
 
 impl Default for LogIngestOptions {
@@ -612,6 +624,191 @@ pub fn redact_log_text(input: &str, extra_secrets: &[String]) -> String {
     scrubbed
 }
 
+/// Byte prefix shared by every `ma_sec_*` Sentinel Token.
+const SENTINEL_PREFIX: &[u8] = b"ma_sec_";
+
+/// Longest `ma_sec_*` run (`1 KiB`) a [`StreamRedactor`] holds back before redacting it whole.
+///
+/// Real Sentinel Tokens are a few dozen bytes, so a longer run is redacted immediately instead of
+/// buffering guest output without bound.
+const MAX_REDACT_CARRY_BYTES: usize = 1024;
+
+/// Streaming redactor that catches secrets split across Port `5004` frame boundaries.
+///
+/// Each call to [`StreamRedactor::push`] returns the redacted text that is safe to emit and holds
+/// back the trailing bytes that could still be the start of an `ma_sec_*` Sentinel Token or of a
+/// bound raw secret. [`StreamRedactor::finish`] releases whatever is still held. Use one redactor
+/// per log stream so stdout and stderr bytes never join.
+#[derive(Clone, Default)]
+pub struct StreamRedactor {
+    extra_secrets: Vec<String>,
+    carry: Vec<u8>,
+    in_token: bool,
+}
+
+impl Debug for StreamRedactor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamRedactor")
+            .field("extra_secrets", &self.extra_secrets.len())
+            .field("carry_bytes", &self.carry.len())
+            .field("in_token", &self.in_token)
+            .finish()
+    }
+}
+
+impl StreamRedactor {
+    /// Creates a redactor scrubbing `ma_sec_*` Sentinel Tokens and every non-empty `extra_secrets` value.
+    #[must_use]
+    pub fn new(extra_secrets: Vec<String>) -> Self {
+        Self {
+            extra_secrets: extra_secrets
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
+            carry: Vec::new(),
+            in_token: false,
+        }
+    }
+
+    /// Feeds the next chunk of raw bytes and returns the redacted text that is now safe to emit.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        let mut bytes = bytes;
+        if self.in_token {
+            let skip = bytes.iter().take_while(|b| is_token_byte(**b)).count();
+            bytes = &bytes[skip..];
+            if bytes.is_empty() {
+                return String::new();
+            }
+            self.in_token = false;
+        }
+        self.carry.extend_from_slice(bytes);
+        let mut split = safe_split(&self.carry, &self.extra_secrets);
+        if self.carry.len() - split > MAX_REDACT_CARRY_BYTES {
+            self.in_token = ends_inside_sentinel(&self.carry);
+            split = self.carry.len();
+        }
+        let emit: Vec<u8> = self.carry.drain(..split).collect();
+        self.render(&emit)
+    }
+
+    /// Releases and redacts every byte still held back; call once the stream reaches EOF.
+    pub fn finish(&mut self) -> String {
+        let emit = std::mem::take(&mut self.carry);
+        self.in_token = false;
+        self.render(&emit)
+    }
+
+    fn render(&self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        redact_log_text(&String::from_utf8_lossy(bytes), &self.extra_secrets)
+    }
+}
+
+const fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn occurrences<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    haystack
+        .windows(needle.len().max(1))
+        .enumerate()
+        .filter(move |(_, w)| !needle.is_empty() && *w == needle)
+        .map(|(i, _)| i)
+}
+
+/// Length of the longest proper prefix of `needle` that `buf` ends with.
+fn trailing_prefix_len(buf: &[u8], needle: &[u8]) -> usize {
+    (1..needle.len())
+        .rev()
+        .find(|&k| buf.ends_with(&needle[..k]))
+        .unwrap_or(0)
+}
+
+/// Start and end of every `ma_sec_*` run in `buf`.
+fn sentinel_spans(buf: &[u8]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    occurrences(buf, SENTINEL_PREFIX).map(|start| {
+        let body = start + SENTINEL_PREFIX.len();
+        let run = buf[body..]
+            .iter()
+            .take_while(|b| is_token_byte(**b))
+            .count();
+        (start, body + run)
+    })
+}
+
+fn ends_inside_sentinel(buf: &[u8]) -> bool {
+    sentinel_spans(buf).any(|(_, end)| end == buf.len())
+}
+
+/// Number of leading bytes of `buf` that can be redacted and emitted without splitting a secret.
+fn safe_split(buf: &[u8], extra_secrets: &[String]) -> usize {
+    let len = buf.len();
+    let run = buf.iter().rev().take_while(|b| is_token_byte(**b)).count();
+    let run_start = len - run;
+    let mut split = occurrences(&buf[run_start..], SENTINEL_PREFIX)
+        .next()
+        .map_or_else(
+            || len - trailing_prefix_len(buf, SENTINEL_PREFIX),
+            |p| run_start + p,
+        );
+    for secret in extra_secrets {
+        split = split.min(len - trailing_prefix_len(buf, secret.as_bytes()));
+    }
+    split = split.min(len - incomplete_utf8_tail(buf));
+    loop {
+        let mut next = split;
+        while next > 0 && next < len && (buf[next] & 0b1100_0000) == 0b1000_0000 {
+            next -= 1;
+        }
+        for (start, end) in sentinel_spans(buf) {
+            if start < next && next < end {
+                next = start;
+            }
+        }
+        for secret in extra_secrets {
+            let needle = secret.as_bytes();
+            for start in occurrences(buf, needle) {
+                if start < next && next < start + needle.len() {
+                    next = start;
+                }
+            }
+        }
+        if next == split {
+            return split;
+        }
+        split = next;
+    }
+}
+
+/// Length of a trailing UTF-8 sequence in `buf` that still misses continuation bytes.
+fn incomplete_utf8_tail(buf: &[u8]) -> usize {
+    for back in 1..=buf.len().min(3) {
+        let b = buf[buf.len() - back];
+        if b & 0b1100_0000 == 0b1000_0000 {
+            continue;
+        }
+        let needed = match b {
+            0xF0.. => 4,
+            0xE0.. => 3,
+            0xC0.. => 2,
+            _ => 1,
+        };
+        return if needed > back { back } else { 0 };
+    }
+    0
+}
+
+/// Marks a Port `5004` log stream finished when dropped, so a cancelled ingest still ends live tails.
+struct FinishOnDrop<'a>(&'a LogPublisher);
+
+impl Drop for FinishOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
 /// Drains a Port `5004` CBOR [`LogFrame`] stream until EOF, redacting secrets, feeding [`LogBus`],
 /// spooling a bounded gzipped Artifact to `object_store`, and driving the host `cli_profile` parser.
 ///
@@ -633,37 +830,59 @@ where
     R: AsyncRead + Unpin + Send,
 {
     let publisher = bus.register(invocation_id.clone());
+    let finish_guard = FinishOnDrop(&publisher);
     let mut spool = HeadTailLogSpool::new(options.spool);
     let mut stdout_parse_buf = VecDeque::<u8>::new();
     let mut total_frames = 0_u64;
+    let mut last_seq = 0_u64;
+    let mut last_ts_ms = 0_u64;
+    let mut stdout_redactor = StreamRedactor::new(options.extra_secrets.clone());
+    let mut stderr_redactor = StreamRedactor::new(options.extra_secrets);
+
+    let mut emit = |stream: LogStreamKind, seq: u64, ts_ms: u64, redacted: String| {
+        if redacted.is_empty() {
+            return;
+        }
+        spool.push(redacted.as_bytes());
+        if stream == LogStreamKind::Stdout {
+            append_bounded_tail(
+                &mut stdout_parse_buf,
+                redacted.as_bytes(),
+                MAX_STDOUT_PARSE_BYTES,
+            );
+        }
+        publisher.publish_frame(stream, seq, ts_ms, redacted);
+    };
 
     loop {
         match read_frame_limited_async::<_, LogFrame>(&mut stream, MAX_LOG_FRAME_LEN).await {
             Ok(frame) => {
                 total_frames = total_frames.saturating_add(1);
-                let raw_text = String::from_utf8_lossy(&frame.data);
-                let redacted = redact_log_text(&raw_text, &options.extra_secrets);
-
-                publisher.publish_frame(frame.stream, frame.seq, frame.ts_ms, redacted.clone());
-                spool.push(redacted.as_bytes());
-
-                if frame.stream == LogStreamKind::Stdout {
-                    append_bounded_tail(
-                        &mut stdout_parse_buf,
-                        redacted.as_bytes(),
-                        MAX_STDOUT_PARSE_BYTES,
-                    );
-                }
+                last_seq = last_seq.max(frame.seq);
+                last_ts_ms = frame.ts_ms;
+                let redactor = match frame.stream {
+                    LogStreamKind::Stdout => &mut stdout_redactor,
+                    LogStreamKind::Stderr => &mut stderr_redactor,
+                };
+                let redacted = redactor.push(&frame.data);
+                emit(frame.stream, frame.seq, frame.ts_ms, redacted);
             }
             Err(err) if err.is_eof() => break,
-            Err(err) => {
-                publisher.finish();
-                return Err(ObsError::from(err));
-            }
+            Err(err) => return Err(ObsError::from(err)),
         }
     }
 
-    publisher.finish();
+    for (kind, redactor) in [
+        (LogStreamKind::Stdout, &mut stdout_redactor),
+        (LogStreamKind::Stderr, &mut stderr_redactor),
+    ] {
+        let tail = redactor.finish();
+        if !tail.is_empty() {
+            last_seq = last_seq.saturating_add(1);
+            emit(kind, last_seq, last_ts_ms, tail);
+        }
+    }
+    drop(finish_guard);
 
     let stdout_str = {
         let mut bytes = Vec::with_capacity(stdout_parse_buf.len());
@@ -675,9 +894,14 @@ where
 
     let stdout_parsed = parse_cli_stdout(options.cli_profile, &stdout_str);
     let log_tail = spool.diagnostic_tail(DIAGNOSTIC_LOG_TAIL_BYTES);
+    let total_bytes = spool.total_bytes_received();
+    let truncated = spool.is_truncated();
+    let dropped_bytes = spool.dropped_bytes();
 
     let log_artifact = if total_frames > 0 {
-        let gz = spool.materialize_gzip()?;
+        let gz = tokio::task::spawn_blocking(move || spool.materialize_gzip())
+            .await
+            .map_err(|err| ObsError::storage(format!("log gzip task failed: {err}")))??;
         let key_str = format!("runs/{flow_run_id}/{invocation_id}/logs.txt.gz");
         let key = ObjectKey::parse(&key_str)
             .map_err(|err| ObsError::invalid_input(format!("invalid log artifact key: {err}")))?;
@@ -690,9 +914,9 @@ where
     Ok(Port5004IngestResult {
         log_artifact,
         total_frames,
-        total_bytes: spool.total_bytes_received(),
-        truncated: spool.is_truncated(),
-        dropped_bytes: spool.dropped_bytes(),
+        total_bytes,
+        truncated,
+        dropped_bytes,
         stdout_parsed,
         log_tail,
     })

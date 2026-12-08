@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Formatter};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use ma_core::domain::{AlertRecord, FailureClass, FailureCode, InvocationStatus};
-use ma_core::ids::{AlertId, SandboxId};
+use ma_core::ids::{AlertId, InvocationId, SandboxId};
 use ma_core::traits::{SandboxBackend, StateStore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -83,11 +83,16 @@ impl OrphanReaper {
 
     /// Runs one idempotent orphan sweep and emits an `orphan_reaped` alert if anything was cleaned.
     ///
+    /// Durable leases and `<runtime_dir>/sandboxes/*` entries are listed before the live Sandbox
+    /// set is snapshotted. A Sandbox registers as live before it writes its lease or directory, so
+    /// anything listed that is still live shows up in the later snapshot and is spared. Leases
+    /// acquired after the sweep started are also left for the next pass.
+    ///
     /// # Errors
     ///
     /// Returns [`SchedulerError`] if querying SQLite or invoking the VMM backend fails.
     pub async fn reap_once(&self) -> Result<ReapReport, SchedulerError> {
-        let active = (self.active_provider)();
+        let sweep_started = Utc::now();
 
         // 1. Ask VMM backend to reap orphaned child VMM processes / cgroups.
         let mut report = ReapReport {
@@ -95,36 +100,29 @@ impl OrphanReaper {
             ..ReapReport::default()
         };
 
-        // 2. Sweep stale SQLite sandbox_leases that have no live owner in memory.
+        // 2. List candidates first, then snapshot the live set.
         let leases = self.queue_store.list_leases()?;
+        let sandboxes_dir = self.runtime_dir.join("sandboxes");
+        let dir_entries = tokio::task::spawn_blocking(move || list_sandbox_entries(&sandboxes_dir))
+            .await
+            .map_err(|err| {
+                SchedulerError::from(std::io::Error::other(format!(
+                    "sandbox directory listing task failed: {err}"
+                )))
+            })??;
+        let active = (self.active_provider)();
+
+        // 3. Sweep stale SQLite sandbox_leases that have no live owner in memory.
         for lease in leases {
-            if active.contains(&lease.sandbox_id) {
+            if active.contains(&lease.sandbox_id) || lease.acquired_at >= sweep_started {
                 continue;
             }
-            if lease.sandbox_dir.exists() {
-                let _ = fs::remove_dir_all(&lease.sandbox_dir);
-            }
+            remove_path(lease.sandbox_dir.clone()).await;
             self.queue_store.delete_lease(&lease.sandbox_id)?;
-            self.queue_store.update_status(
-                &lease.invocation_id,
-                QueueItemStatus::Interrupted,
-                0,
-            )?;
+            self.queue_store
+                .update_status_keep_retries(&lease.invocation_id, QueueItemStatus::Interrupted)?;
+            self.interrupt_invocation(&lease.invocation_id).await;
 
-            if let Ok(Some(mut inv)) = self.state.get_invocation(&lease.invocation_id).await
-                && matches!(
-                    inv.status,
-                    InvocationStatus::Running | InvocationStatus::Preparing
-                )
-            {
-                inv.status = InvocationStatus::Interrupted;
-                inv.failure_class = Some(FailureClass::Infra);
-                inv.failure_code = Some(FailureCode::DaemonInterrupted);
-                inv.error_message =
-                    Some("orphaned sandbox lease reaped during daemon crash recovery".to_owned());
-                inv.finished_at = Some(Utc::now());
-                let _ = self.state.upsert_invocation(inv).await;
-            }
             report.stale_leases_cleared = report.stale_leases_cleared.saturating_add(1);
             let sbx_name = lease.sandbox_id.as_str().to_owned();
             if !report.reaped_sandbox_ids.contains(&sbx_name) {
@@ -132,67 +130,99 @@ impl OrphanReaper {
             }
         }
 
-        // 3. Sweep any leftover `<runtime_dir>/sandboxes/*` entries not owned by an active sandbox.
-        let sandboxes_dir = self.runtime_dir.join("sandboxes");
-        if sandboxes_dir.exists() {
-            for entry_res in fs::read_dir(&sandboxes_dir)? {
-                let entry = entry_res?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let is_active = name
-                    .parse::<SandboxId>()
-                    .is_ok_and(|id| active.contains(&id));
-                if is_active {
-                    continue;
-                }
-                let path = entry.path();
-                let remove_res = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                if remove_res.is_ok() {
-                    report.dirs_removed = report.dirs_removed.saturating_add(1);
-                    if !report.reaped_sandbox_ids.contains(&name) {
-                        report.reaped_sandbox_ids.push(name);
-                    }
+        // 4. Sweep leftover `<runtime_dir>/sandboxes/*` entries not owned by an active sandbox.
+        for (name, path) in dir_entries {
+            let is_active = name
+                .parse::<SandboxId>()
+                .is_ok_and(|id| active.contains(&id));
+            if is_active {
+                continue;
+            }
+            if remove_path(path).await {
+                report.dirs_removed = report.dirs_removed.saturating_add(1);
+                if !report.reaped_sandbox_ids.contains(&name) {
+                    report.reaped_sandbox_ids.push(name);
                 }
             }
         }
 
         if report.total_reaped() > 0 {
-            let message = if report.reaped_sandbox_ids.is_empty() {
-                format!(
-                    "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={})",
-                    report.backend_orphans, report.stale_leases_cleared, report.dirs_removed
-                )
-            } else {
-                format!(
-                    "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={}, sandboxes=[{}])",
-                    report.backend_orphans,
-                    report.stale_leases_cleared,
-                    report.dirs_removed,
-                    report.reaped_sandbox_ids.join(", ")
-                )
-            };
-            tracing::warn!(
-                backend_orphans = report.backend_orphans,
-                stale_leases = report.stale_leases_cleared,
-                dirs = report.dirs_removed,
-                sandboxes = ?report.reaped_sandbox_ids,
-                "{message}"
-            );
-            let alert = AlertRecord {
-                id: AlertId::new(),
-                code: "orphan_reaped".to_owned(),
-                severity: "warning".to_owned(),
-                message,
-                acknowledged: false,
-                created_at: Utc::now(),
-            };
-            let _ = self.state.insert_alert(alert).await;
+            self.emit_reaped_alert(&report).await;
         }
 
         Ok(report)
+    }
+
+    async fn interrupt_invocation(&self, invocation_id: &InvocationId) {
+        let mut inv = match self.state.get_invocation(invocation_id).await {
+            Ok(Some(inv)) => inv,
+            Ok(None) => return,
+            Err(err) => {
+                tracing::warn!(
+                    name: "reaper.sweep.invocation_load_failed",
+                    invocation_id = %invocation_id,
+                    error = %err,
+                    "failed loading invocation for reaped lease"
+                );
+                return;
+            }
+        };
+        if !matches!(
+            inv.status,
+            InvocationStatus::Running | InvocationStatus::Preparing
+        ) {
+            return;
+        }
+        inv.status = InvocationStatus::Interrupted;
+        inv.failure_class = Some(FailureClass::Infra);
+        inv.failure_code = Some(FailureCode::DaemonInterrupted);
+        inv.error_message =
+            Some("orphaned sandbox lease reaped during daemon crash recovery".to_owned());
+        inv.finished_at = Some(Utc::now());
+        if let Err(err) = self.state.upsert_invocation(inv).await {
+            tracing::warn!(
+                name: "reaper.sweep.invocation_update_failed",
+                invocation_id = %invocation_id,
+                error = %err,
+                "failed marking reaped invocation interrupted"
+            );
+        }
+    }
+
+    async fn emit_reaped_alert(&self, report: &ReapReport) {
+        tracing::warn!(
+            name: "reaper.sweep.reaped",
+            backend_orphans = report.backend_orphans,
+            stale_leases = report.stale_leases_cleared,
+            dirs = report.dirs_removed,
+            sandboxes = ?report.reaped_sandbox_ids,
+            "reaped orphaned sandbox state"
+        );
+        let mut message = format!(
+            "reaped orphaned sandbox state (backend={}, stale_leases={}, dirs={}",
+            report.backend_orphans, report.stale_leases_cleared, report.dirs_removed
+        );
+        if !report.reaped_sandbox_ids.is_empty() {
+            message.push_str(", sandboxes=[");
+            message.push_str(&report.reaped_sandbox_ids.join(", "));
+            message.push(']');
+        }
+        message.push(')');
+        let alert = AlertRecord {
+            id: AlertId::new(),
+            code: "orphan_reaped".to_owned(),
+            severity: "warning".to_owned(),
+            message,
+            acknowledged: false,
+            created_at: Utc::now(),
+        };
+        if let Err(err) = self.state.insert_alert(alert).await {
+            tracing::warn!(
+                name: "reaper.sweep.alert_failed",
+                error = %err,
+                "failed persisting orphan_reaped alert"
+            );
+        }
     }
 
     /// Spawns a periodic background reaper loop cancelled cleanly via `shutdown`.
@@ -211,11 +241,69 @@ impl OrphanReaper {
                     () = shutdown.cancelled() => break,
                     _ = ticker.tick() => {
                         if let Err(err) = reaper.reap_once().await {
-                            tracing::warn!(error = %err, "periodic orphan reaper sweep failed");
+                            tracing::warn!(
+                                name: "reaper.sweep.failed",
+                                error = %err,
+                                "periodic orphan reaper sweep failed"
+                            );
                         }
                     }
                 }
             }
         })
+    }
+}
+
+/// Lists `(name, path)` for every entry directly under `sandboxes_dir`, or nothing if it is absent.
+fn list_sandbox_entries(sandboxes_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    if !sandboxes_dir.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read_dir(sandboxes_dir)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ))
+        })
+        .collect()
+}
+
+/// Removes a sandbox directory or stray file off the async runtime.
+///
+/// Returns `true` when something was removed; a path that is already gone returns `false`
+/// silently, any other failure is logged.
+async fn remove_path(path: PathBuf) -> bool {
+    let shown = path.display().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                name: "reaper.sweep.remove_failed",
+                path = %shown,
+                error = %err,
+                "failed removing orphaned sandbox path"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                name: "reaper.sweep.remove_failed",
+                path = %shown,
+                error = %err,
+                "sandbox path removal task failed"
+            );
+            false
+        }
     }
 }

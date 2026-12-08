@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 
 use ma_core::ids::SandboxId;
 use ma_core::traits::ResourceProbe;
@@ -195,17 +196,30 @@ fn rejects_unwritable_root_cgroup_and_accepts_writable_root_cgroup() {
     let mut perms = fs::metadata(&procs).unwrap().permissions();
     perms.set_readonly(true);
     fs::set_permissions(&procs, perms).unwrap();
+    let _restore = RestoreWritable(&procs);
 
-    assert_eq!(resolve_delegated_cgroup_root(mount, "/"), None);
+    // Root ignores the read-only bit, so the file is still writable there and the
+    // rejection cannot be observed; only assert it when the write really fails.
+    if fs::OpenOptions::new().write(true).open(&procs).is_err() {
+        assert_eq!(resolve_delegated_cgroup_root(mount, "/"), None);
+    }
+}
 
-    // Restore write bit so tempdir cleanup succeeds on Windows.
-    let mut rw_perms = fs::metadata(&procs).unwrap().permissions();
-    #[expect(
-        clippy::permissions_set_readonly_false,
-        reason = "test cleanup restores write permission on a private tempdir file"
-    )]
-    rw_perms.set_readonly(false);
-    fs::set_permissions(&procs, rw_perms).unwrap();
+/// Restores the write bit on drop so tempdir cleanup succeeds even if an assertion fails.
+struct RestoreWritable<'a>(&'a Path);
+
+impl Drop for RestoreWritable<'_> {
+    fn drop(&mut self) {
+        if let Ok(meta) = fs::metadata(self.0) {
+            let mut perms = meta.permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "test cleanup restores write permission on a private tempdir file"
+            )]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(self.0, perms);
+        }
+    }
 }
 
 #[test]

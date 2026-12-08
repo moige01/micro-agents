@@ -30,6 +30,13 @@ use crate::problem::{ApiResult, ProblemDetails};
 use crate::server::AppState;
 
 const DEFAULT_TIMESERIES_STEP_SECS: u64 = 60;
+/// Resolution of the hourly rollup database.
+const HOURLY_ROLLUP_STEP_SECS: u64 = 3600;
+/// The state store's own page-size ceiling, so each call returns a full page.
+const QUEUE_DEPTH_PAGE_LIMIT: usize = 200;
+/// Most decompressed bytes served from one archived log: the live spool keeps at most
+/// `1 MiB` head + `9 MiB` tail, so a larger archive is truncated rather than inflated.
+const MAX_ARCHIVED_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TIMESERIES_WINDOW_SECS: i64 = 3600;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
@@ -128,16 +135,7 @@ pub struct LiveFleetResponse {
 async fn get_live_snapshot(State(state): State<AppState>) -> Json<LiveFleetResponse> {
     let snapshot = state.observability.live_snapshot();
     let readyz = state.observability.evaluate_readyz().await;
-    let scheduler_queue_depth = state
-        .state
-        .list_flow_runs(ListFilter {
-            flow_name: None,
-            status: Some(FlowRunStatus::Queued),
-            cursor: None,
-            limit: 200,
-        })
-        .await
-        .map_or(0, |page| page.items.len());
+    let scheduler_queue_depth = count_queued_flow_runs(&state).await;
     let sched = &state.config.scheduler;
     Json(LiveFleetResponse {
         snapshot,
@@ -150,6 +148,46 @@ async fn get_live_snapshot(State(state): State<AppState>) -> Json<LiveFleetRespo
         consultation_min_vcpus: sched.reserved_consult_min_vcpus,
         vmm_backend: state.backend.name().to_owned(),
     })
+}
+
+/// Counts queued Flow Runs across every page; a store error reports zero and is logged.
+async fn count_queued_flow_runs(state: &AppState) -> usize {
+    let mut total = 0_usize;
+    let mut cursor = None;
+    loop {
+        let page = match state
+            .state
+            .list_flow_runs(ListFilter {
+                flow_name: None,
+                status: Some(FlowRunStatus::Queued),
+                cursor,
+                limit: QUEUE_DEPTH_PAGE_LIMIT,
+            })
+            .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(%err, "failed counting queued flow runs");
+                return 0;
+            }
+        };
+        total += page.items.len();
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return total,
+        }
+    }
+}
+
+/// Maps a requested step onto the rollup resolution that actually serves it.
+///
+/// Steps of an hour or more read the `1h` rollups; anything shorter reads the `1m` shards.
+fn effective_timeseries_step(requested_secs: u64) -> u64 {
+    if requested_secs >= HOURLY_ROLLUP_STEP_SECS {
+        HOURLY_ROLLUP_STEP_SECS
+    } else {
+        DEFAULT_TIMESERIES_STEP_SECS
+    }
 }
 
 async fn get_timeseries(
@@ -180,7 +218,7 @@ async fn get_timeseries(
         );
     }
 
-    let step_secs = params.step.unwrap_or(DEFAULT_TIMESERIES_STEP_SECS);
+    let step_secs = effective_timeseries_step(params.step.unwrap_or(DEFAULT_TIMESERIES_STEP_SECS));
     let mut labels = BTreeMap::new();
     if let Some(agent) = params.agent.filter(|s| !s.is_empty()) {
         labels.insert("agent".to_owned(), agent);
@@ -368,9 +406,7 @@ async fn load_archived_log_entries(
         Err(err) => return Err(ProblemDetails::internal(err.to_string()).into()),
     };
 
-    let mut decoder = GzDecoder::new(&*gz_bytes);
-    let mut text = String::new();
-    decoder.read_to_string(&mut text).map_err(|err| {
+    let text = decompress_archived_log(&gz_bytes, MAX_ARCHIVED_LOG_BYTES).map_err(|err| {
         ProblemDetails::internal(format!("failed decompressing archived log artifact: {err}"))
     })?;
 
@@ -387,6 +423,15 @@ async fn load_archived_log_entries(
     Ok(Some(entries))
 }
 
+/// Inflates a gzip log archive, keeping at most `max_bytes` and replacing invalid UTF-8.
+fn decompress_archived_log(gz_bytes: &[u8], max_bytes: u64) -> std::io::Result<String> {
+    let mut raw = Vec::new();
+    GzDecoder::new(gz_bytes)
+        .take(max_bytes)
+        .read_to_end(&mut raw)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 fn parse_rfc3339(raw: &str, name: &str) -> ApiResult<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
@@ -395,4 +440,55 @@ fn parse_rfc3339(raw: &str, name: &str) -> ApiResult<DateTime<Utc>> {
                 .with_instance("/api/v1/observability/timeseries")
                 .into()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn archived_log_decompression_stops_at_the_byte_cap() {
+        let archive = gzip(&[b'a'; 4096]);
+
+        let text = decompress_archived_log(&archive, 100).unwrap();
+
+        assert_eq!(text.len(), 100);
+    }
+
+    #[test]
+    fn archived_log_decompression_keeps_small_logs_whole() {
+        let archive = gzip(b"line one\nline two\n");
+
+        let text = decompress_archived_log(&archive, 1024).unwrap();
+
+        assert_eq!(text, "line one\nline two\n");
+    }
+
+    #[test]
+    fn archived_log_decompression_replaces_invalid_utf8() {
+        let archive = gzip(&[b'o', b'k', 0xFF]);
+
+        let text = decompress_archived_log(&archive, 1024).unwrap();
+
+        assert_eq!(text, "ok\u{FFFD}");
+    }
+
+    #[test]
+    fn timeseries_step_maps_to_the_rollup_resolution_served() {
+        assert_eq!(effective_timeseries_step(1), 60);
+        assert_eq!(effective_timeseries_step(3599), 60);
+        assert_eq!(effective_timeseries_step(3600), 3600);
+        assert_eq!(effective_timeseries_step(86_400), 3600);
+    }
 }

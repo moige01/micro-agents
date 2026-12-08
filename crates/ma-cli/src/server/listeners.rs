@@ -7,6 +7,7 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -18,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use hyper::server::conn::http1 as server_http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use ma_core::config::OperatorListenerConfig;
 use ma_core::ids::BundleDigest;
 use ma_core::traits::SecretProvider;
@@ -27,8 +28,10 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower::Service;
 
 use crate::problem::{ApiResult, ProblemDetails};
@@ -419,7 +422,8 @@ pub fn build_observability_router(state: AppState) -> Router {
 
 async fn get_healthz(State(state): State<AppState>) -> ApiResult<Json<HealthzResponse>> {
     let wal_size_bytes = state.state.wal_size_bytes().await.map_err(|err| {
-        ProblemDetails::service_unavailable(format!("runtime.db unavailable: {err}"))
+        tracing::error!(%err, "healthz database probe failed");
+        ProblemDetails::service_unavailable("runtime.db unavailable")
     })?;
     Ok(Json(HealthzResponse {
         status: "ok".to_owned(),
@@ -438,10 +442,13 @@ async fn get_readyz(State(state): State<AppState>) -> Response {
             ok: true,
             detail: Some(format!("count={}", items.len())),
         },
-        Err(err) => ReadinessCheck {
-            ok: false,
-            detail: Some(err.to_string()),
-        },
+        Err(err) => {
+            tracing::error!(%err, "readyz secrets provider probe failed");
+            ReadinessCheck {
+                ok: false,
+                detail: Some("secrets provider unavailable".to_owned()),
+            }
+        }
     };
     let to_check = |sub: ma_obs::service::SubsystemHealth| ReadinessCheck {
         ok: sub.ok,
@@ -517,8 +524,42 @@ pub async fn spawn_http_listener(
     Ok((local_addr, task))
 }
 
+/// Per-listener connection limits applied by [`spawn_bound_http_listener_with_limits`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Longest a client may take to complete the TLS handshake before the socket is closed.
+    pub tls_handshake_timeout: Duration,
+    /// Longest a client may take to send a complete request head, including the idle gap
+    /// between keep-alive requests, before the connection is closed.
+    pub header_read_timeout: Duration,
+    /// Most connections served at once; further clients wait in the kernel accept backlog.
+    pub max_connections: usize,
+    /// Longest shutdown waits for in-flight requests before closing their connections.
+    pub drain_timeout: Duration,
+}
+
+/// TLS handshakes finish in a few round trips; ten seconds only accommodates slow links.
+const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Matches hyper's own default header read timeout.
+const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds the file descriptors and memory one listener holds, well under a typical `ulimit -n`.
+const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// Long enough for ordinary API calls to finish; long-lived SSE streams are cut after it.
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+        }
+    }
+}
+
 /// Serves `router` over an already-bound [`TcpListener`] (plain HTTP or live-reloadable TLS)
-/// until `shutdown` triggers.
+/// until `shutdown` triggers, under the default [`ConnectionLimits`].
 ///
 /// # Errors
 ///
@@ -528,6 +569,30 @@ pub fn spawn_bound_http_listener(
     router: Router,
     tls_resolver: Option<Arc<ReloadableCertResolver>>,
     shutdown: CancellationToken,
+) -> Result<tokio::task::JoinHandle<Result<()>>> {
+    spawn_bound_http_listener_with_limits(
+        listener,
+        router,
+        tls_resolver,
+        shutdown,
+        ConnectionLimits::default(),
+    )
+}
+
+/// Serves `router` over an already-bound [`TcpListener`] under explicit [`ConnectionLimits`].
+///
+/// Stops accepting when `shutdown` triggers, then lets in-flight requests finish for up to
+/// `limits.drain_timeout`. The returned task completes once every connection has closed.
+///
+/// # Errors
+///
+/// Returns an error if configuring TLS fails.
+pub fn spawn_bound_http_listener_with_limits(
+    listener: TcpListener,
+    router: Router,
+    tls_resolver: Option<Arc<ReloadableCertResolver>>,
+    shutdown: CancellationToken,
+    limits: ConnectionLimits,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let tls_acceptor = match tls_resolver {
         Some(resolver) => {
@@ -542,44 +607,61 @@ pub fn spawn_bound_http_listener(
     };
 
     let task = tokio::spawn(async move {
+        let slots = Arc::new(Semaphore::new(limits.max_connections));
+        let connections = TaskTracker::new();
         loop {
-            tokio::select! {
+            let permit = tokio::select! {
                 () = shutdown.cancelled() => break,
-                accepted = listener.accept() => {
-                    let (stream, _peer) = match accepted {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::warn!(%err, "HTTP listener accept failed");
-                            continue;
+                permit = Arc::clone(&slots).acquire_owned() => match permit {
+                    Ok(permit) => permit,
+                    Err(_closed) => break,
+                },
+            };
+            let stream = tokio::select! {
+                () = shutdown.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _peer)) => stream,
+                    Err(err) => {
+                        tracing::warn!(%err, "HTTP listener accept failed");
+                        continue;
+                    }
+                },
+            };
+            let app = router.clone();
+            let acceptor = tls_acceptor.clone();
+            let conn_shutdown = shutdown.clone();
+            connections.spawn(async move {
+                let _permit = permit;
+                if let Some(tls) = acceptor {
+                    match tokio::time::timeout(limits.tls_handshake_timeout, tls.accept(stream))
+                        .await
+                    {
+                        Ok(Ok(tls_stream)) => {
+                            serve_http1_stream(tls_stream, app, limits, conn_shutdown).await;
                         }
-                    };
-                    let app = router.clone();
-                    let acceptor = tls_acceptor.clone();
-                    tokio::spawn(async move {
-                        if let Some(tls) = acceptor {
-                            match tls.accept(stream).await {
-                                Ok(tls_stream) => {
-                                    serve_http1_stream(tls_stream, app).await;
-                                }
-                                Err(err) => {
-                                    tracing::debug!(%err, "TLS handshake failed");
-                                }
-                            }
-                        } else {
-                            serve_http1_stream(stream, app).await;
-                        }
-                    });
+                        Ok(Err(err)) => tracing::debug!(%err, "TLS handshake failed"),
+                        Err(_elapsed) => tracing::debug!("TLS handshake timed out"),
+                    }
+                } else {
+                    serve_http1_stream(stream, app, limits, conn_shutdown).await;
                 }
-            }
+            });
         }
+        drop(listener);
+        connections.close();
+        connections.wait().await;
         Ok(())
     });
 
     Ok(task)
 }
 
-async fn serve_http1_stream<S>(stream: S, router: Router)
-where
+async fn serve_http1_stream<S>(
+    stream: S,
+    router: Router,
+    limits: ConnectionLimits,
+    shutdown: CancellationToken,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
@@ -591,7 +673,25 @@ where
             r.call(axum_req).await
         }
     });
-    if let Err(err) = server_http1::Builder::new().serve_connection(io, svc).await {
+    let mut builder = server_http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout);
+    let conn = builder.serve_connection(io, svc);
+    let mut conn = std::pin::pin!(conn);
+    let result = tokio::select! {
+        result = conn.as_mut() => result,
+        () = shutdown.cancelled() => {
+            conn.as_mut().graceful_shutdown();
+            if let Ok(result) = tokio::time::timeout(limits.drain_timeout, conn.as_mut()).await {
+                result
+            } else {
+                tracing::debug!("HTTP connection drain timed out");
+                return;
+            }
+        }
+    };
+    if let Err(err) = result {
         tracing::debug!(%err, "HTTP connection closed");
     }
 }

@@ -11,9 +11,19 @@ use walkdir::WalkDir;
 
 use crate::error::WorkspaceError;
 
-/// Overhead margin added when sizing Linux `ext4` filesystem images (25% + 4 MiB floor).
+/// Fixed overhead added when sizing Linux `ext4` images: superblock copies, group descriptors
+/// and the root directory of a small filesystem.
 #[cfg(target_os = "linux")]
 const EXT4_MIN_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// `ext4` block size passed to `mke2fs -b`; every file, directory and symlink body rounds up to
+/// at least one block, so it is also the per-entry space reserve.
+#[cfg(target_os = "linux")]
+const EXT4_BLOCK_BYTES: u64 = 4096;
+
+/// Spare inodes beyond the staged entry count (root, `lost+found` and reserved inodes).
+#[cfg(target_os = "linux")]
+const EXT4_SPARE_INODES: u64 = 64;
 
 /// Metadata describing a newly built read-only block image on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +36,10 @@ pub struct BlockImageInfo {
     pub sha256: String,
 }
 
-/// Builds immutable, UID-normalized read-only block images from a host staging directory.
+/// Builds immutable read-only block images from a host staging directory.
+///
+/// [`ArchiveBlockBuilder`] records every entry as owned by `0:0`; [`Mke2fsImageBuilder`] keeps
+/// the staged owners and modes and only sets the image root to `0:0`.
 pub trait BlockImageBuilder: Send + Sync + std::fmt::Debug {
     /// Short identifier for this builder format (for example `"ext4"` or `"archive"`).
     fn format_name(&self) -> &'static str;
@@ -142,22 +155,23 @@ impl BlockImageBuilder for Mke2fsImageBuilder {
         max_size_bytes: u64,
     ) -> Result<BlockImageInfo, WorkspaceError> {
         validate_source_dir(source_dir)?;
-        let total_bytes = compute_dir_size_bytes(source_dir)?;
-        if total_bytes > max_size_bytes {
+        let tree = scan_tree(source_dir)?;
+        if tree.file_bytes > max_size_bytes {
             return Err(WorkspaceError::quota_exceeded(format!(
-                "directory '{}' size ({total_bytes} bytes) exceeds max size ({max_size_bytes} bytes)",
-                source_dir.display()
+                "directory '{}' size ({} bytes) exceeds max size ({max_size_bytes} bytes)",
+                source_dir.display(),
+                tree.file_bytes
             )));
         }
 
         #[cfg(target_os = "linux")]
         {
-            build_ext4_with_mke2fs(&self.binary, source_dir, output_image, total_bytes)
+            build_ext4_with_mke2fs(&self.binary, source_dir, output_image, tree)
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (output_image, &self.binary);
+            let _ = (output_image, &self.binary, tree.entries);
             Err(WorkspaceError::unsupported(
                 "mke2fs ext4 image builder is only supported on Linux/WSL 2",
             ))
@@ -184,17 +198,41 @@ pub fn default_block_builder() -> Arc<dyn BlockImageBuilder> {
 /// Returns [`WorkspaceError`] if `dir` does not exist or walking the directory fails.
 pub fn compute_dir_size_bytes(dir: &Path) -> Result<u64, WorkspaceError> {
     validate_source_dir(dir)?;
-    let mut total: u64 = 0;
+    Ok(scan_tree(dir)?.file_bytes)
+}
+
+/// Regular-file payload and entry count of a staged tree.
+#[derive(Debug, Clone, Copy)]
+struct TreeStats {
+    file_bytes: u64,
+    entries: u64,
+}
+
+fn scan_tree(dir: &Path) -> Result<TreeStats, WorkspaceError> {
+    let mut stats = TreeStats {
+        file_bytes: 0,
+        entries: 0,
+    };
     for entry_res in WalkDir::new(dir).follow_links(false) {
         let entry = entry_res.map_err(|err| WorkspaceError::from(io::Error::other(err)))?;
+        stats.entries = stats.entries.saturating_add(1);
         if entry.file_type().is_file() {
             let meta = entry
                 .metadata()
                 .map_err(|err| WorkspaceError::from(io::Error::other(err)))?;
-            total = total.saturating_add(meta.len());
+            stats.file_bytes = stats.file_bytes.saturating_add(meta.len());
         }
     }
-    Ok(total)
+    Ok(stats)
+}
+
+/// Image size for `tree`: payload plus one block per entry, 25% slack and the fixed overhead.
+#[cfg(target_os = "linux")]
+fn ext4_image_bytes(tree: TreeStats) -> u64 {
+    tree.file_bytes
+        .saturating_add(tree.entries.saturating_mul(EXT4_BLOCK_BYTES))
+        .saturating_add(tree.file_bytes / 4)
+        .saturating_add(EXT4_MIN_OVERHEAD_BYTES)
 }
 
 /// Safely extracts an [`ArchiveBlockBuilder`] image into `dest_dir` for inspection or testing.
@@ -532,23 +570,25 @@ fn build_ext4_with_mke2fs(
     binary: &Path,
     source_dir: &Path,
     output_image: &Path,
-    total_bytes: u64,
+    tree: TreeStats,
 ) -> Result<BlockImageInfo, WorkspaceError> {
     use std::process::Command;
 
     let parent = ensure_parent_dir(output_image)?;
     let tmp_path = parent.join(format!(".tmp.{}.ext4", Ulid::new()));
 
-    let padded = total_bytes
-        .saturating_add(total_bytes / 4)
-        .saturating_add(EXT4_MIN_OVERHEAD_BYTES);
-    let size_kib = padded.div_ceil(1024).max(1024);
+    let size_kib = ext4_image_bytes(tree).div_ceil(1024).max(1024);
+    let inodes = tree.entries.saturating_add(EXT4_SPARE_INODES);
 
     let output = Command::new(binary)
         .arg("-d")
         .arg(source_dir)
         .arg("-t")
         .arg("ext4")
+        .arg("-b")
+        .arg(EXT4_BLOCK_BYTES.to_string())
+        .arg("-N")
+        .arg(inodes.to_string())
         .arg("-O")
         .arg("^has_journal")
         .arg("-E")
@@ -648,5 +688,32 @@ impl<W: Write> Write for HashingWriter<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mke2fs_images_fit_trees_of_many_small_files() {
+        let Ok(binary) = which::which("mke2fs") else {
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let source = tmp.path().join("src");
+        for dir in 0..50 {
+            let sub = source.join(format!("d{dir}"));
+            fs::create_dir_all(&sub).unwrap();
+            for file in 0..100 {
+                fs::write(sub.join(format!("f{file}.js")), [b'x'; 2048]).unwrap();
+            }
+        }
+
+        let info = Mke2fsImageBuilder::new(binary)
+            .build_ro_image(&source, &tmp.path().join("out.ext4"), u64::MAX)
+            .unwrap();
+
+        assert!(info.size_bytes > 0);
     }
 }

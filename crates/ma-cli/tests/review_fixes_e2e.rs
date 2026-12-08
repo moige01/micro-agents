@@ -36,10 +36,15 @@ async fn daemon_wires_triggers_catalog_full_openapi_otlp_retention_and_scheduler
         ..FakeGuestScenario::default()
     }));
 
+    // An OS-assigned port that is released again, so no local collector receives spans.
+    let otlp_addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
     let mut env_vars = BTreeMap::new();
     env_vars.insert(
         "MICRO_AGENTS_OTLP_ENDPOINT".to_owned(),
-        "http://127.0.0.1:4318/v1/traces".to_owned(),
+        format!("http://{otlp_addr}/v1/traces"),
     );
 
     let daemon = start_daemon_with_env(cfg, backend, false, &env_vars)

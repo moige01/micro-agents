@@ -8,8 +8,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, HttpBody, to_bytes};
 use axum::extract::{Extension, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -54,7 +55,18 @@ const IDEMPOTENCY_CACHE_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap(
 /// Maximum permitted length of an `Idempotency-Key` header value.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 
+/// Longest accepted `listeners.operator.session_ttl` (one year); longer sessions defeat expiry.
+const MAX_SESSION_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
+
 type HmacSha256 = Hmac<Sha256>;
+
+/// Converts a configured session TTL into a signed delta, or `None` above [`MAX_SESSION_TTL`].
+fn session_ttl_delta(ttl: Duration) -> Option<chrono::Duration> {
+    if ttl > MAX_SESSION_TTL {
+        return None;
+    }
+    chrono::Duration::from_std(ttl).ok()
+}
 
 /// Computes the canonical lowercase hexadecimal SHA-256 digest of a raw bearer token.
 #[must_use]
@@ -118,7 +130,8 @@ impl OperatorAuthState {
     ///
     /// # Errors
     ///
-    /// Returns an error if any configured `token_sha256` is not a valid 64-character hex string.
+    /// Returns an error if any configured `token_sha256` is not a valid 64-character hex string,
+    /// or if `session_ttl` is zero or longer than one year.
     pub fn new(
         config: &OperatorListenerConfig,
         bound_addr: SocketAddr,
@@ -136,6 +149,13 @@ impl OperatorAuthState {
         let allowed_hosts = build_allowed_hosts(bound_addr, &config.allowed_hosts);
         let secure_cookies = tls_enabled || config.trust_proxy_tls;
         let session_ttl = config.session_ttl.unwrap_or(DEFAULT_SESSION_TTL);
+        if session_ttl.is_zero() || session_ttl_delta(session_ttl).is_none() {
+            anyhow::bail!(
+                "listeners.operator.session_ttl must be greater than zero and at most {} seconds, got {} seconds",
+                MAX_SESSION_TTL.as_secs(),
+                session_ttl.as_secs()
+            );
+        }
 
         Ok(Self {
             tokens: Arc::new(records),
@@ -187,8 +207,9 @@ impl OperatorAuthState {
         &self,
         principal: &AuthPrincipal,
     ) -> anyhow::Result<(String, DateTime<Utc>)> {
-        let ttl_secs = i64::try_from(self.session_ttl.as_secs()).unwrap_or(12 * 3600);
-        let expires_at = Utc::now() + chrono::Duration::seconds(ttl_secs);
+        let expires_at = session_ttl_delta(self.session_ttl)
+            .and_then(|ttl| Utc::now().checked_add_signed(ttl))
+            .context("session expiry is out of range")?;
         let mut nonce = [0_u8; 16];
         rand::rng().fill_bytes(&mut nonce);
 
@@ -718,11 +739,20 @@ struct CachedIdempotentResponse {
     body: Bytes,
 }
 
+/// State of one `Idempotency-Key`: reserved while its first request runs, then its response.
+#[derive(Clone)]
+enum IdempotencySlot {
+    InFlight { request_hash: [u8; 32] },
+    Done(CachedIdempotentResponse),
+}
+
 /// Bounded in-memory cache powering `Idempotency-Key` replay and payload-mismatch detection
 /// on mutating `POST` requests.
+///
+/// Keys are scoped to the authenticated principal, so two callers never share an entry.
 #[derive(Clone)]
 pub struct IdempotencyCache {
-    inner: Arc<Mutex<LruCache<String, CachedIdempotentResponse>>>,
+    inner: Arc<Mutex<LruCache<String, IdempotencySlot>>>,
 }
 
 impl Default for IdempotencyCache {
@@ -739,6 +769,16 @@ impl IdempotencyCache {
             inner: Arc::new(Mutex::new(LruCache::new(IDEMPOTENCY_CACHE_CAPACITY))),
         }
     }
+
+    /// Returns the existing slot for `key`, or reserves it as in flight and returns `None`.
+    fn reserve(&self, key: &str, request_hash: [u8; 32]) -> Option<IdempotencySlot> {
+        let mut slots = self.inner.lock();
+        if let Some(slot) = slots.get(key) {
+            return Some(slot.clone());
+        }
+        slots.put(key.to_owned(), IdempotencySlot::InFlight { request_hash });
+        None
+    }
 }
 
 impl Debug for IdempotencyCache {
@@ -749,7 +789,42 @@ impl Debug for IdempotencyCache {
     }
 }
 
+/// Releases an in-flight reservation unless the request completed with a cacheable response.
+///
+/// Dropping it (handler error, oversized response, or the client going away) frees the key
+/// so the caller can retry.
+struct InFlightReservation {
+    cache: IdempotencyCache,
+    key: Option<String>,
+}
+
+impl InFlightReservation {
+    fn complete(mut self, response: CachedIdempotentResponse) {
+        if let Some(key) = self.key.take() {
+            self.cache
+                .inner
+                .lock()
+                .put(key, IdempotencySlot::Done(response));
+        }
+    }
+}
+
+impl Drop for InFlightReservation {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut slots = self.cache.inner.lock();
+            if matches!(slots.peek(&key), Some(IdempotencySlot::InFlight { .. })) {
+                slots.pop(&key);
+            }
+        }
+    }
+}
+
 /// Axum middleware enforcing `Idempotency-Key` deduplication on mutating `POST` routes.
+///
+/// A repeated key with the same payload replays the stored response, a different payload gets
+/// `409 Conflict`, and a repeat that arrives while the first request still runs also gets
+/// `409 Conflict`. Server errors and responses above the buffering cap are not stored.
 pub async fn idempotency_middleware(
     State(cache): State<IdempotencyCache>,
     req: Request,
@@ -781,7 +856,11 @@ pub async fn idempotency_middleware(
         .into_response();
     }
 
-    let cache_key = format!("POST:{path}:{key_trimmed}");
+    let scope = req
+        .extensions()
+        .get::<AuthPrincipal>()
+        .map_or_else(|| "local".to_owned(), |p| format!("http:{}", p.subject));
+    let cache_key = format!("{scope}\0POST:{path}:{key_trimmed}");
     let (parts, body) = req.into_parts();
     let body_bytes = match to_bytes(body, MAX_IDEMPOTENT_BODY_BYTES).await {
         Ok(b) => b,
@@ -795,49 +874,75 @@ pub async fn idempotency_middleware(
     };
     let request_hash: [u8; 32] = Sha256::digest(&body_bytes).into();
 
-    if let Some(cached) = cache.inner.lock().get(&cache_key).cloned() {
-        if cached.request_hash != request_hash {
+    match cache.reserve(&cache_key, request_hash) {
+        Some(IdempotencySlot::Done(cached)) if cached.request_hash == request_hash => {
+            return replay_response(cached);
+        }
+        Some(IdempotencySlot::InFlight {
+            request_hash: first,
+        }) if first == request_hash => {
+            return ProblemDetails::conflict(
+                "a request with this Idempotency-Key is still in progress",
+            )
+            .with_instance(&path)
+            .into_response();
+        }
+        Some(_) => {
             return ProblemDetails::conflict(
                 "Idempotency-Key was already used with a different request payload",
             )
             .with_instance(&path)
             .into_response();
         }
-        let mut resp = (cached.status, cached.body).into_response();
-        if let Some(ct) = cached.content_type {
-            resp.headers_mut().insert(header::CONTENT_TYPE, ct);
-        }
-        resp.headers_mut().insert(
-            HeaderName::from_static(IDEMPOTENCY_REPLAYED_HEADER),
-            HeaderValue::from_static("true"),
-        );
-        return resp;
+        None => {}
     }
+    let reservation = InFlightReservation {
+        cache,
+        key: Some(cache_key),
+    };
 
     let reconstructed = Request::from_parts(parts, Body::from(body_bytes));
     let response = next.run(reconstructed).await;
     let status = response.status();
-    if status.is_server_error() {
+    let fits_cache = response
+        .body()
+        .size_hint()
+        .upper()
+        .is_some_and(|len| len <= MAX_IDEMPOTENT_BODY_BYTES as u64);
+    if status.is_server_error() || !fits_cache {
         return response;
     }
 
     let (resp_parts, resp_body) = response.into_parts();
-    let Ok(resp_bytes) = to_bytes(resp_body, MAX_IDEMPOTENT_BODY_BYTES).await else {
-        return ProblemDetails::internal("failed buffering response body for Idempotency-Key")
-            .with_instance(&path)
-            .into_response();
+    let resp_bytes = match to_bytes(resp_body, MAX_IDEMPOTENT_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::error!(%err, path = %path, "failed buffering response body for Idempotency-Key");
+            return ProblemDetails::internal("failed buffering response body for Idempotency-Key")
+                .with_instance(&path)
+                .into_response();
+        }
     };
     let content_type = resp_parts.headers.get(header::CONTENT_TYPE).cloned();
 
-    cache.inner.lock().put(
-        cache_key,
-        CachedIdempotentResponse {
-            request_hash,
-            status,
-            content_type,
-            body: resp_bytes.clone(),
-        },
-    );
+    reservation.complete(CachedIdempotentResponse {
+        request_hash,
+        status,
+        content_type,
+        body: resp_bytes.clone(),
+    });
 
     Response::from_parts(resp_parts, Body::from(resp_bytes))
+}
+
+fn replay_response(cached: CachedIdempotentResponse) -> Response {
+    let mut resp = (cached.status, cached.body).into_response();
+    if let Some(ct) = cached.content_type {
+        resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    resp.headers_mut().insert(
+        HeaderName::from_static(IDEMPOTENCY_REPLAYED_HEADER),
+        HeaderValue::from_static("true"),
+    );
+    resp
 }

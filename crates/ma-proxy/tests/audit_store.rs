@@ -259,3 +259,89 @@ async fn query_tolerates_uninitialized_shard_and_concurrent_first_flush() {
     // Fan-out inspects the newest 2 shards: the empty 2026-W49 shard + 2026-W47 (1 row).
     assert_eq!(final_page.items.len(), 1);
 }
+
+struct NullAuditStore;
+
+#[async_trait::async_trait]
+impl AuditStore for NullAuditStore {
+    async fn record(&self, _entry: AuditEntry) -> Result<(), ma_core::traits::AuditError> {
+        Ok(())
+    }
+
+    async fn query(
+        &self,
+        _filter: AuditFilter,
+    ) -> Result<ma_core::domain::Page<AuditEntry>, ma_core::traits::AuditError> {
+        Ok(ma_core::domain::Page {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn invocation_audit_log_keeps_exfiltration_and_allowed_entries_after_denial_flood() {
+    let tmp = TempDir::new().expect("tempdir");
+    let objects = LocalFsObjectStore::new(tmp.path().join("objects")).expect("object store");
+    let run_id = FlowRunId::new();
+    let inv_id = InvocationId::new();
+    let log = InvocationAuditLog::new(run_id.clone(), inv_id.clone(), Arc::new(NullAuditStore));
+    let ts = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+
+    for _ in 0..10_050 {
+        log.record(sample_entry(
+            ts,
+            &run_id,
+            &inv_id,
+            "denied.example",
+            "deny",
+            Some("host_not_allowlisted"),
+        ))
+        .await;
+    }
+    log.record(sample_entry(
+        ts,
+        &run_id,
+        &inv_id,
+        "api.github.com",
+        "allow",
+        None,
+    ))
+    .await;
+    log.record(sample_entry(
+        ts,
+        &run_id,
+        &inv_id,
+        "attacker.example",
+        "deny",
+        Some("sentinel_exfiltration"),
+    ))
+    .await;
+
+    let snapshot = log.snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|e| e.reason.as_deref() == Some("sentinel_exfiltration")),
+        "sentinel_exfiltration entry must survive a denial flood"
+    );
+    assert!(
+        snapshot.iter().any(|e| e.decision == "allow"),
+        "allowed entries must survive a denial flood"
+    );
+    assert!(log.dropped_entries() > 0);
+
+    let meta = log
+        .archive_to_object_store(&objects)
+        .await
+        .expect("archive");
+    let bytes = objects.get(&meta.key).await.expect("read jsonl");
+    let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+    let last_line = text.lines().last().expect("trailer line");
+    let trailer: serde_json::Value = serde_json::from_str(last_line).expect("trailer JSON");
+    assert_eq!(trailer["type"], "truncated");
+    assert_eq!(
+        trailer["dropped_entries"].as_u64(),
+        Some(log.dropped_entries())
+    );
+}

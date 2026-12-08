@@ -1,14 +1,17 @@
+#[path = "common/operator_token.rs"]
+mod operator_token;
+
+use operator_token::token_cfg;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
 use http::StatusCode;
 use ma_cli::cli::run_cli_with_exit;
-use ma_cli::server::auth::hash_bearer_token;
 use ma_cli::server::{DaemonOptions, start_daemon_with_options};
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
-    OperatorTokenConfig, RuntimeConfig,
+    RuntimeConfig,
 };
 use ma_core::ids::{FlowRunId, InvocationId};
 use ma_core::traits::{MetricSample, MetricsSink};
@@ -19,15 +22,6 @@ use ma_store::LocalFsObjectStore;
 use ma_vmm::{FakeResourceProbe, FakeSandboxBackend};
 use serde_json::Value;
 use tempfile::TempDir;
-
-fn token_cfg(name: &str, role: OperatorRole, raw: &str) -> OperatorTokenConfig {
-    OperatorTokenConfig {
-        name: name.to_owned(),
-        role,
-        token_sha256: Some(hash_bearer_token(raw)),
-        secret: None,
-    }
-}
 
 #[tokio::test]
 #[expect(
@@ -291,7 +285,7 @@ async fn observability_routes_prometheus_readyz_sse_replay_and_cli_commands_work
 }
 
 #[tokio::test]
-async fn alerts_cli_reports_semantic_exit_codes_and_logs_cli_renders_sse_lag_notices() {
+async fn alerts_cli_reports_semantic_exit_codes() {
     use ma_cli::cli::context::CliExitCode;
     use ma_core::ids::AlertId;
 

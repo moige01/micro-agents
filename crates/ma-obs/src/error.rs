@@ -17,6 +17,7 @@ pub struct ObsError {
 #[derive(Debug)]
 struct ObsErrorInner {
     kind: ErrorKind,
+    source: Option<Box<dyn Error + Send + Sync + 'static>>,
     backtrace: Backtrace,
 }
 
@@ -35,9 +36,31 @@ impl ObsError {
         Self {
             inner: Box::new(ObsErrorInner {
                 kind,
+                source: None,
                 backtrace: Backtrace::capture(),
             }),
         }
+    }
+
+    fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
+        self.inner.source = Some(Box::new(source));
+        self
+    }
+
+    fn from_domain(
+        message: String,
+        is_not_found: bool,
+        is_invalid_input: bool,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        let kind = if is_not_found {
+            ErrorKind::NotFound(message)
+        } else if is_invalid_input {
+            ErrorKind::InvalidInput(message)
+        } else {
+            ErrorKind::Storage(message)
+        };
+        Self::new(kind).with_source(source)
     }
 
     /// Creates a not-found error with contextual detail.
@@ -125,7 +148,11 @@ impl Error for ObsError {
         match &self.inner.kind {
             ErrorKind::Protocol(err) => Some(err),
             ErrorKind::Io(err) => Some(err),
-            _ => None,
+            _ => self
+                .inner
+                .source
+                .as_deref()
+                .map(|err| err as &(dyn Error + 'static)),
         }
     }
 }
@@ -144,36 +171,33 @@ impl From<ProtoError> for ObsError {
 
 impl From<StoreError> for ObsError {
     fn from(err: StoreError) -> Self {
-        if err.is_not_found() {
-            Self::not_found(err.to_string())
-        } else if err.is_invalid_input() {
-            Self::invalid_input(err.to_string())
-        } else {
-            Self::storage(err.to_string())
-        }
+        Self::from_domain(
+            err.to_string(),
+            err.is_not_found(),
+            err.is_invalid_input(),
+            err,
+        )
     }
 }
 
 impl From<ObjectStoreError> for ObsError {
     fn from(err: ObjectStoreError) -> Self {
-        if err.is_not_found() {
-            Self::not_found(err.to_string())
-        } else if err.is_invalid_input() {
-            Self::invalid_input(err.to_string())
-        } else {
-            Self::storage(err.to_string())
-        }
+        Self::from_domain(
+            err.to_string(),
+            err.is_not_found(),
+            err.is_invalid_input(),
+            err,
+        )
     }
 }
 
 impl From<MetricsError> for ObsError {
     fn from(err: MetricsError) -> Self {
-        if err.is_not_found() {
-            Self::not_found(err.to_string())
-        } else if err.is_invalid_input() {
-            Self::invalid_input(err.to_string())
-        } else {
-            Self::storage(err.to_string())
-        }
+        Self::from_domain(
+            err.to_string(),
+            err.is_not_found(),
+            err.is_invalid_input(),
+            err,
+        )
     }
 }

@@ -144,12 +144,19 @@ async fn enforces_all_four_timeout_classes_and_persists_diagnostic_bundles() {
     let probe = Arc::new(FakeResourceProbe::with_capacity(4096, 4, 8192));
     let run_id = setup_flow_run(&state).await;
 
+    // Each section shrinks only the timeout under test; the others stay generous so a slow
+    // boot or one late heartbeat on a loaded host cannot produce the wrong failure class.
     let fast_vmm = VmmConfig {
         boot_timeout: Duration::from_millis(60),
         heartbeat_interval: Duration::from_millis(20),
         heartbeat_timeout: Duration::from_millis(80),
         teardown_grace: Duration::from_millis(60),
         ..VmmConfig::default()
+    };
+    let relaxed_vmm = VmmConfig {
+        boot_timeout: Duration::from_secs(5),
+        heartbeat_timeout: Duration::from_secs(2),
+        ..fast_vmm.clone()
     };
 
     // 1. boot_timeout
@@ -193,7 +200,10 @@ async fn enforces_all_four_timeout_classes_and_persists_diagnostic_bundles() {
         ..FakeGuestScenario::default()
     }));
     let lc_hb = SandboxLifecycle::new(LifecycleDeps {
-        vmm_config: fast_vmm.clone(),
+        vmm_config: VmmConfig {
+            boot_timeout: Duration::from_secs(5),
+            ..fast_vmm.clone()
+        },
         sandboxes_dir: sandboxes_dir.clone(),
         backend: hb_backend,
         probe: Arc::clone(&probe) as Arc<dyn ResourceProbe>,
@@ -225,7 +235,7 @@ async fn enforces_all_four_timeout_classes_and_persists_diagnostic_bundles() {
         ..FakeGuestScenario::default()
     }));
     let lc_exec = SandboxLifecycle::new(LifecycleDeps {
-        vmm_config: fast_vmm.clone(),
+        vmm_config: relaxed_vmm.clone(),
         sandboxes_dir: sandboxes_dir.clone(),
         backend: exec_backend,
         probe: Arc::clone(&probe) as Arc<dyn ResourceProbe>,
@@ -260,14 +270,16 @@ async fn enforces_all_four_timeout_classes_and_persists_diagnostic_bundles() {
     assert!(res_exec.invocation.diagnostic_bundle_key.is_some());
 
     // 4. teardown_grace escalation when guest ignores Cancel
+    let exec_started = Arc::new(tokio::sync::Notify::new());
     let hang_cancel_backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
         exec_delay: Duration::from_secs(10),
         heartbeat_interval: Some(Duration::from_millis(20)),
         ignore_cancel_until_kill: true,
+        on_exec_started: Some(Arc::clone(&exec_started)),
         ..FakeGuestScenario::default()
     }));
     let lc_cancel = SandboxLifecycle::new(LifecycleDeps {
-        vmm_config: fast_vmm,
+        vmm_config: relaxed_vmm,
         sandboxes_dir: sandboxes_dir.clone(),
         backend: Arc::clone(&hang_cancel_backend) as Arc<dyn SandboxBackend>,
         probe,
@@ -277,7 +289,7 @@ async fn enforces_all_four_timeout_classes_and_persists_diagnostic_bundles() {
     let cancel = CancelSignal::new();
     let cancel_trigger = cancel.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        exec_started.notified().await;
         cancel_trigger.cancel(CancelReason::UserCancelled);
     });
     let res_cancel = lc_cancel

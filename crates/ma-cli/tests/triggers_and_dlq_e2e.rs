@@ -1,19 +1,24 @@
+#[path = "common/operator_token.rs"]
+mod operator_token;
+#[path = "common/webhook_sig.rs"]
+mod webhook_sig;
+
+use operator_token::token_cfg;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use webhook_sig::sign_hmac;
 
 use async_trait::async_trait;
-use hmac::{Hmac, Mac};
 use http::StatusCode;
 use ma_cli::cli::{run_cli, run_cli_with_exit};
-use ma_cli::server::auth::hash_bearer_token;
 use ma_cli::server::start_daemon_with_env;
 use ma_core::config::{
-    CredentialProfile, ListenersConfig, OperatorListenerConfig, OperatorRole, OperatorTokenConfig,
-    RuntimeConfig, SecretsConfig, WebhookListenerConfig,
+    CredentialProfile, ListenersConfig, OperatorListenerConfig, OperatorRole, RuntimeConfig,
+    SecretsConfig, WebhookListenerConfig,
 };
 use ma_core::domain::SecretBytes;
 use ma_core::ids::SandboxId;
@@ -32,26 +37,8 @@ use ma_secrets::{EncryptedFileSecretProvider, MasterKey};
 use ma_store::{BundleStore, LocalFsObjectStore};
 use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::sync::{Notify, mpsc};
-
-type HmacSha256 = Hmac<Sha256>;
-
-fn sign_hmac(secret: &[u8], body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
-fn token_cfg(name: &str, role: OperatorRole, raw: &str) -> OperatorTokenConfig {
-    OperatorTokenConfig {
-        name: name.to_owned(),
-        role,
-        token_sha256: Some(hash_bearer_token(raw)),
-        secret: None,
-    }
-}
 
 fn write_trigger_bundle(dir: &Path) {
     fs::create_dir_all(dir.join("triggers")).unwrap();

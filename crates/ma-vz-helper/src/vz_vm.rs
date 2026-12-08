@@ -113,6 +113,85 @@ pub(crate) mod completion_state {
     }
 }
 
+/// Dedicated thread that polls `VZVirtualMachine.state` until the VM stops.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod state_poller {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    /// `VZVirtualMachineStateStopped`.
+    const VM_STATE_STOPPED: usize = 0;
+    /// `VZVirtualMachineStateError`.
+    const VM_STATE_ERROR: usize = 3;
+
+    /// Returns `true` for `VZVirtualMachineState` values after which the VM never runs again.
+    pub(crate) fn is_terminal_vm_state(state: usize) -> bool {
+        matches!(state, VM_STATE_STOPPED | VM_STATE_ERROR)
+    }
+
+    /// Owned polling thread; [`StatePoller::stop`] (or dropping it) joins the thread.
+    ///
+    /// A Tokio `spawn_blocking` task cannot be cancelled, so a read still in flight there could
+    /// touch the VM after it was released. Joining an owned thread before release rules that out.
+    pub(crate) struct StatePoller {
+        stop_tx: Option<mpsc::Sender<()>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl StatePoller {
+        /// Calls `read` every `interval` on a dedicated thread until it returns `true`, then
+        /// completes the returned receiver.
+        pub(crate) fn spawn<F>(interval: Duration, mut read: F) -> (Self, oneshot::Receiver<()>)
+        where
+            F: FnMut() -> bool + Send + 'static,
+        {
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = oneshot::channel();
+            let thread = thread::spawn(move || {
+                loop {
+                    match stop_rx.recv_timeout(interval) {
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    if read() {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            });
+            (
+                Self {
+                    stop_tx: Some(stop_tx),
+                    thread: Some(thread),
+                },
+                done_rx,
+            )
+        }
+
+        /// Stops polling and joins the thread; once this returns, `read` is not running and
+        /// never runs again.
+        pub(crate) fn stop(mut self) {
+            self.shutdown();
+        }
+
+        fn shutdown(&mut self) {
+            drop(self.stop_tx.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    impl Drop for StatePoller {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+}
+
 /// Native macOS `Virtualization.framework` Objective-C runtime bridge.
 ///
 /// Instantiates `VZLinuxBootLoader`, `VZVirtioBlockDeviceConfiguration` (`/dev/vda` RO, `/dev/vdb`
@@ -131,6 +210,7 @@ mod macos_vz {
 
     use super::VzMachinePlan;
     use super::completion_state::{self, CompletionTxSlot};
+    use super::state_poller::{StatePoller, is_terminal_vm_state};
     use crate::parent_watch::ParentWatchHandle;
     use crate::vsock_bridge::VsockBridgeRouter;
     use crate::{ALL_VSOCK_PORTS, VzHelperError, VzHelperSpec};
@@ -146,6 +226,12 @@ mod macos_vz {
 
     /// Clang Block ABI flag indicating the descriptor includes `copy_helper` and `dispose_helper`.
     const BLOCK_HAS_COPY_DISPOSE: libc::c_int = 1 << 25;
+    /// How often the poller thread reads `VZVirtualMachine.state` to notice a guest halt.
+    const STATE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+    /// Time the guest gets to shut down after `requestStopWithError:` before a forced stop.
+    const GRACEFUL_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Upper bound on waiting for `stopWithCompletionHandler:` to report back.
+    const FORCED_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     #[repr(C)]
     struct ObjcSuper {
@@ -188,8 +274,6 @@ mod macos_vz {
             name: *const c_char,
             out_value: *mut *mut c_void,
         ) -> *mut c_void;
-        fn objc_msgSend();
-        fn objc_msgSendSuper(super_info: *mut ObjcSuper, op: Sel);
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> DispatchQueue;
         fn dispatch_sync_f(
             queue: DispatchQueue,
@@ -197,6 +281,14 @@ mod macos_vz {
             work: extern "C" fn(*mut c_void),
         );
         fn dispatch_release(object: *mut c_void);
+    }
+
+    // Objective-C exceptions raised by a message send unwind through the caller, so every
+    // `objc_msgSend` signature uses the "C-unwind" ABI: unwinding out of an "C" function is UB.
+    #[link(name = "objc")]
+    unsafe extern "C-unwind" {
+        fn objc_msgSend();
+        fn objc_msgSendSuper(super_info: *mut ObjcSuper, op: Sel);
     }
 
     #[repr(C)]
@@ -413,7 +505,7 @@ mod macos_vz {
     unsafe fn msg_send_0_void(obj: Id, s: Sel) {
         // SAFETY: Caller ensures `obj` responds to zero-arg selector returning `void`.
         unsafe {
-            let f: extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
             f(obj, s);
         }
     }
@@ -421,7 +513,8 @@ mod macos_vz {
     unsafe fn msg_send_0_id(obj: Id, s: Sel) -> Id {
         // SAFETY: Caller ensures `obj` responds to zero-arg selector returning `id`.
         unsafe {
-            let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s)
         }
     }
@@ -429,7 +522,7 @@ mod macos_vz {
     unsafe fn msg_send_0_i32(obj: Id, s: Sel) -> libc::c_int {
         // SAFETY: Caller ensures `obj` responds to zero-arg selector returning `int`.
         unsafe {
-            let f: extern "C" fn(Id, Sel) -> libc::c_int =
+            let f: extern "C-unwind" fn(Id, Sel) -> libc::c_int =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s)
         }
@@ -438,7 +531,8 @@ mod macos_vz {
     unsafe fn msg_send_0_usize(obj: Id, s: Sel) -> usize {
         // SAFETY: Caller ensures `obj` responds to zero-arg selector returning `NSUInteger`.
         unsafe {
-            let f: extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel) -> usize =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s)
         }
     }
@@ -446,7 +540,7 @@ mod macos_vz {
     unsafe fn msg_send_1_id(obj: Id, s: Sel, a1: Id) -> Id {
         // SAFETY: Caller ensures `obj` responds to 1-arg selector returning `id`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, Id) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1)
         }
@@ -455,7 +549,8 @@ mod macos_vz {
     unsafe fn msg_send_1_void_id(obj: Id, s: Sel, a1: Id) {
         // SAFETY: Caller ensures `obj` responds to 1-arg selector returning `void`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1);
         }
     }
@@ -463,7 +558,8 @@ mod macos_vz {
     unsafe fn msg_send_1_void_usize(obj: Id, s: Sel, a1: usize) {
         // SAFETY: Caller ensures `obj` responds to 1-arg selector taking `NSUInteger`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel, usize) =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1);
         }
     }
@@ -471,7 +567,8 @@ mod macos_vz {
     unsafe fn msg_send_1_void_u64(obj: Id, s: Sel, a1: u64) {
         // SAFETY: Caller ensures `obj` responds to 1-arg selector taking `uint64_t`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, u64) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel, u64) =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1);
         }
     }
@@ -479,7 +576,7 @@ mod macos_vz {
     unsafe fn msg_send_1_bool_err(obj: Id, s: Sel, err_out: *mut Id) -> Bool {
         // SAFETY: Caller ensures `obj` responds to selector `(NSError **) -> BOOL`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, *mut Id) -> Bool =
+            let f: extern "C-unwind" fn(Id, Sel, *mut Id) -> Bool =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, err_out)
         }
@@ -488,7 +585,7 @@ mod macos_vz {
     unsafe fn msg_send_2_id_id(obj: Id, s: Sel, a1: Id, a2: Id) -> Id {
         // SAFETY: Caller ensures `obj` responds to 2-arg selector returning `id`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, Id, Id) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, Id, Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1, a2)
         }
@@ -497,7 +594,8 @@ mod macos_vz {
     unsafe fn msg_send_1_void_u32(obj: Id, s: Sel, a1: u32) {
         // SAFETY: Caller ensures `obj` responds to `(uint32_t) -> void`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, u32) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel, u32) =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1);
         }
     }
@@ -505,7 +603,8 @@ mod macos_vz {
     unsafe fn msg_send_2_void_id_u32(obj: Id, s: Sel, a1: Id, a2: u32) {
         // SAFETY: Caller ensures `obj` responds to `(id, uint32_t) -> void`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, Id, u32) = std::mem::transmute(objc_msgSend as *const ());
+            let f: extern "C-unwind" fn(Id, Sel, Id, u32) =
+                std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a1, a2);
         }
     }
@@ -519,7 +618,7 @@ mod macos_vz {
     ) -> Id {
         // SAFETY: Matches `-[VZDiskImageStorageDeviceAttachment initWithURL:readOnly:error:]`.
         unsafe {
-            let f: extern "C" fn(Id, Sel, Id, Bool, *mut Id) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, Id, Bool, *mut Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, url, read_only, err)
         }
@@ -532,7 +631,7 @@ mod macos_vz {
         // SAFETY: `NSString stringWithUTF8String:` accepts a NUL-terminated UTF-8 pointer.
         unsafe {
             let ns_string_cls = cls(c"NSString")?;
-            let f: extern "C" fn(Id, Sel, *const c_char) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, *const c_char) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             Ok(f(
                 ns_string_cls,
@@ -561,7 +660,7 @@ mod macos_vz {
             if desc.is_null() {
                 return "Virtualization.framework error (no description)".to_owned();
             }
-            let f: extern "C" fn(Id, Sel) -> *const c_char =
+            let f: extern "C-unwind" fn(Id, Sel) -> *const c_char =
                 std::mem::transmute(objc_msgSend as *const ());
             let utf8 = f(desc, sel(c"UTF8String"));
             if utf8.is_null() {
@@ -575,7 +674,7 @@ mod macos_vz {
         // SAFETY: `NSArray arrayWithObjects:count:` reads `items.len()` valid Objective-C pointers.
         unsafe {
             let ns_array_cls = cls(c"NSArray")?;
-            let f: extern "C" fn(Id, Sel, *const Id, usize) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, *const Id, usize) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             Ok(f(
                 ns_array_cls,
@@ -608,9 +707,23 @@ mod macos_vz {
         // SAFETY: `ctx` points to a valid `DispatchStopCtx` on the caller stack during `dispatch_sync_f`.
         unsafe {
             let c = &*(ctx as *const DispatchStopCtx);
-            let mut err: Id = ptr::null_mut();
-            let _ = msg_send_1_bool_err(c.vm, sel(c"requestStopWithError:"), &raw mut err);
             msg_send_1_void_id(c.vm, sel(c"stopWithCompletionHandler:"), c.heap_block);
+        }
+    }
+
+    struct DispatchRequestStopCtx {
+        vm: Id,
+        accepted: bool,
+    }
+
+    extern "C" fn dispatch_request_stop_vm(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to a valid `DispatchRequestStopCtx` on the caller stack during
+        // `dispatch_sync_f`, which runs this on the VM's serial queue.
+        unsafe {
+            let c = &mut *ctx.cast::<DispatchRequestStopCtx>();
+            let mut err: Id = ptr::null_mut();
+            c.accepted =
+                msg_send_1_bool_err(c.vm, sel(c"requestStopWithError:"), &raw mut err) != NO;
         }
     }
 
@@ -651,30 +764,54 @@ mod macos_vz {
         }
     }
 
-    fn read_vm_state_sync(vm: Id, queue: DispatchQueue) -> usize {
-        let mut ctx = DispatchStateCtx { vm, state: 0 };
-        // SAFETY: Both `vm` and `queue` outlive `poll_stopped` (awaited inside `run_macos_vm`
-        // before `dispatch_detach_and_release_vm` and `dispatch_release`).
+    /// `VZVirtualMachine` and its serial queue, handed to the state-poller thread.
+    #[derive(Clone, Copy)]
+    struct VmOnQueue {
+        vm: Id,
+        queue: DispatchQueue,
+    }
+
+    // SAFETY: the pointers are only dereferenced by Virtualization.framework code run on `queue`
+    // through `dispatch_sync_f`, which is the framework's thread-confinement rule; `run_macos_vm`
+    // joins the poller thread before it releases either object.
+    unsafe impl Send for VmOnQueue {}
+
+    impl VmOnQueue {
+        fn read_state(self) -> usize {
+            let mut ctx = DispatchStateCtx {
+                vm: self.vm,
+                state: 0,
+            };
+            // SAFETY: `vm` and `queue` are still retained: the only caller is the `StatePoller`
+            // thread, which `run_macos_vm` joins before `detach_listeners_and_release` releases
+            // them. `ctx` outlives the synchronous dispatch.
+            unsafe {
+                dispatch_sync_f(
+                    self.queue,
+                    std::ptr::addr_of_mut!(ctx).cast(),
+                    dispatch_read_vm_state,
+                );
+                ctx.state
+            }
+        }
+    }
+
+    /// Asks the guest to shut down; returns whether the framework accepted the request.
+    fn request_stop(vm: Id, queue: DispatchQueue) -> bool {
+        let mut ctx = DispatchRequestStopCtx {
+            vm,
+            accepted: false,
+        };
+        // SAFETY: `vm` and `queue` are retained until `detach_listeners_and_release`, which runs
+        // after this returns; `ctx` outlives the synchronous dispatch.
         unsafe {
             dispatch_sync_f(
                 queue,
                 std::ptr::addr_of_mut!(ctx).cast(),
-                dispatch_read_vm_state,
+                dispatch_request_stop_vm,
             );
-            ctx.state
+            ctx.accepted
         }
-    }
-
-    /// Queries `VZVirtualMachine.state` synchronously on the VM's serial dispatch queue without
-    /// blocking Tokio worker threads.
-    async fn query_vm_state(vm: Id, queue: DispatchQueue) -> usize {
-        let vm_addr = vm as usize;
-        let queue_addr = queue as usize;
-        tokio::task::spawn_blocking(move || {
-            read_vm_state_sync(vm_addr as Id, queue_addr as DispatchQueue)
-        })
-        .await
-        .unwrap_or(3)
     }
 
     fn dispatch_start_with_slot(vm: Id, queue: DispatchQueue, slot: &Arc<CompletionTxSlot>) {
@@ -822,7 +959,7 @@ mod macos_vz {
         unsafe {
             let ns_fh_cls = cls(c"NSFileHandle")?;
             let fh_alloc = msg_send_0_id(ns_fh_cls, sel(c"alloc"));
-            let f: extern "C" fn(Id, Sel, libc::c_int, Bool) -> Id =
+            let f: extern "C-unwind" fn(Id, Sel, libc::c_int, Bool) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             let write_fh = f(
                 fh_alloc,
@@ -868,16 +1005,66 @@ mod macos_vz {
                 return Err(VzHelperError::vm("failed creating VZVirtualMachine"));
             }
 
-            // Register VZVirtioSocketListener for all 5 canonical Guest->Host ports BEFORE start.
+            // Register VZVirtioSocketListener for all 5 canonical Guest->Host ports BEFORE start,
+            // on the VM's queue like every other `VZVirtualMachine` access.
+            let mut reg = DispatchRegisterCtx {
+                vm,
+                router,
+                runtime_handle,
+                result: Err(VzHelperError::vm("vsock listener registration did not run")),
+            };
+            dispatch_sync_f(
+                queue,
+                std::ptr::addr_of_mut!(reg).cast(),
+                dispatch_register_listeners,
+            );
+            match reg.result {
+                Ok(virtio_sock) => Ok((vm, virtio_sock, queue)),
+                Err(err) => {
+                    detach_listeners_and_release(ptr::null_mut(), vm, queue);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    struct DispatchRegisterCtx<'a> {
+        vm: Id,
+        router: &'a VsockBridgeRouter,
+        runtime_handle: &'a tokio::runtime::Handle,
+        result: Result<Id, VzHelperError>,
+    }
+
+    extern "C" fn dispatch_register_listeners(ctx: *mut c_void) {
+        // SAFETY: `ctx` points to a valid `DispatchRegisterCtx` on the caller stack during
+        // `dispatch_sync_f`, which runs this on the VM's serial queue.
+        unsafe {
+            let c = &mut *ctx.cast::<DispatchRegisterCtx<'_>>();
+            c.result = register_vsock_listeners(c.vm, c.router, c.runtime_handle);
+        }
+    }
+
+    /// Installs one `MaVsockListenerDelegate` per Guest-to-Host port; returns the socket device.
+    ///
+    /// # Safety
+    ///
+    /// Must run on the VM's serial queue with `vm` a live `VZVirtualMachine`.
+    unsafe fn register_vsock_listeners(
+        vm: Id,
+        router: &VsockBridgeRouter,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Result<Id, VzHelperError> {
+        // SAFETY: the caller runs this on the VM's queue with a live `vm`; every message below
+        // matches the documented Virtualization.framework selector signature.
+        unsafe {
             let vm_sockets = msg_send_0_id(vm, sel(c"socketDevices"));
             let socket_count = msg_send_0_usize(vm_sockets, sel(c"count"));
             if socket_count == 0 {
-                dispatch_release(queue);
                 return Err(VzHelperError::vm(
                     "VZVirtualMachine exposed zero socketDevices",
                 ));
             }
-            let f_obj_at: extern "C" fn(Id, Sel, usize) -> Id =
+            let f_obj_at: extern "C-unwind" fn(Id, Sel, usize) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             let virtio_sock = f_obj_at(vm_sockets, sel(c"objectAtIndex:"), 0);
             let listener_cls = cls(c"VZVirtioSocketListener")?;
@@ -908,8 +1095,7 @@ mod macos_vz {
                 msg_send_0_void(delegate, sel(c"release"));
                 msg_send_0_void(listener, sel(c"release"));
             }
-
-            Ok((vm, virtio_sock, queue))
+            Ok(virtio_sock)
         }
     }
 
@@ -963,37 +1149,54 @@ mod macos_vz {
                 None => std::future::pending().await,
             }
         };
-        let poll_stopped = async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                // VZVirtualMachineState: 0=Stopped, 1=Running, 2=Paused, 3=Error, 4=Starting, 5=Pausing, 6=Resuming, 7=Stopping
-                let state = query_vm_state(vm, queue).await;
-                if state == 0 || state == 3 {
-                    break;
-                }
+        tokio::pin!(parent_fut);
+        let vm_on_queue = VmOnQueue { vm, queue };
+        let (poller, mut stopped) = StatePoller::spawn(STATE_POLL_INTERVAL, move || {
+            is_terminal_vm_state(vm_on_queue.read_state())
+        });
+
+        let graceful = tokio::select! {
+            _ = sigterm.recv() => {
+                tracing::info!(sandbox_id = %plan.sandbox_id, "SIGTERM received; requesting guest shutdown");
+                Some(true)
+            }
+            _ = sigint.recv() => {
+                tracing::info!(sandbox_id = %plan.sandbox_id, "SIGINT received; requesting guest shutdown");
+                Some(true)
+            }
+            reason = &mut parent_fut => {
+                tracing::warn!(sandbox_id = %plan.sandbox_id, %reason, "parent died; stopping VZVirtualMachine immediately");
+                Some(false)
+            }
+            _ = &mut stopped => {
+                tracing::info!(sandbox_id = %plan.sandbox_id, "VZVirtualMachine stopped");
+                None
             }
         };
 
-        tokio::select! {
-            _ = sigterm.recv() => {
-                tracing::info!(sandbox_id = %plan.sandbox_id, "SIGTERM received; stopping VZVirtualMachine");
+        let needs_force = match graceful {
+            None => false,
+            Some(true) if request_stop(vm, queue) => {
+                tokio::select! {
+                    done = tokio::time::timeout(GRACEFUL_STOP_GRACE, &mut stopped) => done.is_err(),
+                    reason = &mut parent_fut => {
+                        tracing::warn!(sandbox_id = %plan.sandbox_id, %reason, "parent died during graceful stop; forcing");
+                        true
+                    }
+                }
             }
-            _ = sigint.recv() => {
-                tracing::info!(sandbox_id = %plan.sandbox_id, "SIGINT received; stopping VZVirtualMachine");
-            }
-            reason = parent_fut => {
-                tracing::warn!(sandbox_id = %plan.sandbox_id, %reason, "parent died; stopping VZVirtualMachine immediately");
-            }
-            () = poll_stopped => {
-                tracing::info!(sandbox_id = %plan.sandbox_id, "VZVirtualMachine stopped");
-            }
-        }
+            // Parent death, or the guest stop request was refused.
+            Some(_) => true,
+        };
+        poller.stop();
 
-        // Request clean stop + forced stop completion using a heap-copied completion block so
-        // returning after the 3s timeout can NEVER cause UAF if ObjC invokes the handler later.
-        let (stop_slot, stop_rx) = completion_state::channel();
-        dispatch_stop_with_slot(vm, queue, &stop_slot);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), stop_rx).await;
+        if needs_force {
+            // A heap-copied completion block means returning after the timeout can never cause a
+            // use-after-free if the framework invokes the handler later.
+            let (stop_slot, stop_rx) = completion_state::channel();
+            dispatch_stop_with_slot(vm, queue, &stop_slot);
+            let _ = tokio::time::timeout(FORCED_STOP_TIMEOUT, stop_rx).await;
+        }
 
         detach_listeners_and_release(virtio_sock, vm, queue);
         drop(console_file);
@@ -1003,7 +1206,66 @@ mod macos_vz {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
     use super::completion_state;
+    use super::state_poller::StatePoller;
+
+    #[tokio::test]
+    async fn poller_reports_when_the_vm_reaches_a_terminal_state() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (poller, stopped) = StatePoller::spawn(Duration::from_millis(1), move || {
+            seen.fetch_add(1, Ordering::SeqCst) + 1 >= 3
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("terminal state reported")
+            .expect("poller keeps the sender until it reports");
+        poller.stop();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn stopping_the_poller_waits_for_an_in_flight_read() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (poller, _stopped) = StatePoller::spawn(Duration::from_millis(1), move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        });
+        std::thread::sleep(Duration::from_millis(30));
+
+        poller.stop();
+        let after_stop = calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(60));
+
+        assert_eq!(calls.load(Ordering::SeqCst), after_stop);
+    }
+
+    #[test]
+    fn stopping_the_poller_does_not_wait_out_the_interval() {
+        let (poller, _stopped) = StatePoller::spawn(Duration::from_secs(60), || false);
+
+        let started = Instant::now();
+        poller.stop();
+
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn only_stopped_and_error_states_are_terminal() {
+        use super::state_poller::is_terminal_vm_state;
+
+        let terminal: Vec<usize> = (0..8).filter(|&s| is_terminal_vm_state(s)).collect();
+
+        assert_eq!(terminal, vec![0, 3]);
+    }
 
     #[tokio::test]
     async fn completion_state_late_callback_after_receiver_drop_is_safe() {

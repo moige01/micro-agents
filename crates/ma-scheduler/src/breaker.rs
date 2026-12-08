@@ -97,6 +97,14 @@ impl SpawnBreaker {
         self.half_open_probe_in_flight = false;
     }
 
+    /// Frees the half-open probe slot when the probe attempt ended without a boot verdict.
+    ///
+    /// A cancelled or pre-boot-aborted probe neither proves nor disproves VMM health, so the
+    /// breaker stays half-open and admits the next probe instead of waiting forever.
+    pub fn record_probe_inconclusive(&mut self) {
+        self.half_open_probe_in_flight = false;
+    }
+
     /// Records a VMM spawn or `boot_timeout` failure.
     ///
     /// Returns `true` when this failure caused the breaker to transition into [`BreakerState::Open`],

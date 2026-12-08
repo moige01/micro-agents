@@ -19,6 +19,7 @@ pub mod validate;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -101,15 +102,27 @@ pub enum Command {
     Logs(logs::LogsArgs),
 }
 
-/// Outcome returned by [`run_cli_with_exit`] distinguishing normal output from `--help`/`--version`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliOutcome {
-    /// Command succeeded and produced output text to print to stdout.
-    Output(String),
+/// Returns `true` when `args` parse as `micro-agents dev`, which installs its own logging.
+#[must_use]
+pub fn is_dev_command<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    matches!(
+        Cli::try_parse_from(args),
+        Ok(Cli {
+            command: Command::Dev(_),
+            ..
+        })
+    )
 }
 
 /// Parses CLI arguments from `args`, executes the requested subcommand, and returns either
 /// formatted output or a [`CliError`] carrying a semantic exit code (`1`–`4`).
+///
+/// Output that a command streams while it runs (`logs -f`) is collected and returned ahead of
+/// the final output. Use [`run_cli_with_output`] to write it to a terminal as it arrives.
 ///
 /// # Errors
 ///
@@ -122,6 +135,32 @@ pub async fn run_cli_with_exit<I, T>(args: I) -> std::result::Result<String, Cli
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
+{
+    let mut streamed = Vec::new();
+    let output = run_cli_with_output(args, &mut streamed).await?;
+    if streamed.is_empty() {
+        return Ok(output);
+    }
+    let mut text = String::from_utf8_lossy(&streamed).into_owned();
+    text.push_str(&output);
+    Ok(text)
+}
+
+/// Like [`run_cli_with_exit`], but writes streamed output (`logs -f`) to `out` as it arrives.
+///
+/// The returned string holds only the command's final output.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with the same semantic exit codes as [`run_cli_with_exit`].
+pub async fn run_cli_with_output<I, T, W>(
+    args: I,
+    out: &mut W,
+) -> std::result::Result<String, CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W: Write + Send,
 {
     let cli = match Cli::try_parse_from(args) {
         Ok(parsed) => parsed,
@@ -146,28 +185,20 @@ where
     }
 
     let config = load_cli_runtime_config(&cli)?;
-    let default_sock = config.operator_uds_path();
-    let client = OperatorClient::resolve(
-        cli.socket.as_deref(),
-        cli.context.as_deref(),
-        cli.cli_config.as_deref(),
-        default_sock,
-    )?;
+    let resolve_client = || {
+        OperatorClient::resolve(
+            cli.socket.as_deref(),
+            cli.context.as_deref(),
+            cli.cli_config.as_deref(),
+            config.operator_uds_path(),
+        )
+    };
 
     match &cli.command {
         Command::Init(_) | Command::Assets(_) | Command::Doctor(_) | Command::Validate(_) => {
             unreachable!("handled above")
         }
-        Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json)
-            .await
-            .map_err(|err| {
-                let msg = err.to_string();
-                if msg.contains("validation") || msg.contains("unknown field") {
-                    CliError::validation(msg)
-                } else {
-                    CliError::operational(msg)
-                }
-            }),
+        Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json).await,
         Command::Bundles(b_args) => bundles::execute_bundles(b_args, &config, cli.json)
             .await
             .map_err(CliError::from),
@@ -179,26 +210,36 @@ where
                 .map_err(|err| CliError::validation(err.to_string()))?;
             dev::execute(d_args, config).await.map_err(CliError::from)
         }
-        Command::Status => execute_status(&client, cli.json, style).await,
+        Command::Status => execute_status(&resolve_client()?, cli.json, style).await,
         Command::Secrets(s_args) => {
-            secrets::execute(s_args, &config, &client, cli.json, style).await
+            secrets::execute(s_args, &config, &resolve_client()?, cli.json, style).await
         }
-        Command::Run(r_args) => runs::execute_run(r_args, &client, cli.json, style).await,
-        Command::Inspect(i_args) => runs::execute_inspect(i_args, &client, cli.json).await,
+        Command::Run(r_args) => {
+            runs::execute_run(r_args, &resolve_client()?, cli.json, style).await
+        }
+        Command::Inspect(i_args) => {
+            runs::execute_inspect(i_args, &resolve_client()?, cli.json).await
+        }
         Command::Trigger(t_args) => {
-            triggers::execute_trigger(t_args, &client, cli.json, style).await
+            triggers::execute_trigger(t_args, &resolve_client()?, cli.json, style).await
         }
-        Command::Cancel(c_args) => triggers::execute_cancel(c_args, &client, cli.json, style).await,
-        Command::Dlq(d_args) => dlq::execute(d_args, &client, cli.json, style).await,
+        Command::Cancel(c_args) => {
+            triggers::execute_cancel(c_args, &resolve_client()?, cli.json, style).await
+        }
+        Command::Dlq(d_args) => dlq::execute(d_args, &resolve_client()?, cli.json, style).await,
         Command::Approve(a_args) => {
-            actions::execute_approve(a_args, &client, cli.json, style).await
+            actions::execute_approve(a_args, &resolve_client()?, cli.json, style).await
         }
-        Command::Reject(r_args) => actions::execute_reject(r_args, &client, cli.json, style).await,
+        Command::Reject(r_args) => {
+            actions::execute_reject(r_args, &resolve_client()?, cli.json, style).await
+        }
         Command::Actions(a_args) => {
-            actions::execute_actions(a_args, &client, cli.json, style).await
+            actions::execute_actions(a_args, &resolve_client()?, cli.json, style).await
         }
-        Command::Alerts(a_args) => alerts::execute(a_args, &client, cli.json, style).await,
-        Command::Logs(l_args) => logs::execute(l_args, &client, cli.json).await,
+        Command::Alerts(a_args) => {
+            alerts::execute(a_args, &resolve_client()?, cli.json, style).await
+        }
+        Command::Logs(l_args) => logs::execute(l_args, &resolve_client()?, cli.json, out).await,
     }
 }
 
@@ -245,7 +286,7 @@ async fn try_execute_offline(
                 cli.runtime_dir.clone(),
                 cli.json,
             )
-            .map_err(|err| CliError::validation(err.to_string())),
+            .map_err(|err| CliError::validation(format!("{err:#}"))),
         ),
         _ => None,
     }
@@ -282,6 +323,38 @@ async fn execute_status(
     ))
 }
 
+/// Percent-encodes every byte of `value` outside the RFC 3986 unreserved set.
+///
+/// The result is safe both as a single URL path segment and as a query-string value: `/`, `?`,
+/// `#`, `&`, `=`, `%` and `+` can never change the route the daemon sees.
+pub(crate) fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Appends `params` to `path` as a percent-encoded query string, skipping absent values.
+pub(crate) fn with_query(path: &str, params: &[(&str, Option<String>)]) -> String {
+    let mut route = path.to_owned();
+    let mut separator = '?';
+    for (key, value) in params {
+        if let Some(value) = value {
+            route.push(separator);
+            route.push_str(&encode_path_segment(key));
+            route.push('=');
+            route.push_str(&encode_path_segment(value));
+            separator = '&';
+        }
+    }
+    route
+}
+
 fn load_cli_runtime_config(cli: &Cli) -> std::result::Result<RuntimeConfig, CliError> {
     let toml_content = match &cli.config {
         Some(path) => Some(fs::read_to_string(path).map_err(|err| {
@@ -297,4 +370,49 @@ fn load_cli_runtime_config(cli: &Cli) -> std::result::Result<RuntimeConfig, CliE
     };
     load_runtime_config(toml_content.as_deref(), &env_vars, &overrides)
         .map_err(|err| CliError::validation(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_path_segment, is_dev_command, with_query};
+
+    #[test]
+    fn path_segments_cannot_escape_their_route() {
+        assert_eq!(encode_path_segment("run_01ABC-x.y~z"), "run_01ABC-x.y~z");
+        assert_eq!(
+            encode_path_segment("../admin?x=1#f"),
+            "..%2Fadmin%3Fx%3D1%23f"
+        );
+        assert_eq!(encode_path_segment("a b+c%"), "a%20b%2Bc%25");
+        assert_eq!(encode_path_segment("ñ"), "%C3%B1");
+    }
+
+    #[test]
+    fn query_values_are_encoded_and_absent_values_skipped() {
+        let route = with_query(
+            "/api/v1/actions",
+            &[
+                ("status", Some("waiting_approval".to_owned())),
+                ("flow_run_id", None),
+                ("cursor", Some("a&limit=999".to_owned())),
+            ],
+        );
+        assert_eq!(
+            route,
+            "/api/v1/actions?status=waiting_approval&cursor=a%26limit%3D999"
+        );
+        assert_eq!(
+            with_query("/api/v1/alerts", &[("cursor", None)]),
+            "/api/v1/alerts"
+        );
+    }
+
+    #[test]
+    fn dev_detection_looks_at_the_subcommand_not_at_argument_values() {
+        assert!(is_dev_command(["micro-agents", "dev", "--manifests", "."]));
+        assert!(is_dev_command(["micro-agents", "--json", "dev"]));
+        assert!(!is_dev_command(["micro-agents", "run", "dev"]));
+        assert!(!is_dev_command(["micro-agents", "logs", "dev"]));
+        assert!(!is_dev_command(["micro-agents", "status"]));
+    }
 }

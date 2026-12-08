@@ -23,7 +23,9 @@ use ma_core::traits::{
 use ma_obs::llm_usage::{
     CliLlmUsageReport, LlmUsageSource, PriceTable, extract_cli_llm_usage, reconcile_llm_usage,
 };
-use ma_obs::logs::{LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream};
+use ma_obs::logs::{
+    DEFAULT_LOG_TAIL_BYTES, LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream,
+};
 use ma_obs::ring_buffer::ProxyCountersSnapshot;
 use ma_obs::service::ObservabilityService;
 use ma_proto::{
@@ -53,6 +55,49 @@ const DEFAULT_HARVEST_DEADLINE_MS: u64 = 5000;
 const PARTIAL_HARVEST_DEADLINE: Duration = Duration::from_secs(5);
 const PARTIAL_HARVEST_DEADLINE_MS: u64 = 5000;
 const DEFAULT_CANCEL_GRACE_MS: u64 = 2000;
+
+/// Host-side limit on a full harvest, from the first transfer frame to the guest's `Harvested`.
+///
+/// The guest stops starting new files after `DEFAULT_HARVEST_DEADLINE_MS` (5 s); the remaining
+/// 25 s lets an already started file of up to `MAX_SINGLE_ARTIFACT_BYTES` finish over vsock, so
+/// only a wedged guest reaches this limit.
+const HARVEST_HOST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Longest wait for the rest of a control frame once its first byte has arrived.
+///
+/// The guest writes each control frame (at most `MAX_CONTROL_FRAME_LEN` bytes) in one flush, so
+/// a frame still incomplete after this long means the guest is wedged.
+const CTRL_FRAME_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Log bytes kept by `collect_logs` for each of the stdout and combined views.
+///
+/// Matches the rolling tail the observability ingest keeps, so both paths retain the same
+/// amount of log output and the end of a long run (where CLI results appear) survives.
+const MAX_COLLECTED_LOG_BYTES: usize = DEFAULT_LOG_TAIL_BYTES;
+
+/// How long cancellation and timeout paths wait for the log task to drain Port 5004.
+///
+/// The guest closes the log stream as the process group exits; a short wait collects the
+/// final lines without delaying teardown noticeably.
+const LOG_DRAIN_WAIT: Duration = Duration::from_millis(250);
+
+/// Shortest wait for the guest's `Exited` frame after sending `Cancel` on execution timeout.
+///
+/// Used when the configured teardown grace is shorter, so a fast guest still gets a chance to
+/// report its exit before the partial harvest starts.
+const MIN_EXIT_DRAIN_WAIT: Duration = Duration::from_millis(250);
+
+/// Longest offset used when turning a manifest timeout into a deadline.
+///
+/// Manifest timeouts can bypass validation in dev mode; clamping keeps `Instant + timeout`
+/// from overflowing (which panics). A year is far beyond any real run, so clamping never
+/// shortens a legitimate timeout.
+pub(crate) const MAX_DEADLINE_OFFSET: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Returns the deadline `timeout` from now, clamped so the addition cannot overflow.
+pub(crate) fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    tokio::time::Instant::now() + timeout.min(MAX_DEADLINE_OFFSET)
+}
 
 /// Active Sandbox handle tracked by `FlowRunner` for live Tier 1 fleet sampling.
 #[derive(Clone)]
@@ -194,6 +239,7 @@ struct CapturedLogs {
     archived_gz_recorded: bool,
 }
 
+#[derive(Debug)]
 struct HarvestedFiles {
     output_json: Option<Vec<u8>>,
     artifacts: Vec<(String, Vec<u8>)>,
@@ -366,25 +412,34 @@ pub(crate) async fn run_sandbox_invocation(
         })
     });
 
-    // Port 5002 CredentialProxy accept loop.
+    // Port 5002 CredentialProxy accept loop. Connection tasks live in a JoinSet so none outlives
+    // the Sandbox: they are aborted once `port_stop` fires.
     let proxy_task = ctx.proxy.map(|proxy| {
         let p = proxy.clone();
         let h = Arc::clone(&handle);
         let stop = port_stop.clone();
         tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let stream = tokio::select! {
                     () = stop.cancelled() => break,
+                    Some(_) = connections.join_next(), if !connections.is_empty() => continue,
                     accepted = h.accept_port(PORT_EGRESS_PROXY) => match accepted {
                         Ok(s) => s,
                         Err(_) => break,
                     },
                 };
                 let p_clone = p.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _ = p_clone.handle_stream(stream).await;
                 });
             }
+            // When accepting failed first, open connections may finish until the Sandbox stops.
+            tokio::select! {
+                () = stop.cancelled() => {}
+                () = async { while connections.join_next().await.is_some() {} } => {}
+            }
+            connections.shutdown().await;
         })
     });
 
@@ -1149,17 +1204,13 @@ async fn exec_and_capture_logs(
                 &HostControlMsg::Shutdown,
                 MAX_CONTROL_FRAME_LEN,
             ).await;
-            let logs = tokio::time::timeout(Duration::from_millis(250), log_task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
+            let logs = join_log_task(log_task).await.unwrap_or_default();
             return Err(Box::new((
                 InvocationFailure::with_logs(
                     FailureClass::Cancelled,
                     (ctx.cancel_code_fn)(),
                     None,
-                    Some(15),
+                    None,
                     logs.scrubbed_combined.clone(),
                     "invocation cancelled while running in sandbox",
                 ),
@@ -1192,16 +1243,10 @@ async fn exec_and_capture_logs(
                 .await;
                 // Wait briefly for guest to reap process group and send Exited so Port 5005
                 // partial diagnostic harvest can run cleanly.
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(grace_ms.max(250)),
-                    drain_until_exited(ctrl),
-                )
-                .await;
+                let drain_wait = Duration::from_millis(grace_ms).max(MIN_EXIT_DRAIN_WAIT);
+                drain_until_exited(ctrl, deadline_after(drain_wait)).await;
             }
-            let logs = tokio::time::timeout(Duration::from_millis(250), log_task)
-                .await
-                .ok()
-                .and_then(Result::ok);
+            let logs = join_log_task(log_task).await;
             if let Some(ref l) = logs {
                 fail.log_tail.clone_from(&l.scrubbed_combined);
             }
@@ -1210,10 +1255,76 @@ async fn exec_and_capture_logs(
     }
 }
 
-async fn drain_until_exited(ctrl: &mut Box<dyn AsyncStream>) {
-    while let Ok(msg) =
-        read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN).await
-    {
+/// Waits up to [`LOG_DRAIN_WAIT`] for the log task, aborting it if it has not finished.
+///
+/// Returns `None` when the task was aborted or panicked.
+async fn join_log_task(
+    mut log_task: tokio::task::JoinHandle<CapturedLogs>,
+) -> Option<CapturedLogs> {
+    if let Ok(joined) = tokio::time::timeout(LOG_DRAIN_WAIT, &mut log_task).await {
+        joined.ok()
+    } else {
+        log_task.abort();
+        None
+    }
+}
+
+/// Reads the next guest control frame, giving up at `deadline` only between frames.
+///
+/// The deadline applies while no byte of the next frame has been read (a single-byte `read` is
+/// cancel safe), so returning `Ok(None)` at the deadline leaves `ctrl` on a frame boundary and
+/// the stream stays usable. Once a frame has started, the rest must arrive within
+/// [`CTRL_FRAME_COMPLETION_TIMEOUT`]; a stall past that is an error, after which `ctrl` is
+/// positioned mid-frame and must not be read again.
+async fn read_ctrl_frame_until(
+    ctrl: &mut Box<dyn AsyncStream>,
+    deadline: tokio::time::Instant,
+    stage: &'static str,
+) -> Result<Option<GuestControlMsg>, InvocationFailure> {
+    use tokio::io::AsyncReadExt;
+
+    let mut first = [0_u8; 1];
+    let read = match tokio::time::timeout_at(deadline, ctrl.read(&mut first)).await {
+        Err(_elapsed) => return Ok(None),
+        Ok(read) => read,
+    };
+    match read {
+        Ok(0) => {
+            return Err(InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::VmmCrashed,
+                format!("control stream closed while waiting for {stage}"),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::VmmCrashed,
+                format!("control stream I/O error while waiting for {stage}: {err}"),
+            ));
+        }
+    }
+    let rest = (&first[..]).chain(&mut *ctrl);
+    let msg = tokio::time::timeout(
+        CTRL_FRAME_COMPLETION_TIMEOUT,
+        read_frame_limited_async(rest, MAX_CONTROL_FRAME_LEN),
+    )
+    .await
+    .map_err(|_elapsed| {
+        InvocationFailure::new(
+            FailureClass::Infra,
+            FailureCode::HeartbeatTimeout,
+            format!("guest stalled mid control frame while sending {stage}"),
+        )
+    })?
+    .map_err(infra_proto_err(stage))?;
+    Ok(Some(msg))
+}
+
+/// Reads control frames until `Exited` or `Error` arrives, the stream fails, or `deadline`.
+async fn drain_until_exited(ctrl: &mut Box<dyn AsyncStream>, deadline: tokio::time::Instant) {
+    while let Ok(Some(msg)) = read_ctrl_frame_until(ctrl, deadline, "Exited").await {
         if matches!(
             msg,
             GuestControlMsg::Exited { .. } | GuestControlMsg::Error { .. }
@@ -1228,19 +1339,12 @@ async fn wait_for_exit(
     heartbeat_timeout: Duration,
     execution_timeout: Duration,
 ) -> Result<(Option<i32>, Option<i32>), InvocationFailure> {
-    let exec_deadline = tokio::time::Instant::now() + execution_timeout;
-    let mut hb_deadline = tokio::time::Instant::now() + heartbeat_timeout;
+    let exec_deadline = deadline_after(execution_timeout);
+    let mut hb_deadline = deadline_after(heartbeat_timeout);
 
     loop {
         let next_deadline = exec_deadline.min(hb_deadline);
-        let msg: GuestControlMsg = if let Ok(res) = tokio::time::timeout_at(
-            next_deadline,
-            read_frame_limited_async(&mut *ctrl, MAX_CONTROL_FRAME_LEN),
-        )
-        .await
-        {
-            res.map_err(infra_proto_err("Exited"))?
-        } else {
+        let Some(msg) = read_ctrl_frame_until(ctrl, next_deadline, "Exited").await? else {
             if exec_deadline <= hb_deadline {
                 return Err(InvocationFailure::new(
                     FailureClass::Resource,
@@ -1256,7 +1360,14 @@ async fn wait_for_exit(
         };
         match msg {
             GuestControlMsg::Heartbeat { .. } => {
-                hb_deadline = tokio::time::Instant::now() + heartbeat_timeout;
+                if tokio::time::Instant::now() >= exec_deadline {
+                    return Err(InvocationFailure::new(
+                        FailureClass::Resource,
+                        FailureCode::ExecutionTimeout,
+                        format!("agent execution exceeded timeout ({execution_timeout:?})"),
+                    ));
+                }
+                hb_deadline = deadline_after(heartbeat_timeout);
             }
             GuestControlMsg::Exited { exit_code, signal } => return Ok((exit_code, signal)),
             GuestControlMsg::Error { code, message } => {
@@ -1337,6 +1448,29 @@ fn extract_and_validate_output(
     Ok(output_val)
 }
 
+/// Appends `text` to `buf`, then drops the oldest bytes so at most `cap` bytes remain.
+///
+/// Trimming waits until `buf` reaches twice `cap`, keeping the copy amortized, and always cuts
+/// on a UTF-8 character boundary.
+fn push_tail(buf: &mut String, text: &str, cap: usize) {
+    buf.push_str(text);
+    if buf.len() > cap.saturating_mul(2) {
+        trim_to_tail(buf, cap);
+    }
+}
+
+fn trim_to_tail(buf: &mut String, cap: usize) {
+    if buf.len() <= cap {
+        return;
+    }
+    let mut cut = buf.len() - cap;
+    while !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
+
+/// Collects Port 5004 log frames, keeping the last `MAX_COLLECTED_LOG_BYTES` of each view.
 async fn collect_logs(
     mut stream: Box<dyn AsyncStream>,
     cli_profile: CliProfile,
@@ -1350,10 +1484,12 @@ async fn collect_logs(
         let text = String::from_utf8_lossy(&frame.data);
         let scrubbed = scrub_text_and_secrets(&text, &raw_secrets_to_redact);
         if frame.stream == LogStreamKind::Stdout {
-            raw_stdout.push_str(&scrubbed);
+            push_tail(&mut raw_stdout, &scrubbed, MAX_COLLECTED_LOG_BYTES);
         }
-        combined.push_str(&scrubbed);
+        push_tail(&mut combined, &scrubbed, MAX_COLLECTED_LOG_BYTES);
     }
+    trim_to_tail(&mut raw_stdout, MAX_COLLECTED_LOG_BYTES);
+    trim_to_tail(&mut combined, MAX_COLLECTED_LOG_BYTES);
     let cli_llm_usage = extract_cli_llm_usage(cli_profile, &raw_stdout);
     CapturedLogs {
         raw_stdout,
@@ -1373,7 +1509,10 @@ async fn harvest_partial_diagnostic_artifacts(
     ctrl: &mut Box<dyn AsyncStream>,
 ) {
     let harvest_start = Instant::now();
-    let harvested_res = tokio::time::timeout(PARTIAL_HARVEST_DEADLINE, async {
+    let deadline = deadline_after(PARTIAL_HARVEST_DEADLINE);
+    // The reads inside stop at `deadline` between frames; the outer limit adds room for a
+    // started control frame to finish so the stream is never abandoned mid-frame.
+    let harvested_res = tokio::time::timeout_at(deadline + CTRL_FRAME_COMPLETION_TIMEOUT, async {
         write_frame_limited_async(
             &mut *ctrl,
             &HostControlMsg::Harvest {
@@ -1393,11 +1532,11 @@ async fn harvest_partial_diagnostic_artifacts(
                 format!("failed accepting Port 5005 partial harvest stream: {err}"),
             )
         })?;
-        let harvested = receive_harvest_stream(&mut transfer).await?;
+        let harvested = receive_harvest_stream(&mut transfer, deadline).await?;
         drop(transfer);
 
-        let _ =
-            read_frame_limited_async::<_, GuestControlMsg>(&mut *ctrl, MAX_CONTROL_FRAME_LEN).await;
+        // Best effort: the acknowledgement only keeps the control stream in step.
+        let _ = read_ctrl_frame_until(ctrl, deadline, "Harvested").await;
         Ok::<_, InvocationFailure>(harvested)
     })
     .await;
@@ -1472,13 +1611,19 @@ async fn harvest_run_files(
         )
     })?;
 
-    let harvested = receive_harvest_stream(&mut transfer).await?;
+    let deadline = deadline_after(HARVEST_HOST_DEADLINE);
+    let harvested = receive_harvest_stream(&mut transfer, deadline).await?;
     drop(transfer);
 
-    let harvested_ack: GuestControlMsg =
-        read_frame_limited_async(&mut *ctrl, MAX_CONTROL_FRAME_LEN)
-            .await
-            .map_err(infra_proto_err("Harvested"))?;
+    let harvested_ack = read_ctrl_frame_until(ctrl, deadline, "Harvested")
+        .await?
+        .ok_or_else(|| {
+            InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::VmmCrashed,
+                "guest did not acknowledge Harvest before the host harvest deadline",
+            )
+        })?;
     if !matches!(harvested_ack, GuestControlMsg::Harvested { .. }) {
         return Err(InvocationFailure::new(
             FailureClass::Infra,
@@ -1490,58 +1635,100 @@ async fn harvest_run_files(
     Ok(harvested)
 }
 
+/// File being received during a harvest, with the size the guest declared for it.
+struct OpenHarvestFile {
+    path: String,
+    declared_bytes: u64,
+    buf: Vec<u8>,
+}
+
+/// Receives one Port 5005 harvest session, giving up at `deadline`.
+///
+/// Every file must be `output.json` or under `artifacts/`, stay within its declared size and the
+/// per-file and total quotas, and match the SHA-256 the guest reports in `FileEnd`.
 async fn receive_harvest_stream(
     transfer: &mut Box<dyn AsyncStream>,
+    deadline: tokio::time::Instant,
 ) -> Result<HarvestedFiles, InvocationFailure> {
     let mut output_json: Option<Vec<u8>> = None;
     let mut artifacts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut artifact_bytes_total: u64 = 0;
     let mut artifact_file_count: u32 = 0;
-    let mut current_path: Option<String> = None;
-    let mut current_buf: Vec<u8> = Vec::new();
+    let mut current: Option<OpenHarvestFile> = None;
 
     loop {
-        let msg: TransferMsg = read_frame_limited_async(&mut *transfer, MAX_TRANSFER_FRAME_LEN)
-            .await
-            .map_err(infra_proto_err("Harvest frame"))?;
+        let msg: TransferMsg = tokio::time::timeout_at(
+            deadline,
+            read_frame_limited_async(&mut *transfer, MAX_TRANSFER_FRAME_LEN),
+        )
+        .await
+        .map_err(|_elapsed| {
+            InvocationFailure::new(
+                FailureClass::Infra,
+                FailureCode::VmmCrashed,
+                "harvest transfer exceeded the host harvest deadline",
+            )
+        })?
+        .map_err(infra_proto_err("Harvest frame"))?;
         match msg {
             TransferMsg::HarvestFileStart { path, size_bytes } => {
                 validate_harvest_start(&path, size_bytes, &mut artifact_file_count)?;
-                current_path = Some(path);
-                current_buf.clear();
+                current = Some(OpenHarvestFile {
+                    path,
+                    declared_bytes: size_bytes,
+                    buf: Vec::new(),
+                });
             }
             TransferMsg::Chunk { data } => {
-                current_buf.extend_from_slice(&data);
-                let cap = if current_path.as_deref() == Some("output.json") {
+                let file = current
+                    .as_mut()
+                    .ok_or_else(|| harvest_framing_err("Chunk without HarvestFileStart"))?;
+                let cap = if file.path == "output.json" {
                     MAX_OUTPUT_BYTES
                 } else {
                     MAX_SINGLE_ARTIFACT_BYTES
                 };
-                if (current_buf.len() as u64) > cap {
+                let new_len = (file.buf.len() as u64).saturating_add(data.len() as u64);
+                if new_len > cap || new_len > file.declared_bytes {
                     return Err(InvocationFailure::new(
                         FailureClass::Resource,
                         FailureCode::ArtifactQuotaExceeded,
-                        "harvested file stream exceeded byte ceiling",
+                        format!(
+                            "harvested file '{}' exceeded its declared size or byte ceiling",
+                            file.path
+                        ),
                     ));
                 }
+                file.buf.extend_from_slice(&data);
             }
-            TransferMsg::FileEnd { .. } => {
-                if let Some(path) = current_path.take() {
-                    let bytes = std::mem::take(&mut current_buf);
-                    if path == "output.json" {
-                        output_json = Some(bytes);
-                    } else {
-                        artifact_bytes_total =
-                            artifact_bytes_total.saturating_add(bytes.len() as u64);
-                        if artifact_bytes_total > MAX_HARVEST_ARTIFACT_BYTES {
-                            return Err(InvocationFailure::new(
-                                FailureClass::Resource,
-                                FailureCode::ArtifactQuotaExceeded,
-                                "total harvested artifact bytes exceeded ceiling",
-                            ));
-                        }
-                        artifacts.push((path, bytes));
+            TransferMsg::FileEnd { sha256 } => {
+                let file = current
+                    .take()
+                    .ok_or_else(|| harvest_framing_err("FileEnd without HarvestFileStart"))?;
+                let actual = hex::encode(Sha256::digest(&file.buf));
+                if !actual.eq_ignore_ascii_case(&sha256) {
+                    return Err(InvocationFailure::new(
+                        FailureClass::Infra,
+                        FailureCode::VmmCrashed,
+                        format!(
+                            "harvested file '{}' failed sha256 verification (expected {sha256}, got {actual})",
+                            file.path
+                        ),
+                    ));
+                }
+                if file.path == "output.json" {
+                    output_json = Some(file.buf);
+                } else {
+                    artifact_bytes_total =
+                        artifact_bytes_total.saturating_add(file.buf.len() as u64);
+                    if artifact_bytes_total > MAX_HARVEST_ARTIFACT_BYTES {
+                        return Err(InvocationFailure::new(
+                            FailureClass::Resource,
+                            FailureCode::ArtifactQuotaExceeded,
+                            "total harvested artifact bytes exceeded ceiling",
+                        ));
                     }
+                    artifacts.push((file.path, file.buf));
                 }
             }
             TransferMsg::TransferDone { .. } => break,
@@ -1564,6 +1751,14 @@ async fn receive_harvest_stream(
     })
 }
 
+fn harvest_framing_err(what: &str) -> InvocationFailure {
+    InvocationFailure::new(
+        FailureClass::Infra,
+        FailureCode::VmmCrashed,
+        format!("malformed harvest stream: {what}"),
+    )
+}
+
 fn validate_harvest_start(
     path: &str,
     size_bytes: u64,
@@ -1576,6 +1771,13 @@ fn validate_harvest_start(
             format!("unsafe harvest path '{path}': {err}"),
         )
     })?;
+    if path != "output.json" && !path.starts_with("artifacts/") {
+        return Err(InvocationFailure::new(
+            FailureClass::Policy,
+            FailureCode::ArtifactQuotaExceeded,
+            format!("harvest path '{path}' is neither output.json nor under artifacts/"),
+        ));
+    }
     if path == "output.json" {
         if size_bytes > MAX_OUTPUT_BYTES {
             return Err(InvocationFailure::new(
@@ -1653,5 +1855,265 @@ fn infra_proto_err(stage: &'static str) -> impl FnOnce(ma_proto::ProtoError) -> 
             FailureCode::VmmCrashed,
             format!("protocol error during {stage}: {err}"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+    use super::*;
+
+    fn stream_pair() -> (Box<dyn AsyncStream>, DuplexStream) {
+        let (host, guest) = duplex(1024 * 1024);
+        (Box::new(host), guest)
+    }
+
+    async fn send(guest: &mut DuplexStream, msg: &TransferMsg) {
+        write_frame_limited_async(guest, msg, MAX_TRANSFER_FRAME_LEN)
+            .await
+            .expect("duplex write succeeds while the host end is open");
+    }
+
+    async fn send_file(guest: &mut DuplexStream, path: &str, data: &[u8], sha256: String) {
+        send(
+            guest,
+            &TransferMsg::HarvestFileStart {
+                path: path.to_owned(),
+                size_bytes: data.len() as u64,
+            },
+        )
+        .await;
+        send(
+            guest,
+            &TransferMsg::Chunk {
+                data: data.to_vec(),
+            },
+        )
+        .await;
+        send(guest, &TransferMsg::FileEnd { sha256 }).await;
+    }
+
+    async fn send_done(guest: &mut DuplexStream) {
+        send(
+            guest,
+            &TransferMsg::TransferDone {
+                file_count: 0,
+                total_bytes: 0,
+            },
+        )
+        .await;
+    }
+
+    fn sha(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    fn soon() -> tokio::time::Instant {
+        deadline_after(Duration::from_secs(5))
+    }
+
+    #[tokio::test]
+    async fn harvest_accepts_output_and_artifacts_with_matching_digests() {
+        let (mut host, mut guest) = stream_pair();
+        send_file(&mut guest, "output.json", b"{}", sha(b"{}")).await;
+        send_file(&mut guest, "artifacts/report.txt", b"hi", sha(b"hi")).await;
+        send_done(&mut guest).await;
+
+        let harvested = receive_harvest_stream(&mut host, soon()).await.unwrap();
+        assert_eq!(harvested.output_json.as_deref(), Some(&b"{}"[..]));
+        assert_eq!(
+            harvested.artifacts,
+            vec![("artifacts/report.txt".to_owned(), b"hi".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_paths_outside_output_and_artifacts() {
+        let (mut host, mut guest) = stream_pair();
+        send_file(&mut guest, "workspace/secret.txt", b"x", sha(b"x")).await;
+        send_done(&mut guest).await;
+
+        let err = receive_harvest_stream(&mut host, soon()).await.unwrap_err();
+        assert_eq!(err.failure_class, FailureClass::Policy, "{}", err.detail);
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_a_file_whose_digest_does_not_match() {
+        let (mut host, mut guest) = stream_pair();
+        send_file(&mut guest, "artifacts/a.bin", b"data", "0".repeat(64)).await;
+        send_done(&mut guest).await;
+
+        let err = receive_harvest_stream(&mut host, soon()).await.unwrap_err();
+        assert!(err.detail.contains("sha256"), "{}", err.detail);
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_chunks_and_file_ends_without_an_open_file() {
+        let (mut host, mut guest) = stream_pair();
+        send(
+            &mut guest,
+            &TransferMsg::Chunk {
+                data: b"x".to_vec(),
+            },
+        )
+        .await;
+        send_done(&mut guest).await;
+        let err = receive_harvest_stream(&mut host, soon()).await.unwrap_err();
+        assert!(err.detail.contains("without"), "{}", err.detail);
+
+        let (mut host, mut guest) = stream_pair();
+        send(&mut guest, &TransferMsg::FileEnd { sha256: sha(b"") }).await;
+        send_done(&mut guest).await;
+        let err = receive_harvest_stream(&mut host, soon()).await.unwrap_err();
+        assert!(err.detail.contains("without"), "{}", err.detail);
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_more_bytes_than_the_declared_size() {
+        let (mut host, mut guest) = stream_pair();
+        send(
+            &mut guest,
+            &TransferMsg::HarvestFileStart {
+                path: "artifacts/a.bin".to_owned(),
+                size_bytes: 2,
+            },
+        )
+        .await;
+        send(
+            &mut guest,
+            &TransferMsg::Chunk {
+                data: b"too long".to_vec(),
+            },
+        )
+        .await;
+        send(
+            &mut guest,
+            &TransferMsg::FileEnd {
+                sha256: sha(b"too long"),
+            },
+        )
+        .await;
+        send_done(&mut guest).await;
+
+        let err = receive_harvest_stream(&mut host, soon()).await.unwrap_err();
+        assert_eq!(err.failure_code, FailureCode::ArtifactQuotaExceeded);
+    }
+
+    #[tokio::test]
+    async fn harvest_gives_up_at_its_deadline_when_the_guest_stalls() {
+        let (mut host, _guest) = stream_pair();
+        let deadline = deadline_after(Duration::from_millis(50));
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            receive_harvest_stream(&mut host, deadline),
+        )
+        .await
+        .expect("harvest returns once its deadline passes")
+        .unwrap_err();
+        assert!(err.detail.contains("deadline"), "{}", err.detail);
+    }
+
+    #[tokio::test]
+    async fn control_read_deadline_never_splits_a_frame() {
+        let (mut host, mut guest) = stream_pair();
+        let mut frame = Vec::new();
+        write_frame_limited_async(
+            &mut frame,
+            &GuestControlMsg::Heartbeat { uptime_ms: 7 },
+            MAX_CONTROL_FRAME_LEN,
+        )
+        .await
+        .unwrap();
+
+        // The first bytes arrive before the deadline, the rest only after it.
+        guest.write_all(&frame[..2]).await.unwrap();
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            guest.write_all(&frame[2..]).await.unwrap();
+            write_frame_limited_async(
+                &mut guest,
+                &GuestControlMsg::Exited {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+                MAX_CONTROL_FRAME_LEN,
+            )
+            .await
+            .unwrap();
+            guest
+        });
+
+        let deadline = deadline_after(Duration::from_millis(20));
+        let first = read_ctrl_frame_until(&mut host, deadline, "test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            first,
+            Some(GuestControlMsg::Heartbeat { uptime_ms: 7 })
+        ));
+        let second = read_ctrl_frame_until(&mut host, soon(), "test")
+            .await
+            .unwrap();
+        assert!(matches!(
+            second,
+            Some(GuestControlMsg::Exited {
+                exit_code: Some(0),
+                ..
+            })
+        ));
+        drop(writer.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn control_read_returns_none_at_the_deadline_when_idle() {
+        let (mut host, _guest) = stream_pair();
+        let deadline = deadline_after(Duration::from_millis(20));
+        let res = read_ctrl_frame_until(&mut host, deadline, "test")
+            .await
+            .unwrap();
+        assert!(res.is_none());
+    }
+
+    #[tokio::test]
+    async fn collected_logs_keep_only_a_bounded_tail() {
+        let (host, mut guest) = stream_pair();
+        let chunk = vec![b'a'; 100 * 1024];
+        let frames = MAX_COLLECTED_LOG_BYTES / chunk.len() + 4;
+        let writer = tokio::spawn(async move {
+            for seq in 0..frames {
+                write_frame_limited_async(
+                    &mut guest,
+                    &LogFrame {
+                        stream: LogStreamKind::Stdout,
+                        seq: seq as u64,
+                        ts_ms: 0,
+                        data: chunk.clone(),
+                    },
+                    MAX_LOG_FRAME_LEN,
+                )
+                .await
+                .unwrap();
+            }
+            write_frame_limited_async(
+                &mut guest,
+                &LogFrame {
+                    stream: LogStreamKind::Stdout,
+                    seq: frames as u64,
+                    ts_ms: 0,
+                    data: b"END".to_vec(),
+                },
+                MAX_LOG_FRAME_LEN,
+            )
+            .await
+            .unwrap();
+        });
+
+        let logs = collect_logs(host, CliProfile::Custom, Vec::new()).await;
+        writer.await.unwrap();
+        assert!(logs.raw_stdout.len() <= MAX_COLLECTED_LOG_BYTES);
+        assert!(logs.scrubbed_combined.len() <= MAX_COLLECTED_LOG_BYTES);
+        assert!(logs.raw_stdout.ends_with("END"));
     }
 }

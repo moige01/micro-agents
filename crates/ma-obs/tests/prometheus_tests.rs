@@ -1,15 +1,24 @@
 use std::collections::BTreeMap;
 
 use ma_obs::prometheus::{
-    BANNED_PROMETHEUS_LABELS, OVERFLOW_LABEL_VALUE, PrometheusConfig, PrometheusRegistry,
-    RuntimeGaugeSnapshot,
+    OVERFLOW_LABEL_VALUE, PrometheusConfig, PrometheusRegistry, RuntimeGaugeSnapshot,
 };
 
 #[test]
 fn rejects_all_banned_high_cardinality_labels() {
     let reg = PrometheusRegistry::new(PrometheusConfig::default());
 
-    for &banned in BANNED_PROMETHEUS_LABELS {
+    // Literal list (not the implementation's constant) so dropping a label from the ban list
+    // fails this test; the mixed-case entry covers case normalization.
+    for banned in [
+        "sandbox_id",
+        "flow_run_id",
+        "invocation_id",
+        "repo",
+        "pr_number",
+        "host",
+        "Sandbox_ID",
+    ] {
         let mut labels = BTreeMap::new();
         labels.insert(banned.to_owned(), "high-card-val".to_owned());
         let err = reg

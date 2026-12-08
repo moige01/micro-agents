@@ -15,6 +15,12 @@ use crate::ProxyError;
 /// Default TCP connect timeout enforced by [`ProductionSsrfDialer`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Idle time before the first TCP keepalive probe on an upstream connection.
+///
+/// Shorter than common NAT and load-balancer idle expiries (about 60 s and up), so long-poll
+/// and streaming upstreams are not silently dropped between quiet stretches.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+
 /// Hostname-to-socket-address resolver used by [`ProductionSsrfDialer`].
 #[async_trait]
 pub trait HostResolver: Send + Sync {
@@ -33,7 +39,10 @@ pub trait Dialer: Send + Sync {
 ///
 /// Rejects loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10/8`, `172.16/12`, `192.168/16`),
 /// link-local/metadata (`169.254.0.0/16`, `fe80::/10`), CGNAT (`100.64.0.0/10`), IPv6 ULA
-/// (`fc00::/7`), unspecified/multicast/reserved ranges, and IPv4-mapped IPv6 (`::ffff:0:0/96`).
+/// (`fc00::/7`), deprecated site-local (`fec0::/10`), unspecified/multicast/reserved ranges, and
+/// IPv6 forms that embed an IPv4 address: IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible
+/// (`::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`) and Teredo
+/// (`2001::/32`).
 ///
 /// # Errors
 ///
@@ -101,11 +110,16 @@ fn blocked_v6_nets() -> &'static [(Ipv6Net, &'static str)] {
         [
             ("::/128", "unspecified"),
             ("::1/128", "loopback"),
+            ("::/96", "ipv4_compatible_ipv6"),
             ("::ffff:0:0/96", "ipv4_mapped_ipv6"),
             ("64:ff9b::/96", "nat64"),
+            ("64:ff9b:1::/48", "local_use_nat64"),
             ("100::/64", "discard"),
+            ("2001::/32", "teredo"),
             ("2001:db8::/32", "documentation"),
+            ("2002::/16", "6to4"),
             ("fc00::/7", "ula"),
+            ("fec0::/10", "site_local"),
             ("fe80::/10", "link_local"),
             ("ff00::/8", "multicast"),
         ]
@@ -225,7 +239,7 @@ async fn connect_validated_addr(
             ))
         })??;
     stream.set_nodelay(true)?;
-    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30));
+    let keepalive = TcpKeepalive::new().with_time(TCP_KEEPALIVE_IDLE);
     let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
     Ok(stream)
 }

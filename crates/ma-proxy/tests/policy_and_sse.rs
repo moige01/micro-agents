@@ -2,7 +2,7 @@ use http::Method;
 use ma_core::config::EgressCeilingConfig;
 use ma_proxy::policy::{
     CredentialBinding, EffectiveEgressPolicy, EgressQuotas, ExfiltrationMode, HostDecision,
-    L7Profile, QuotaTracker,
+    L7Profile, QuotaTracker, canonical_host,
 };
 use ma_secrets::SentinelToken;
 
@@ -42,33 +42,239 @@ fn effective_policy_handles_air_gap_ceiling_denies_selective_mitm_and_blind_tunn
 
     // Ceiling deny overrides manifest allowlist
     assert!(matches!(
-        policy.evaluate_host("secret.internal"),
+        policy.evaluate_host("secret.internal", 443),
         HostDecision::Deny { .. }
     ));
     // Credential-bound host auto-included with selective MITM
     assert_eq!(
-        policy.evaluate_host("api.anthropic.com"),
+        policy.evaluate_host("api.anthropic.com", 443),
         HostDecision::SelectiveMitm {
             l7_profile: L7Profile::None
         }
     );
     // L7-filtered host uses selective MITM with its L7 profile
     assert_eq!(
-        policy.evaluate_host("api.github.com"),
+        policy.evaluate_host("api.github.com", 443),
         HostDecision::SelectiveMitm {
             l7_profile: L7Profile::RestReadOnly
         }
     );
     // Plain allowlisted host uses SNI-verified blind CONNECT tunnel
     assert_eq!(
-        policy.evaluate_host("registry.npmjs.org"),
+        policy.evaluate_host("registry.npmjs.org", 443),
         HostDecision::BlindTunnel
     );
     // Unlisted host denied by default-deny
     assert!(matches!(
-        policy.evaluate_host("evil.example"),
+        policy.evaluate_host("evil.example", 443),
         HostDecision::Deny { .. }
     ));
+}
+
+#[test]
+fn canonical_host_lowercases_strips_one_trailing_dot_and_rejects_non_ldh_names() {
+    assert_eq!(
+        canonical_host("PasteBin.COM.").as_deref(),
+        Some("pastebin.com")
+    );
+    assert_eq!(
+        canonical_host("api.github.com").as_deref(),
+        Some("api.github.com")
+    );
+    assert_eq!(canonical_host("10.0.0.1").as_deref(), Some("10.0.0.1"));
+    assert_eq!(canonical_host("[::1]").as_deref(), Some("::1"));
+    assert_eq!(
+        canonical_host("2001:db8::1").as_deref(),
+        Some("2001:db8::1")
+    );
+    for bad in [
+        "",
+        ".",
+        "pastebin.com..",
+        "1.2.3.4 x.github.com",
+        "a..b",
+        "-a.com",
+        "a_b.com",
+        "*.github.com",
+        "exa mple.com",
+    ] {
+        assert_eq!(canonical_host(bad), None, "'{bad}' must be rejected");
+    }
+    let long_label = format!("{}.com", "a".repeat(64));
+    assert_eq!(canonical_host(&long_label), None);
+}
+
+#[test]
+fn trailing_dot_host_cannot_bypass_ceiling_deny_or_l7_profile() {
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["*"])
+        .ceiling(EgressCeilingConfig {
+            deny_domains: vec!["pastebin.com".to_owned()],
+            sentinel_exfiltration_mode: "block_and_flag".to_owned(),
+        })
+        .l7_profile(
+            "github.com",
+            L7Profile::GitReadOnly {
+                allowed_repos: Vec::new(),
+            },
+        )
+        .build()
+        .expect("policy");
+
+    assert_eq!(
+        policy.evaluate_host("pastebin.com.", 443),
+        HostDecision::Deny {
+            reason: "ceiling_deny_domain"
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("GitHub.com.", 443),
+        HostDecision::SelectiveMitm {
+            l7_profile: L7Profile::GitReadOnly {
+                allowed_repos: Vec::new()
+            }
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("1.2.3.4 x.github.com", 443),
+        HostDecision::Deny {
+            reason: "invalid_host"
+        }
+    );
+}
+
+#[test]
+fn egress_rules_without_port_allow_only_443_and_explicit_ports_are_honoured() {
+    let sentinel = SentinelToken::generate();
+    let binding = CredentialBinding {
+        sentinel: sentinel.clone(),
+        secret_name: "gitlab_token".to_owned(),
+        allowed_hosts: vec!["gitlab.internal.example:8443".to_owned()],
+        header: Some("PRIVATE-TOKEN".to_owned()),
+        prefix: None,
+    };
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["registry.npmjs.org", "mirror.example:80", "*.cdn.example"])
+        .credential(binding.clone())
+        .build()
+        .expect("policy");
+
+    assert_eq!(
+        policy.evaluate_host("registry.npmjs.org", 443),
+        HostDecision::BlindTunnel
+    );
+    assert_eq!(
+        policy.evaluate_host("registry.npmjs.org", 8443),
+        HostDecision::Deny {
+            reason: "port_not_allowed"
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("registry.npmjs.org", 80),
+        HostDecision::Deny {
+            reason: "port_not_allowed"
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("mirror.example", 80),
+        HostDecision::BlindTunnel
+    );
+    assert_eq!(
+        policy.evaluate_host("mirror.example", 443),
+        HostDecision::Deny {
+            reason: "port_not_allowed"
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("a.cdn.example", 443),
+        HostDecision::BlindTunnel
+    );
+    assert_eq!(
+        policy.evaluate_host("gitlab.internal.example", 8443),
+        HostDecision::SelectiveMitm {
+            l7_profile: L7Profile::None
+        }
+    );
+    assert_eq!(
+        policy.evaluate_host("gitlab.internal.example", 443),
+        HostDecision::Deny {
+            reason: "port_not_allowed"
+        }
+    );
+    assert!(policy.is_host_authorized_for_binding(&binding, "gitlab.internal.example", 8443));
+    assert!(!policy.is_host_authorized_for_binding(&binding, "gitlab.internal.example", 443));
+}
+
+#[test]
+fn ceiling_deny_without_port_blocks_every_port() {
+    let policy = EffectiveEgressPolicy::builder()
+        .allow_domains(["blocked.example:8080", "blocked.example"])
+        .ceiling(EgressCeilingConfig {
+            deny_domains: vec!["blocked.example".to_owned()],
+            sentinel_exfiltration_mode: "block_and_flag".to_owned(),
+        })
+        .build()
+        .expect("policy");
+    for port in [443, 8080] {
+        assert_eq!(
+            policy.evaluate_host("blocked.example", port),
+            HostDecision::Deny {
+                reason: "ceiling_deny_domain"
+            }
+        );
+    }
+}
+
+#[test]
+fn invocation_egress_plan_debug_never_prints_sentinel_tokens() {
+    use std::collections::BTreeMap;
+
+    use ma_core::config::CredentialProfile;
+    use ma_core::manifest::SecretBinding;
+    use ma_proxy::policy::build_invocation_egress_plan;
+
+    let mut agent_secrets = BTreeMap::new();
+    agent_secrets.insert(
+        "llm".to_owned(),
+        SecretBinding {
+            env: "ANTHROPIC_API_KEY".to_owned(),
+        },
+    );
+    let mut step_profiles = BTreeMap::new();
+    step_profiles.insert("llm".to_owned(), "anthropic".to_owned());
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "anthropic".to_owned(),
+        CredentialProfile::StaticHeader {
+            secret: "anthropic_api_key".to_owned(),
+            hosts: vec!["api.anthropic.com".to_owned()],
+            header: "x-api-key".to_owned(),
+            prefix: None,
+        },
+    );
+
+    let plan = build_invocation_egress_plan(
+        &agent_secrets,
+        &step_profiles,
+        &[],
+        &EgressCeilingConfig::default(),
+        &profiles,
+    )
+    .expect("plan");
+    assert_eq!(plan.sentinel_env.len(), 1);
+    let token = plan.sentinel_env[0].1.clone();
+    assert!(token.starts_with("ma_sec_"));
+
+    let rendered = format!("{plan:?}");
+    assert!(rendered.contains("ANTHROPIC_API_KEY"));
+    assert!(
+        !rendered.contains(&token),
+        "Debug leaked sentinel: {rendered}"
+    );
+    assert!(
+        !rendered.contains("ma_sec_"),
+        "Debug leaked sentinel: {rendered}"
+    );
 }
 
 #[test]

@@ -53,14 +53,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cel::{CelContext, eval_bool, eval_json, eval_string};
 use crate::sandbox::{
-    ActiveSandboxHandle, CompletedProxyTotals, InvocationFailure, MAX_STAGED_INPUT_FILES,
-    MAX_STAGED_INPUT_TOTAL_BYTES, MAX_STAGED_SINGLE_INPUT_BYTES, SandboxRunContext,
-    SandboxTimeouts, persist_diagnostic_bundle, render_prompt, run_sandbox_invocation,
-    scrub_text_and_secrets, validate_json_against_schema,
+    ActiveSandboxHandle, CompletedProxyTotals, InvocationFailure, MAX_DEADLINE_OFFSET,
+    MAX_STAGED_INPUT_FILES, MAX_STAGED_INPUT_TOTAL_BYTES, MAX_STAGED_SINGLE_INPUT_BYTES,
+    SandboxRunContext, SandboxTimeouts, persist_diagnostic_bundle, render_prompt,
+    run_sandbox_invocation, scrub_text_and_secrets, validate_json_against_schema,
 };
 
 const DEFAULT_RETRY_BACKOFF_BASE: Duration = Duration::from_secs(1);
 const DEFAULT_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Page size for Flow Run listings walked by the runner and trigger ingress.
+///
+/// Matches the State Store's upper clamp for [`ListFilter::limit`], so each round trip
+/// returns as many rows as the store allows.
+pub(crate) const STORE_PAGE_SIZE: usize = 200;
 
 /// Error returned when starting or orchestrating a Flow Run fails before completion.
 #[derive(Debug)]
@@ -144,6 +150,17 @@ impl From<StoreError> for FlowError {
     }
 }
 
+/// Treats a status write rejected because the Flow Run is already terminal as a no-op.
+pub(crate) fn allow_terminal_conflict(res: Result<(), StoreError>) -> Result<(), StoreError> {
+    match res {
+        Err(err) if err.is_conflict() => {
+            tracing::debug!(%err, "flow run already terminal; keeping persisted status");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 impl From<ObjectStoreError> for FlowError {
     fn from(err: ObjectStoreError) -> Self {
         Self::new(ErrorKind::ObjectStore(err))
@@ -194,6 +211,18 @@ struct ActiveRunEntry {
     concurrency_key: Option<String>,
     cancel_token: CancellationToken,
     cancel_reason: Arc<Mutex<Option<CancelReason>>>,
+}
+
+/// Removes a Flow Run from the active-run registry when dropped, including on panic.
+struct RunRegistration {
+    coordinator: Arc<ConcurrencyCoordinator>,
+    run_id: FlowRunId,
+}
+
+impl Drop for RunRegistration {
+    fn drop(&mut self) {
+        self.coordinator.unregister_run(&self.run_id);
+    }
 }
 
 #[derive(Default)]
@@ -270,13 +299,81 @@ impl ConcurrencyCoordinator {
         cancelled
     }
 
-    fn group_lock(&self, lock_key: &str) -> Arc<AsyncMutex<()>> {
-        Arc::clone(
+    /// Returns the queue lock for `lock_key` and a lease that prunes its entry once unused.
+    ///
+    /// Drop the lock (and any guard taken from it) before the lease, so the lease sees whether
+    /// another run still holds or waits on the lock.
+    fn group_lock(self: &Arc<Self>, lock_key: &str) -> (GroupLockLease, Arc<AsyncMutex<()>>) {
+        let lock = Arc::clone(
             self.group_locks
                 .entry(lock_key.to_owned())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
                 .value(),
-        )
+        );
+        let lease = GroupLockLease {
+            coordinator: Arc::clone(self),
+            lock_key: lock_key.to_owned(),
+        };
+        (lease, lock)
+    }
+
+    /// Removes the lock for `lock_key` when the map holds the only reference to it.
+    ///
+    /// `group_lock` clones under the same shard lock `remove_if` takes, so a count of one
+    /// means no run holds, awaits, or is about to receive this lock.
+    fn prune_group_lock(&self, lock_key: &str) {
+        self.group_locks
+            .remove_if(lock_key, |_, lock| Arc::strong_count(lock) == 1);
+    }
+}
+
+/// Prunes a concurrency group's queue lock entry when the last run using it lets go.
+struct GroupLockLease {
+    coordinator: Arc<ConcurrencyCoordinator>,
+    lock_key: String,
+}
+
+impl Drop for GroupLockLease {
+    fn drop(&mut self) {
+        self.coordinator.prune_group_lock(&self.lock_key);
+    }
+}
+
+/// Read-only, cloneable view of the Sandboxes a [`FlowRunner`] is currently executing.
+#[derive(Clone)]
+pub struct ActiveSandboxes(Arc<DashMap<SandboxId, ActiveSandboxHandle>>);
+
+impl ActiveSandboxes {
+    /// Returns the identifiers of every currently executing Sandbox.
+    #[must_use]
+    pub fn ids(&self) -> BTreeSet<SandboxId> {
+        self.0.iter().map(|entry| entry.key().clone()).collect()
+    }
+
+    /// Returns whether `sandbox_id` is currently executing.
+    #[must_use]
+    pub fn contains(&self, sandbox_id: &SandboxId) -> bool {
+        self.0.contains_key(sandbox_id)
+    }
+
+    /// Returns the number of currently executing Sandboxes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns whether no Sandbox is currently executing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Debug for ActiveSandboxes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveSandboxes")
+            .field("len", &self.0.len())
+            .finish()
     }
 }
 
@@ -303,6 +400,7 @@ pub struct FlowRunner {
     proxy_upstream_tls: Option<Arc<ClientConfig>>,
     retry_backoff_base: Duration,
     retry_backoff_max: Duration,
+    allow_local_path_workspaces: bool,
 }
 
 impl Debug for FlowRunner {
@@ -317,6 +415,10 @@ impl Debug for FlowRunner {
             .field("has_observability", &self.observability.is_some())
             .field("retry_backoff_base", &self.retry_backoff_base)
             .field("retry_backoff_max", &self.retry_backoff_max)
+            .field(
+                "allow_local_path_workspaces",
+                &self.allow_local_path_workspaces,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -350,6 +452,7 @@ impl FlowRunner {
             proxy_upstream_tls: None,
             retry_backoff_base: DEFAULT_RETRY_BACKOFF_BASE,
             retry_backoff_max: DEFAULT_RETRY_BACKOFF_MAX,
+            allow_local_path_workspaces: false,
         }
     }
 
@@ -364,6 +467,16 @@ impl FlowRunner {
     #[must_use]
     pub fn with_workspaces(mut self, workspaces: WorkspaceCache) -> Self {
         self.workspaces = Some(workspaces);
+        self
+    }
+
+    /// Permits `source: local_path` Workspaces, which snapshot a host directory into the Sandbox.
+    ///
+    /// Off by default: a Flow Run whose step declares a `local_path` Workspace then fails with
+    /// `workspace_prep_failed` before anything is staged. Only `micro-agents dev` enables it.
+    #[must_use]
+    pub fn with_local_path_workspaces(mut self, allow: bool) -> Self {
+        self.allow_local_path_workspaces = allow;
         self
     }
 
@@ -409,10 +522,12 @@ impl FlowRunner {
         self
     }
 
-    /// Borrows the live registry of currently executing Sandboxes.
+    /// Returns a cheaply cloneable, read-only view of the currently executing Sandboxes.
+    ///
+    /// The view tracks the live registry: Sandboxes registered after this call are visible.
     #[must_use]
-    pub fn active_sandboxes(&self) -> &Arc<DashMap<SandboxId, ActiveSandboxHandle>> {
-        &self.active_sandboxes
+    pub fn active_sandboxes(&self) -> ActiveSandboxes {
+        ActiveSandboxes(Arc::clone(&self.active_sandboxes))
     }
 
     /// Captures active Sandbox metadata and aggregated host-wide Credential Proxy counters for
@@ -595,10 +710,32 @@ impl FlowRunner {
     /// Executes an already-persisted [`FlowRunRecord`] (for example one created transactionally by
     /// `TriggerIngestor`).
     ///
+    /// The run executes on its own task, so dropping the returned future (for example when an
+    /// HTTP client disconnects) does not abandon the Flow Run: it still reaches a terminal state
+    /// and releases its resources.
+    ///
     /// # Errors
     ///
-    /// Returns [`FlowError`] if the Flow is absent from `bundle` or persistence fails.
+    /// Returns [`FlowError`] if the Flow is absent from `bundle`, persistence fails, or the run
+    /// task terminates abnormally.
     pub async fn execute_persisted_run(
+        &self,
+        bundle: &ManifestBundle,
+        run: FlowRunRecord,
+        event: Option<TriggerEvent>,
+    ) -> Result<FlowRunResult, FlowError> {
+        let runner = self.clone();
+        let bundle = bundle.clone();
+        tokio::spawn(async move { runner.run_detached(&bundle, run, event).await })
+            .await
+            .map_err(|err| {
+                FlowError::new(ErrorKind::Runtime(format!(
+                    "flow run task terminated abnormally: {err}"
+                )))
+            })?
+    }
+
+    async fn run_detached(
         &self,
         bundle: &ManifestBundle,
         run: FlowRunRecord,
@@ -612,6 +749,10 @@ impl FlowRunner {
         let (run_cancel, cancel_reason) =
             self.coordinator
                 .register_run(&run_id, flow.name.clone(), run.concurrency_key.clone());
+        let _registration = RunRegistration {
+            coordinator: Arc::clone(&self.coordinator),
+            run_id: run_id.clone(),
+        };
 
         let result = self
             .run_with_concurrency(bundle, flow, &run, event, &run_cancel, &cancel_reason)
@@ -627,7 +768,6 @@ impl FlowRunner {
             );
         }
 
-        self.coordinator.unregister_run(&run_id);
         match &result {
             Ok(outcome) => {
                 tracing::info!(
@@ -683,7 +823,8 @@ impl FlowRunner {
             ))));
         }
 
-        self.state
+        let updated = self
+            .state
             .update_flow_run_status(
                 id,
                 FlowRunStatus::Cancelled,
@@ -692,12 +833,24 @@ impl FlowRunner {
                 Some(FailureCode::UserCancelled),
                 Some(CancelReason::UserCancelled.message().to_owned()),
             )
-            .await?;
+            .await;
 
-        self.state
+        let current = self
+            .state
             .get_flow_run(id)
             .await?
-            .ok_or_else(|| FlowError::new(ErrorKind::Runtime("flow run vanished".into())))
+            .ok_or_else(|| FlowError::new(ErrorKind::Runtime("flow run vanished".into())))?;
+        match updated {
+            Ok(()) => Ok(current),
+            Err(err) if err.is_conflict() && current.status == FlowRunStatus::Cancelled => {
+                Ok(current)
+            }
+            Err(err) if err.is_conflict() => Err(FlowError::new(ErrorKind::Conflict(format!(
+                "flow run '{id}' is already in terminal state '{:?}'",
+                current.status
+            )))),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Cascades `Superseded` cancellation to active in-memory Flow Runs in `concurrency_key`,
@@ -733,7 +886,8 @@ impl FlowRunner {
                 }
                 ConcurrencyConflict::Queue => {
                     let lock_key = format!("{}:{key}", flow.name);
-                    let group_lock = self.coordinator.group_lock(&lock_key);
+                    // The lease is declared first so it drops last, after the lock and guard.
+                    let (lease, group_lock) = self.coordinator.group_lock(&lock_key);
                     let guard = tokio::select! {
                         biased;
                         () = run_cancel.cancelled() => {
@@ -741,7 +895,8 @@ impl FlowRunner {
                         }
                         g = group_lock.lock_owned() => g,
                     };
-                    _queue_guard = Some(guard);
+                    // Tuple fields drop in order: the guard releases the lock before the lease prunes.
+                    _queue_guard = Some((guard, lease));
                 }
                 ConcurrencyConflict::Allow => {}
             }
@@ -762,9 +917,20 @@ impl FlowRunner {
 
         let queue_wait_ms = u64::try_from(queue_start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
-        self.state
+        match self
+            .state
             .update_flow_run_status(&run.id, FlowRunStatus::Running, None, None, None, None)
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            // A concurrent supersede or cancel made the run terminal before it started.
+            Err(err) if err.is_conflict() => {
+                return self
+                    .finalize_cancelled_run(&run.id, cancel_reason, Vec::new())
+                    .await;
+            }
+            Err(err) => return Err(err.into()),
+        }
 
         self.execute_dag(
             bundle,
@@ -805,23 +971,25 @@ impl FlowRunner {
                         flow_name: Some(flow_name.to_owned()),
                         status: Some(status),
                         cursor,
-                        limit: 200,
+                        limit: STORE_PAGE_SIZE,
                     })
                     .await?;
                 for candidate in page.items {
                     if candidate.id != *exclude_run_id
                         && candidate.concurrency_key.as_deref() == Some(concurrency_key)
                     {
-                        self.state
-                            .update_flow_run_status(
-                                &candidate.id,
-                                FlowRunStatus::Cancelled,
-                                None,
-                                Some(FailureClass::Cancelled),
-                                Some(FailureCode::Superseded),
-                                Some(CancelReason::Superseded.message().to_owned()),
-                            )
-                            .await?;
+                        allow_terminal_conflict(
+                            self.state
+                                .update_flow_run_status(
+                                    &candidate.id,
+                                    FlowRunStatus::Cancelled,
+                                    None,
+                                    Some(FailureClass::Cancelled),
+                                    Some(FailureCode::Superseded),
+                                    Some(CancelReason::Superseded.message().to_owned()),
+                                )
+                                .await,
+                        )?;
                     }
                 }
                 cursor = page.next_cursor;
@@ -869,6 +1037,8 @@ impl FlowRunner {
         let bundle_arc = Arc::new(bundle.clone());
         let flow_arc = Arc::new(flow.clone());
         let mut join_set: JoinSet<StepTaskResult> = JoinSet::new();
+        let mut task_steps: std::collections::HashMap<tokio::task::Id, String> =
+            std::collections::HashMap::new();
         let mut all_invocations: Vec<InvocationRecord> = Vec::new();
         let mut first_failure: Option<InvocationFailure> = None;
         let mut waiting_approval = false;
@@ -1008,7 +1178,7 @@ impl FlowRunner {
                                     let step_cancel = dag_cancel.clone();
                                     let run_cancel_clone = run_cancel.clone();
                                     let cancel_reason_clone = Arc::clone(cancel_reason);
-                                    join_set.spawn(async move {
+                                    let handle = join_set.spawn(async move {
                                         runner
                                             .run_invocation_step_with_retries(
                                                 task_input,
@@ -1019,6 +1189,7 @@ impl FlowRunner {
                                             )
                                             .await
                                     });
+                                    task_steps.insert(handle.id(), step_id);
                                 }
                                 Err(fail) => {
                                     states.insert(step_id, StepState::Failed);
@@ -1043,10 +1214,31 @@ impl FlowRunner {
                 break;
             }
 
-            if let Some(joined) = join_set.join_next().await {
-                let task_res = joined.map_err(|err| {
-                    FlowError::new(ErrorKind::Runtime(format!("step task panicked: {err}")))
-                })?;
+            if let Some(joined) = join_set.join_next_with_id().await {
+                let task_res = match joined {
+                    Ok((task_id, res)) => {
+                        task_steps.remove(&task_id);
+                        res
+                    }
+                    Err(err) => {
+                        let step_id = task_steps.remove(&err.id()).unwrap_or_default();
+                        tracing::error!(
+                            flow_run_id = %run.id,
+                            step = %step_id,
+                            %err,
+                            "flow step task terminated abnormally"
+                        );
+                        StepTaskResult {
+                            step_id,
+                            invocations: Vec::new(),
+                            outcome: Err(InvocationFailure::new(
+                                FailureClass::Infra,
+                                FailureCode::InternalError,
+                                format!("step task terminated abnormally: {err}"),
+                            )),
+                        }
+                    }
+                };
                 all_invocations.extend(task_res.invocations);
                 match task_res.outcome {
                     Ok((output, artifacts)) => {
@@ -1106,7 +1298,9 @@ impl FlowRunner {
                 .await;
         }
 
-        if let Some(fail) = first_failure {
+        // A run made terminal concurrently (for example superseded in SQLite) keeps that status;
+        // the record re-read below reflects whichever transition won.
+        let final_update = if let Some(fail) = first_failure {
             self.state
                 .update_flow_run_status(
                     &run.id,
@@ -1116,7 +1310,7 @@ impl FlowRunner {
                     Some(fail.failure_code),
                     Some(fail.detail),
                 )
-                .await?;
+                .await
         } else if waiting_approval {
             self.state
                 .update_flow_run_status(
@@ -1127,7 +1321,7 @@ impl FlowRunner {
                     None,
                     None,
                 )
-                .await?;
+                .await
         } else {
             let final_output = collect_final_flow_output(flow, &states);
             self.state
@@ -1139,8 +1333,9 @@ impl FlowRunner {
                     None,
                     None,
                 )
-                .await?;
-        }
+                .await
+        };
+        allow_terminal_conflict(final_update)?;
 
         let final_run = self
             .state
@@ -1183,16 +1378,18 @@ impl FlowRunner {
             .as_ref()
             .is_some_and(|r| r.status != FlowRunStatus::Cancelled)
         {
-            self.state
-                .update_flow_run_status(
-                    run_id,
-                    FlowRunStatus::Cancelled,
-                    None,
-                    Some(FailureClass::Cancelled),
-                    Some(reason.failure_code()),
-                    Some(reason.message().to_owned()),
-                )
-                .await?;
+            allow_terminal_conflict(
+                self.state
+                    .update_flow_run_status(
+                        run_id,
+                        FlowRunStatus::Cancelled,
+                        None,
+                        Some(FailureClass::Cancelled),
+                        Some(reason.failure_code()),
+                        Some(reason.message().to_owned()),
+                    )
+                    .await,
+            )?;
         }
 
         let final_run = self
@@ -1353,6 +1550,16 @@ impl FlowRunner {
         let mut ws_env = Vec::new();
         let req = match ws_spec.source {
             WorkspaceSource::LocalPath => {
+                if !self.allow_local_path_workspaces {
+                    return Err(InvocationFailure::new(
+                        FailureClass::Policy,
+                        FailureCode::WorkspacePrepFailed,
+                        format!(
+                            "step '{}' uses a local_path workspace, which is only permitted in `micro-agents dev`",
+                            step.id
+                        ),
+                    ));
+                }
                 let raw_path = ws_spec.path.as_deref().ok_or_else(|| {
                     InvocationFailure::new(
                         FailureClass::Connector,
@@ -1544,7 +1751,7 @@ impl FlowRunner {
 
         let mut invocations = Vec::new();
 
-        for attempt in 1..=(1 + max_retries) {
+        for attempt in 1..=max_retries.saturating_add(1) {
             if step_cancel.is_cancelled() {
                 let code = resolve_cancel_code(&run_cancel, &cancel_reason);
                 return StepTaskResult {
@@ -1634,6 +1841,26 @@ impl FlowRunner {
         unreachable!("retry loop always returns on final attempt")
     }
 
+    /// Records `fail` on `inv` and ends the attempt before any Sandbox was started.
+    async fn fail_attempt_before_sandbox(
+        &self,
+        mut inv: InvocationRecord,
+        fail: InvocationFailure,
+    ) -> AttemptOutcome {
+        inv.status = InvocationStatus::Failed;
+        inv.failure_class = Some(fail.failure_class);
+        inv.failure_code = Some(fail.failure_code);
+        inv.error_message = Some(fail.detail.clone());
+        inv.finished_at = Some(Utc::now());
+        if let Err(err) = self.state.upsert_invocation(inv.clone()).await {
+            tracing::warn!(%err, invocation_id = %inv.id, "failed persisting failed invocation");
+        }
+        AttemptOutcome::Failed {
+            inv: Some(inv),
+            fail,
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates Invocation persistence, CredentialProxy, ConsultationRouter CallerContext, Sandbox run, and Observability recording"
@@ -1716,13 +1943,25 @@ impl FlowRunner {
                 Ok(plan) => {
                     extra_env.extend(plan.sentinel_env);
                     for secret_name in &plan.bound_secret_names {
-                        if let Ok(Some(bytes)) = secrets.get_secret(secret_name).await {
-                            audit.register_redacted_secret(bytes.expose_bytes());
-                            if let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
-                                && !text.is_empty()
-                            {
-                                raw_secrets_to_redact.push(text.to_owned());
+                        // A secret that cannot be read cannot be registered for redaction,
+                        // so the attempt stops before the Sandbox could print it.
+                        let bytes = match secrets.get_secret(secret_name).await {
+                            Ok(Some(bytes)) => bytes,
+                            Ok(None) => continue,
+                            Err(err) => {
+                                let fail = InvocationFailure::new(
+                                    FailureClass::Infra,
+                                    FailureCode::InternalError,
+                                    format!("failed reading bound secret '{secret_name}': {err}"),
+                                );
+                                return self.fail_attempt_before_sandbox(inv, fail).await;
                             }
+                        };
+                        audit.register_redacted_secret(bytes.expose_bytes());
+                        if let Ok(text) = std::str::from_utf8(bytes.expose_bytes())
+                            && !text.is_empty()
+                        {
+                            raw_secrets_to_redact.push(text.to_owned());
                         }
                     }
                     let dialer: Arc<dyn Dialer> = self
@@ -1751,16 +1990,7 @@ impl FlowRunner {
                                 FailureCode::InternalError,
                                 format!("failed initializing CredentialProxy: {err}"),
                             );
-                            inv.status = InvocationStatus::Failed;
-                            inv.failure_class = Some(fail.failure_class);
-                            inv.failure_code = Some(fail.failure_code);
-                            inv.error_message = Some(fail.detail.clone());
-                            inv.finished_at = Some(Utc::now());
-                            let _ = self.state.upsert_invocation(inv.clone()).await;
-                            return AttemptOutcome::Failed {
-                                inv: Some(inv),
-                                fail,
-                            };
+                            return self.fail_attempt_before_sandbox(inv, fail).await;
                         }
                     }
                 }
@@ -1770,16 +2000,7 @@ impl FlowRunner {
                         FailureCode::InternalError,
                         format!("invalid egress policy for step '{}': {err}", task.step_id),
                     );
-                    inv.status = InvocationStatus::Failed;
-                    inv.failure_class = Some(fail.failure_class);
-                    inv.failure_code = Some(fail.failure_code);
-                    inv.error_message = Some(fail.detail.clone());
-                    inv.finished_at = Some(Utc::now());
-                    let _ = self.state.upsert_invocation(inv.clone()).await;
-                    return AttemptOutcome::Failed {
-                        inv: Some(inv),
-                        fail,
-                    };
+                    return self.fail_attempt_before_sandbox(inv, fail).await;
                 }
             }
         }
@@ -1791,7 +2012,7 @@ impl FlowRunner {
             agent_name: task.agent.name.clone(),
             call_chain: vec![task.agent.name.clone()],
             depth: 0,
-            deadline: Instant::now() + task.agent.timeout,
+            deadline: Instant::now() + task.agent.timeout.min(MAX_DEADLINE_OFFSET),
             workspace_lease: task.workspace_lease.clone(),
             workspace_block_path: task
                 .workspace_lease
@@ -2439,4 +2660,54 @@ fn collect_final_flow_output(
         obj.insert(id.to_owned(), out.clone());
     }
     Some(Value::Object(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn group_lock_entry_is_pruned_after_the_last_holder_and_waiter_leave() {
+        let coordinator = Arc::new(ConcurrencyCoordinator::default());
+
+        let (holder_lease, holder_lock) = coordinator.group_lock("flow:key");
+        let guard = holder_lock.lock_owned().await;
+        let (waiter_lease, waiter_lock) = coordinator.group_lock("flow:key");
+
+        drop((guard, holder_lease));
+        assert_eq!(
+            coordinator.group_locks.len(),
+            1,
+            "a waiting run still needs the lock"
+        );
+
+        let waiter_guard = waiter_lock.lock_owned().await;
+        drop((waiter_guard, waiter_lease));
+        assert!(coordinator.group_locks.is_empty());
+    }
+
+    #[test]
+    fn active_sandboxes_view_shares_the_live_registry() {
+        let registry: Arc<DashMap<SandboxId, ActiveSandboxHandle>> = Arc::new(DashMap::new());
+        let view = ActiveSandboxes(Arc::clone(&registry));
+        assert!(view.is_empty());
+
+        let sandbox_id = SandboxId::new();
+        registry.insert(
+            sandbox_id.clone(),
+            ActiveSandboxHandle {
+                sandbox_id: sandbox_id.clone(),
+                invocation_id: InvocationId::new(),
+                agent_name: "reviewer".to_owned(),
+                flow_name: "pr-review".to_owned(),
+                pid: None,
+                proxy: None,
+            },
+        );
+
+        let cloned = view.clone();
+        assert_eq!(cloned.len(), 1);
+        assert!(cloned.contains(&sandbox_id));
+        assert_eq!(cloned.ids(), BTreeSet::from([sandbox_id]));
+    }
 }

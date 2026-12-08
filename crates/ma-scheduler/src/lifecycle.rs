@@ -3,7 +3,7 @@
 
 use std::fmt::{self, Debug, Formatter};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,17 +33,53 @@ use tokio_util::sync::CancellationToken;
 
 use crate::budget::ResourceRequest;
 use crate::error::SchedulerError;
+use crate::redact::SentinelCarry;
 
+/// Largest accepted `/run/output.json` (`1 MiB`): structured agent output, not bulk data, and
+/// it is parsed and schema-validated in memory.
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+/// Most Artifact files harvested per Invocation, matching the guest supervisor's harvest cap.
 const MAX_HARVEST_ARTIFACT_FILES: u32 = 100;
+/// Aggregate harvested Artifact bytes per Invocation (`100 MiB`), matching the guest cap.
 const MAX_HARVEST_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest single harvested Artifact (`50 MiB`), matching the guest supervisor's per-file cap.
 const MAX_SINGLE_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
+/// Guest deadline for best-effort diagnostic harvests after a cancel or failed exit (`5s`).
 const PARTIAL_HARVEST_DEADLINE_MS: u64 = 5_000;
+/// Guest deadline for the full post-exit harvest (`15s`), enough for the Artifact quota at
+/// vsock throughput.
 const DEFAULT_HARVEST_DEADLINE_MS: u64 = 15_000;
+/// Extra host-side wait past the guest harvest deadline for the final frames and `Harvested` ack.
+const HARVEST_ACK_GRACE: Duration = Duration::from_secs(2);
+/// UID the agent runs as inside the guest; the rootfs images create their agent user with it.
 const DEFAULT_AGENT_UID: u32 = 1000;
+/// GID the agent runs as inside the guest, paired with [`DEFAULT_AGENT_UID`].
 const DEFAULT_AGENT_GID: u32 = 1000;
+/// Log tail (`32 KiB`) kept in a Diagnostic Bundle: enough context without bloating the record.
 const MAX_DIAG_LOG_TAIL_BYTES: usize = 32 * 1024;
+/// VMM console tail (`16 KiB`) kept in a Diagnostic Bundle.
 const MAX_DIAG_CONSOLE_TAIL_BYTES: usize = 16 * 1024;
+/// Time (`250ms`) the Port `5004` drain task gets to reach EOF after the agent stopped.
+const LOG_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// Raw stdout tail (`2 MiB`) retained in memory for `stdout_json` output parsing.
+const MAX_CAPTURED_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+/// Scrubbed combined log tail (`10 MiB`) retained in memory and archived as `logs.txt`.
+const MAX_CAPTURED_LOG_BYTES: usize = 10 * 1024 * 1024;
+/// Marker prepended to the archived log when its head was dropped to stay within the cap.
+const LOG_TRUNCATION_MARKER: &str = "--- [micro-agents: earlier log output truncated] ---\n";
+/// `SIGKILL`, reported when the VMM had to be force-stopped without an exit signal of its own.
+const SIGKILL: i32 = 9;
+/// `SIGTERM`, reported when the host asked the agent to stop.
+const SIGTERM: i32 = 15;
+/// Ceiling (`1 year`) for deadlines whose configured timeout would overflow [`tokio::time::Instant`].
+const MAX_DEADLINE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Returns `now + timeout`, clamped so a huge configured timeout cannot overflow the clock.
+pub(crate) fn deadline_after(timeout: Duration) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + MAX_DEADLINE)
+}
 
 /// Cause of an explicit or daemon-initiated Invocation cancellation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -283,7 +319,12 @@ impl SandboxLifecycle {
     ) -> Result<LifecycleResult, SchedulerError> {
         let now = Utc::now();
         let sandbox_dir = self.deps.sandboxes_dir.join(sandbox_id.as_str());
-        fs::create_dir_all(&sandbox_dir)?;
+        let dir_to_create = sandbox_dir.clone();
+        tokio::task::spawn_blocking(move || fs::create_dir_all(&dir_to_create))
+            .await
+            .map_err(|err| {
+                std::io::Error::other(format!("sandbox directory task failed: {err}"))
+            })??;
 
         let mut inv = InvocationRecord {
             id: req.invocation_id.clone(),
@@ -337,7 +378,7 @@ impl SandboxLifecycle {
             Err(err) => {
                 inv.phase_timings.boot_ms = Some(elapsed_ms(boot_start));
                 let teardown_start = Instant::now();
-                cleanup_sandbox_dir(&sandbox_dir);
+                cleanup_sandbox_dir(sandbox_dir.clone()).await;
                 inv.phase_timings.teardown_ms = Some(elapsed_ms(teardown_start));
 
                 let fail = FailureInfo {
@@ -367,8 +408,15 @@ impl SandboxLifecycle {
         let teardown_start = Instant::now();
         let vmm_exit = handle.stop(self.deps.vmm_config.teardown_grace).await.ok();
         let probe_snap = self.deps.probe.sandbox_snapshot(&sandbox_id, handle.pid());
-        let _ = handle.destroy().await;
-        cleanup_sandbox_dir(&sandbox_dir);
+        if let Err(err) = handle.destroy().await {
+            tracing::warn!(
+                name: "lifecycle.teardown.destroy_failed",
+                sandbox_id = %sandbox_id,
+                error = %err,
+                "failed destroying sandbox during teardown"
+            );
+        }
+        cleanup_sandbox_dir(sandbox_dir.clone()).await;
         let teardown_elapsed = elapsed_ms(teardown_start);
         inv.phase_timings.teardown_ms = Some(
             inv.phase_timings
@@ -403,7 +451,7 @@ impl SandboxLifecycle {
                     failure_class: FailureClass::Resource,
                     failure_code: FailureCode::OomKilled,
                     exit_code: vmm_exit.as_ref().and_then(|e| e.exit_code),
-                    signal: vmm_exit.as_ref().and_then(|e| e.signal).or(Some(9)),
+                    signal: vmm_exit.as_ref().and_then(|e| e.signal).or(Some(SIGKILL)),
                     oom_killed: true,
                     cgroup_memory_peak_bytes: peak_mem,
                     log_tail: String::new(),
@@ -421,7 +469,7 @@ impl SandboxLifecycle {
                     fail.failure_class = FailureClass::Resource;
                     fail.failure_code = FailureCode::OomKilled;
                     fail.oom_killed = true;
-                    fail.signal = vmm_exit.as_ref().and_then(|e| e.signal).or(Some(9));
+                    fail.signal = vmm_exit.as_ref().and_then(|e| e.signal).or(Some(SIGKILL));
                     fail.vmm_boot_fault = false;
                     fail.infra_retryable = false;
                     "sandbox terminated by cgroup OOM killer".clone_into(&mut fail.detail);
@@ -581,6 +629,7 @@ impl SandboxLifecycle {
                         false,
                         true,
                         PARTIAL_HARVEST_DEADLINE_MS,
+                        None,
                     )
                     .await
                     {
@@ -607,7 +656,7 @@ impl SandboxLifecycle {
                         failure_class: FailureClass::Resource,
                         failure_code: FailureCode::ExecutionTimeout,
                         exit_code: None,
-                        signal: Some(15),
+                        signal: Some(SIGTERM),
                         oom_killed: false,
                         cgroup_memory_peak_bytes: None,
                         log_tail: logs.scrubbed_combined,
@@ -657,6 +706,7 @@ impl SandboxLifecycle {
                         false,
                         true,
                         PARTIAL_HARVEST_DEADLINE_MS,
+                        None,
                     )
                     .await
                     {
@@ -704,6 +754,7 @@ impl SandboxLifecycle {
                     include_output,
                     false,
                     DEFAULT_HARVEST_DEADLINE_MS,
+                    Some(cancel),
                 )
                 .await
                 {
@@ -837,13 +888,14 @@ impl SandboxLifecycle {
             }
         };
 
-        let log_task = tokio::spawn(drain_port_5004_logs(logs_stream));
+        let log_sink = Arc::new(Mutex::new(LogSink::default()));
+        let log_task = tokio::spawn(drain_port_5004_logs(logs_stream, Arc::clone(&log_sink)));
 
-        let exec_deadline = tokio::time::Instant::now() + req.execution_timeout;
+        let exec_deadline = deadline_after(req.execution_timeout);
         let hb_timeout = self.deps.vmm_config.heartbeat_timeout;
 
         let wait_result = loop {
-            let hb_deadline = tokio::time::Instant::now() + hb_timeout;
+            let hb_deadline = deadline_after(hb_timeout);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
@@ -881,10 +933,7 @@ impl SandboxLifecycle {
             }
         };
 
-        let logs = match tokio::time::timeout(Duration::from_millis(250), log_task).await {
-            Ok(Ok(captured)) => captured,
-            _ => CapturedLogs::default(),
-        };
+        let logs = collect_logs(log_task, &log_sink, &req.invocation_id).await;
 
         match wait_result {
             WaitOutcome::Exited { exit_code, signal } => ExecOutcome::Exited {
@@ -1047,7 +1096,7 @@ impl FailureInfo {
             failure_class,
             failure_code,
             exit_code: None,
-            signal: Some(15),
+            signal: Some(SIGTERM),
             oom_killed: false,
             cgroup_memory_peak_bytes: None,
             log_tail,
@@ -1098,7 +1147,7 @@ async fn send_cancel_and_wait_grace(ctrl: &mut Box<dyn AsyncStream>, grace: Dura
         return false;
     }
 
-    let deadline = tokio::time::Instant::now() + grace;
+    let deadline = deadline_after(grace);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1334,34 +1383,113 @@ async fn stage_run_files(
     Ok(())
 }
 
-async fn drain_port_5004_logs(mut stream: Box<dyn AsyncStream>) -> CapturedLogs {
-    let mut raw_stdout = String::new();
-    let mut scrubbed_combined = String::new();
-    while let Ok(frame) =
-        read_frame_limited_async::<_, LogFrame>(&mut stream, MAX_LOG_FRAME_LEN).await
+/// Gives the drain task [`LOG_DRAIN_GRACE`] to reach EOF, aborts it otherwise, and returns
+/// everything captured so far.
+async fn collect_logs(
+    log_task: tokio::task::JoinHandle<()>,
+    sink: &Mutex<LogSink>,
+    invocation_id: &InvocationId,
+) -> CapturedLogs {
+    let abort = log_task.abort_handle();
+    if tokio::time::timeout(LOG_DRAIN_GRACE, log_task)
+        .await
+        .is_err()
     {
-        let text = String::from_utf8_lossy(&frame.data);
-        if frame.stream == LogStreamKind::Stdout {
-            raw_stdout.push_str(&text);
-        }
-        scrubbed_combined.push_str(&scrub_sentinel_tokens(&text));
+        abort.abort();
+        tracing::warn!(
+            name: "lifecycle.logs.drain_timeout",
+            invocation_id = %invocation_id,
+            "Port 5004 log stream still open after the agent stopped; keeping logs read so far"
+        );
     }
-    CapturedLogs {
-        raw_stdout,
-        scrubbed_combined,
+    std::mem::take(&mut *sink.lock()).into_captured()
+}
+
+/// Bounded in-memory capture of one Sandbox's Port `5004` output, shared with the drain task.
+#[derive(Debug, Default)]
+struct LogSink {
+    raw_stdout: Vec<u8>,
+    scrubbed_combined: String,
+    combined_truncated: bool,
+}
+
+impl LogSink {
+    fn push_stdout(&mut self, bytes: &[u8]) {
+        self.raw_stdout.extend_from_slice(bytes);
+        let excess = self
+            .raw_stdout
+            .len()
+            .saturating_sub(MAX_CAPTURED_STDOUT_BYTES);
+        if excess > MAX_CAPTURED_STDOUT_BYTES / 2 {
+            self.raw_stdout.drain(..excess);
+        }
+    }
+
+    fn push_scrubbed(&mut self, text: &str) {
+        self.scrubbed_combined.push_str(text);
+        let excess = self
+            .scrubbed_combined
+            .len()
+            .saturating_sub(MAX_CAPTURED_LOG_BYTES);
+        if excess > MAX_CAPTURED_LOG_BYTES / 2 {
+            let mut cut = excess;
+            while !self.scrubbed_combined.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.scrubbed_combined.drain(..cut);
+            self.combined_truncated = true;
+        }
+    }
+
+    fn into_captured(self) -> CapturedLogs {
+        let stdout_start = self
+            .raw_stdout
+            .len()
+            .saturating_sub(MAX_CAPTURED_STDOUT_BYTES);
+        let mut scrubbed_combined = self.scrubbed_combined;
+        let mut truncated = self.combined_truncated;
+        if scrubbed_combined.len() > MAX_CAPTURED_LOG_BYTES {
+            scrubbed_combined = truncate_tail_utf8(&scrubbed_combined, MAX_CAPTURED_LOG_BYTES);
+            truncated = true;
+        }
+        if truncated {
+            scrubbed_combined.insert_str(0, LOG_TRUNCATION_MARKER);
+        }
+        CapturedLogs {
+            raw_stdout: String::from_utf8_lossy(&self.raw_stdout[stdout_start..]).into_owned(),
+            scrubbed_combined,
+        }
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential Port 5005 harvest with wire quota enforcement and SHA-256 verification"
-)]
+async fn drain_port_5004_logs(mut stream: Box<dyn AsyncStream>, sink: Arc<Mutex<LogSink>>) {
+    let mut stdout_carry = SentinelCarry::default();
+    let mut stderr_carry = SentinelCarry::default();
+    while let Ok(frame) =
+        read_frame_limited_async::<_, LogFrame>(&mut stream, MAX_LOG_FRAME_LEN).await
+    {
+        let scrubbed = match frame.stream {
+            LogStreamKind::Stdout => stdout_carry.push(&frame.data),
+            LogStreamKind::Stderr => stderr_carry.push(&frame.data),
+        };
+        let mut guard = sink.lock();
+        if frame.stream == LogStreamKind::Stdout {
+            guard.push_stdout(&frame.data);
+        }
+        guard.push_scrubbed(&scrubbed);
+    }
+    let mut guard = sink.lock();
+    guard.push_scrubbed(&stdout_carry.finish());
+    guard.push_scrubbed(&stderr_carry.finish());
+}
+
 async fn harvest_run_files(
     handle: &dyn SandboxHandle,
     ctrl: &mut Box<dyn AsyncStream>,
     include_output: bool,
     partial: bool,
     deadline_ms: u64,
+    cancel: Option<&CancelSignal>,
 ) -> Result<HarvestedFiles, FailureInfo> {
     write_frame_limited_async(
         &mut *ctrl,
@@ -1395,18 +1523,54 @@ async fn harvest_run_files(
         infra_retryable: true,
     })?;
 
+    let budget = Duration::from_millis(deadline_ms).saturating_add(HARVEST_ACK_GRACE);
+    let receive = tokio::time::timeout(budget, receive_harvest(&mut stream, ctrl, include_output));
+    let received = match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let reason = cancel.reason().unwrap_or(CancelReason::UserCancelled);
+                return Err(FailureInfo::from_cancel(reason, String::new()));
+            }
+            res = receive => res,
+        },
+        None => receive.await,
+    };
+    received.map_err(|_elapsed| {
+        FailureInfo::internal(format!(
+            "Port 5005 harvest did not finish within {}ms",
+            budget.as_millis()
+        ))
+    })?
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential Port 5005 frame validation with wire quota enforcement and SHA-256 verification"
+)]
+async fn receive_harvest(
+    stream: &mut Box<dyn AsyncStream>,
+    ctrl: &mut Box<dyn AsyncStream>,
+    include_output: bool,
+) -> Result<HarvestedFiles, FailureInfo> {
     let mut output_json: Option<Vec<u8>> = None;
     let mut artifacts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut current_path: Option<String> = None;
+    let mut current_declared: u64 = 0;
     let mut current_buf: Vec<u8> = Vec::new();
     let mut artifact_bytes_total: u64 = 0;
 
     loop {
-        let msg: TransferMsg = read_frame_limited_async(&mut stream, MAX_TRANSFER_FRAME_LEN)
+        let msg: TransferMsg = read_frame_limited_async(&mut *stream, MAX_TRANSFER_FRAME_LEN)
             .await
             .map_err(|err| exec_proto_err("Harvest frame", &err))?;
         match msg {
             TransferMsg::HarvestFileStart { path, size_bytes } => {
+                if let Some(open) = &current_path {
+                    return Err(FailureInfo::internal(format!(
+                        "harvest started '{path}' while '{open}' was still open"
+                    )));
+                }
                 validate_relative_wire_path(&path).map_err(|err| quota_failure(err.to_string()))?;
                 if path == "output.json" {
                     if size_bytes > MAX_OUTPUT_BYTES {
@@ -1434,30 +1598,53 @@ async fn harvest_run_files(
                     }
                 }
                 current_path = Some(path);
+                current_declared = size_bytes;
                 current_buf.clear();
             }
             TransferMsg::Chunk { data } => {
+                let Some(path) = current_path.as_deref() else {
+                    return Err(FailureInfo::internal(
+                        "harvest Chunk frame without an open file",
+                    ));
+                };
+                let received =
+                    u64::try_from(current_buf.len().saturating_add(data.len())).unwrap_or(u64::MAX);
+                if received > current_declared {
+                    return Err(quota_failure(format!(
+                        "harvested '{path}' exceeded its declared size {current_declared}"
+                    )));
+                }
                 current_buf.extend_from_slice(&data);
             }
             TransferMsg::FileEnd { sha256 } => {
-                if let Some(path) = current_path.take() {
-                    let actual_sha = hex::encode(Sha256::digest(&current_buf));
-                    if actual_sha != sha256 {
-                        return Err(FailureInfo::internal(format!(
-                            "harvest SHA-256 mismatch for '{path}'"
-                        )));
+                let Some(path) = current_path.take() else {
+                    return Err(FailureInfo::internal(
+                        "harvest FileEnd frame without an open file",
+                    ));
+                };
+                let actual_sha = hex::encode(Sha256::digest(&current_buf));
+                if actual_sha != sha256 {
+                    return Err(FailureInfo::internal(format!(
+                        "harvest SHA-256 mismatch for '{path}'"
+                    )));
+                }
+                let bytes = std::mem::take(&mut current_buf);
+                if path == "output.json" {
+                    if include_output {
+                        output_json = Some(bytes);
                     }
-                    let bytes = std::mem::take(&mut current_buf);
-                    if path == "output.json" {
-                        if include_output {
-                            output_json = Some(bytes);
-                        }
-                    } else {
-                        artifacts.push((path, bytes));
-                    }
+                } else {
+                    artifacts.push((path, bytes));
                 }
             }
-            TransferMsg::TransferDone { .. } => break,
+            TransferMsg::TransferDone { .. } => {
+                if let Some(open) = current_path {
+                    return Err(FailureInfo::internal(format!(
+                        "harvest finished while '{open}' was still open"
+                    )));
+                }
+                break;
+            }
             TransferMsg::HarvestError { path, message } => {
                 let target = path.as_deref().unwrap_or("<unknown>");
                 return Err(quota_failure(format!(
@@ -1607,16 +1794,28 @@ fn exec_proto_err(stage: &str, err: &impl std::fmt::Display) -> FailureInfo {
     }
 }
 
-fn cleanup_sandbox_dir(sandbox_dir: &Path) {
-    if sandbox_dir.exists()
-        && let Err(err) = fs::remove_dir_all(sandbox_dir)
-    {
-        tracing::warn!(
-            path = %sandbox_dir.display(),
-            error = %err,
-            "failed removing ephemeral sandbox directory during teardown"
-        );
-    }
+/// Unlinks an ephemeral sandbox directory off the async runtime, logging any failure.
+async fn cleanup_sandbox_dir(sandbox_dir: PathBuf) {
+    let shown = sandbox_dir.display().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        if sandbox_dir.exists() {
+            fs::remove_dir_all(&sandbox_dir)
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    let err = match res {
+        Ok(Ok(())) => return,
+        Ok(Err(err)) => err.to_string(),
+        Err(join_err) => join_err.to_string(),
+    };
+    tracing::warn!(
+        name: "lifecycle.teardown.cleanup_failed",
+        path = %shown,
+        error = %err,
+        "failed removing ephemeral sandbox directory during teardown"
+    );
 }
 
 fn guess_content_type(path: &str) -> &'static str {
@@ -1637,4 +1836,117 @@ fn truncate_tail_utf8(input: &str, max_bytes: usize) -> String {
         start += 1;
     }
     input[start..].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run_harvest(frames: Vec<TransferMsg>) -> Result<HarvestedFiles, FailureInfo> {
+        let (mut guest_tx, host_rx) = tokio::io::duplex(64 * 1024);
+        let (_ctrl_guest, ctrl_host) = tokio::io::duplex(1024);
+        for frame in &frames {
+            write_frame_limited_async(&mut guest_tx, frame, MAX_TRANSFER_FRAME_LEN)
+                .await
+                .expect("test frame fits the transfer limit");
+        }
+        let mut stream: Box<dyn AsyncStream> = Box::new(host_rx);
+        let mut ctrl: Box<dyn AsyncStream> = Box::new(ctrl_host);
+        receive_harvest(&mut stream, &mut ctrl, true).await
+    }
+
+    fn sha(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_chunk_without_open_file() {
+        let err = run_harvest(vec![TransferMsg::Chunk {
+            data: b"orphan".to_vec(),
+        }])
+        .await
+        .err()
+        .expect("orphan chunk is rejected");
+        assert!(
+            err.detail.contains("without an open file"),
+            "{}",
+            err.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_file_end_without_open_file() {
+        let err = run_harvest(vec![TransferMsg::FileEnd { sha256: sha(b"") }])
+            .await
+            .err()
+            .expect("orphan FileEnd is rejected");
+        assert!(
+            err.detail.contains("without an open file"),
+            "{}",
+            err.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_chunks_beyond_declared_size() {
+        let err = run_harvest(vec![
+            TransferMsg::HarvestFileStart {
+                path: "notes.txt".to_owned(),
+                size_bytes: 4,
+            },
+            TransferMsg::Chunk {
+                data: b"too many bytes".to_vec(),
+            },
+        ])
+        .await
+        .err()
+        .expect("oversized file is rejected");
+        assert_eq!(err.failure_code, FailureCode::ArtifactQuotaExceeded);
+    }
+
+    #[tokio::test]
+    async fn harvest_rejects_nested_file_start() {
+        let err = run_harvest(vec![
+            TransferMsg::HarvestFileStart {
+                path: "a.txt".to_owned(),
+                size_bytes: 1,
+            },
+            TransferMsg::HarvestFileStart {
+                path: "b.txt".to_owned(),
+                size_bytes: 1,
+            },
+        ])
+        .await
+        .err()
+        .expect("nested file start is rejected");
+        assert!(err.detail.contains("still open"), "{}", err.detail);
+    }
+
+    #[test]
+    fn log_sink_keeps_bounded_tail_and_marks_truncation() {
+        let mut sink = LogSink::default();
+        let line = "x".repeat(1024 * 1024);
+        for _ in 0..24 {
+            sink.push_scrubbed(&line);
+            sink.push_stdout(line.as_bytes());
+        }
+        assert!(sink.scrubbed_combined.len() <= MAX_CAPTURED_LOG_BYTES * 3 / 2 + line.len());
+        let captured = sink.into_captured();
+        assert!(
+            captured
+                .scrubbed_combined
+                .starts_with(LOG_TRUNCATION_MARKER)
+        );
+        assert!(
+            captured.scrubbed_combined.len()
+                <= MAX_CAPTURED_LOG_BYTES + LOG_TRUNCATION_MARKER.len()
+        );
+        assert_eq!(captured.raw_stdout.len(), MAX_CAPTURED_STDOUT_BYTES);
+    }
+
+    #[test]
+    fn deadline_after_saturates_instead_of_overflowing() {
+        let deadline = deadline_after(Duration::MAX);
+        assert!(deadline > tokio::time::Instant::now());
+    }
 }

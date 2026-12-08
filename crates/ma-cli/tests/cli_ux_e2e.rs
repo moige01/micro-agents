@@ -270,6 +270,11 @@ async fn cli_context_json_no_color_and_semantic_exit_codes_over_uds_and_authenti
     .unwrap();
     let op_addr = daemon.operator_http_addr().unwrap();
     let sock_path = daemon.sock_path().to_path_buf();
+    // An OS-assigned port that is released again, so nothing listens on it.
+    let dead_addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
 
     let cli_toml_path = tmp.path().join("cli.toml");
     fs::write(
@@ -294,7 +299,7 @@ url = "http://{op_addr}"
 token = "valid-ro-token"
 
 [contexts.remote-dead]
-url = "http://127.0.0.1:1"
+url = "http://{dead_addr}"
 "#,
             sock_path.display().to_string(),
         ),

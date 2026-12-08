@@ -876,7 +876,7 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
     let args = DevArgs {
         manifests: manifests_dir.clone(),
         http_bind: "127.0.0.1:0".to_owned(),
-        backend: "fake".to_owned(),
+        backend: ma_cli::cli::daemon::BackendKind::Fake,
         debounce_ms: 50,
         verbose: 0,
         log_file: None,
@@ -966,12 +966,21 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
     );
 
     // Live `notify` file watch: invalid YAML edit keeps `updated_digest` active!
+    let reloads_before = handle.reloader().reload_count();
     fs::write(
         manifests_dir.join("agents").join("reviewer.yaml"),
         "schema_version: v1\nbroken: [yaml\n",
     )
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait until the watcher actually attempted a reload of the broken file.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while handle.reloader().reload_count() == reloads_before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "file watcher never attempted a reload after the invalid YAML edit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let status_after_bad: Value = http
         .get(format!("http://{addr}/api/v1/status"))
         .bearer_auth(&token)
@@ -1033,15 +1042,21 @@ async fn dev_runtime_serves_authenticated_loopback_http_watches_manifests_and_cl
         "body: {}",
         run_resp.text().await.unwrap()
     );
-    let ephemeral_dir = runtime_dir.join("workspaces").join("ephemeral");
-    let remaining_ephemeral: Vec<_> = if ephemeral_dir.exists() {
-        fs::read_dir(&ephemeral_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // `<workspaces>/ephemeral/<flow_run_id>/<snapshot>.ext4`: derive the root from a real snapshot.
+    let ephemeral_dir = staged_img_path
+        .parent()
+        .and_then(Path::parent)
+        .expect("ephemeral snapshot root")
+        .to_path_buf();
+    assert!(
+        ephemeral_dir.is_dir(),
+        "ephemeral root {} must exist",
+        ephemeral_dir.display()
+    );
+    let remaining_ephemeral: Vec<_> = fs::read_dir(&ephemeral_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .collect();
     assert!(
         remaining_ephemeral.is_empty(),
         "all ephemeral local_path snapshots must be cleaned up on Flow Run completion, found: {remaining_ephemeral:?}"
@@ -1110,7 +1125,7 @@ async fn dev_rejects_unusable_manifest_directories_before_starting_runtime() {
     let args = DevArgs {
         manifests: workspace_like.clone(),
         http_bind: "127.0.0.1:0".to_owned(),
-        backend: "fake".to_owned(),
+        backend: ma_cli::cli::daemon::BackendKind::Fake,
         debounce_ms: 50,
         verbose: 0,
         log_file: None,
@@ -1253,7 +1268,7 @@ async fn dev_runtime_watcher_does_not_reload_on_idle_or_manifest_reads() {
     let args = DevArgs {
         manifests: manifests_dir.clone(),
         http_bind: "127.0.0.1:0".to_owned(),
-        backend: "fake".to_owned(),
+        backend: ma_cli::cli::daemon::BackendKind::Fake,
         debounce_ms: 40,
         verbose: 0,
         log_file: None,

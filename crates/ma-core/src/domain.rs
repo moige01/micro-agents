@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::ids::{
@@ -489,9 +490,18 @@ pub struct ActionListFilter {
     pub limit: usize,
 }
 
-/// Raw sensitive secret bytes zeroized on drop and always redacted in [`Debug`].
-#[derive(Clone, PartialEq, Eq)]
+/// Raw sensitive secret bytes zeroized on drop, redacted in [`Debug`], and compared in
+/// constant time.
+#[derive(Clone)]
 pub struct SecretBytes(Zeroizing<Vec<u8>>);
+
+impl PartialEq for SecretBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+}
+
+impl Eq for SecretBytes {}
 
 impl SecretBytes {
     /// Wraps raw secret bytes in a zeroizing, debug-redacted container.
@@ -545,7 +555,8 @@ pub fn find_sentinel_tokens(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Recursively scrubs `ma_sec_*` Sentinel Tokens from all string values inside a JSON tree.
+/// Recursively scrubs `ma_sec_*` Sentinel Tokens from all string values and object keys inside
+/// a JSON tree.
 pub fn scrub_sentinel_tokens_in_json(value: &mut Value) {
     match value {
         Value::String(s) => {
@@ -559,6 +570,18 @@ pub fn scrub_sentinel_tokens_in_json(value: &mut Value) {
             }
         }
         Value::Object(map) => {
+            if map.keys().any(|k| contains_sentinel_token(k)) {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(k, v)| {
+                        if contains_sentinel_token(&k) {
+                            (scrub_sentinel_tokens(&k), v)
+                        } else {
+                            (k, v)
+                        }
+                    })
+                    .collect();
+            }
             for val in map.values_mut() {
                 scrub_sentinel_tokens_in_json(val);
             }

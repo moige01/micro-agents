@@ -239,14 +239,19 @@ async fn coalesces_concurrent_pulls_of_same_digest_and_limits_distinct_concurren
     let (l3_digest, l3_bytes) = build_gzip_layer(&[("app/v3.txt", b"v3")]);
     let (m3_digest, m3_bytes) = make_manifest(&[(&l3_digest, l3_bytes.len())]);
 
+    let (l4_digest, l4_bytes) = build_gzip_layer(&[("app/v4.txt", b"v4")]);
+    let (m4_digest, m4_bytes) = make_manifest(&[(&l4_digest, l4_bytes.len())]);
+
     let mut manifests = BTreeMap::new();
     manifests.insert(m1_digest.clone(), m1_bytes);
     manifests.insert(m2_digest.clone(), m2_bytes);
     manifests.insert(m3_digest.clone(), m3_bytes);
+    manifests.insert(m4_digest.clone(), m4_bytes);
     let mut blobs = BTreeMap::new();
     blobs.insert(l1_digest, l1_bytes);
     blobs.insert(l2_digest, l2_bytes);
     blobs.insert(l3_digest, l3_bytes);
+    blobs.insert(l4_digest, l4_bytes);
 
     let mut state = MockRegistryState::new(manifests, blobs);
     state.delay = Duration::from_millis(60);
@@ -280,14 +285,21 @@ async fn coalesces_concurrent_pulls_of_same_digest_and_limits_distinct_concurren
     assert_eq!(leaders, 1);
     assert_eq!(followers, 4);
 
-    // 3 distinct images (m2, m3 already uncached) bounded by max_concurrent_image_pulls = 2.
+    // 3 distinct uncached images (m2, m3, m4): each pull issues one registry request at a time,
+    // so without the limit 3 requests would overlap; max_concurrent_image_pulls = 2 caps it at 2.
     state.max_observed_concurrency.store(0, Ordering::SeqCst);
     let ref2 = format!("{addr}/acme/agent@{m2_digest}");
     let ref3 = format!("{addr}/acme/agent@{m3_digest}");
-    let (r2, r3) = tokio::join!(cache.prepare(&ref2), cache.prepare(&ref3));
+    let ref4 = format!("{addr}/acme/agent@{m4_digest}");
+    let (r2, r3, r4) = tokio::join!(
+        cache.prepare(&ref2),
+        cache.prepare(&ref3),
+        cache.prepare(&ref4)
+    );
     let _ = r2.unwrap();
     let _ = r3.unwrap();
-    assert!(state.max_observed_concurrency.load(Ordering::SeqCst) <= 2);
+    let _ = r4.unwrap();
+    assert_eq!(state.max_observed_concurrency.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

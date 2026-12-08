@@ -301,3 +301,56 @@ async fn github_app_profile_mints_rs256_jwt_and_exchanges_installation_token_aga
 
     server.abort();
 }
+
+#[tokio::test]
+async fn github_app_token_exchange_fails_when_github_never_responds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            held.push(stream);
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let provider = Arc::new(
+        EncryptedFileSecretProvider::open_or_create(
+            tmp.path().join("secrets.enc"),
+            MasterKey::generate(),
+        )
+        .unwrap(),
+    );
+    provider
+        .set_secret(
+            "github_app_private_key",
+            SecretBytes::new(TEST_RSA_PKCS8_PEM.as_bytes().to_vec()),
+        )
+        .await
+        .unwrap();
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "github-write".to_owned(),
+        CredentialProfile::GithubApp {
+            app_id: 1,
+            installation_id: 2,
+            private_key_secret: "github_app_private_key".to_owned(),
+            permissions: BTreeMap::new(),
+        },
+    );
+
+    let resolver = CredentialResolver::new(profiles, provider)
+        .with_github_api_base_url(format!("http://{addr}"))
+        .with_github_request_timeout(std::time::Duration::from_millis(200));
+
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        resolver.resolve("github-write"),
+    )
+    .await
+    .expect("token exchange must give up on a hung GitHub endpoint");
+    outcome.expect_err("a timed-out token exchange must fail");
+
+    server.abort();
+}

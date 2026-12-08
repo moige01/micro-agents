@@ -140,16 +140,26 @@ pub trait GuestRuntime: Send + Sync {
     /// Returns [`SupervisorError`] if writing the CA bundle fails.
     fn install_proxy_ca(&self, ca_pem: &[u8]) -> Result<String, SupervisorError>;
 
-    /// Writes a staged `/run/` file onto scratch disk `/dev/vdb` and bind-mounts it read-only
-    /// (`MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC`, `root:<agent_gid> 0440`) when `read_only`.
+    /// Opens the scratch-disk (`/dev/vdb`) backing file that receives staged `/run/<rel_path>`
+    /// bytes while they stream in, so staged inputs never accumulate in guest RAM.
+    ///
+    /// Nothing becomes visible under `/run/` until [`GuestRuntime::commit_staged_file`] runs.
     ///
     /// # Errors
     ///
-    /// Returns [`SupervisorError`] if writing or bind-mounting the staged file fails.
-    fn write_staged_file(
+    /// Returns [`SupervisorError`] if `rel_path` is unsafe or the backing file cannot be created.
+    fn create_staged_file(&self, rel_path: &str) -> Result<Box<dyn Write + Send>, SupervisorError>;
+
+    /// Publishes a fully received and SHA-256-verified staged file at `/run/<rel_path>`, bind-mounted
+    /// read-only (`MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC`, `root:<agent_gid> 0440`) when
+    /// `read_only`, otherwise owned by `agent_uid:agent_gid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SupervisorError`] if moving, chowning, or bind-mounting the staged file fails.
+    fn commit_staged_file(
         &self,
         rel_path: &str,
-        data: &[u8],
         read_only: bool,
         agent_uid: u32,
         agent_gid: u32,
@@ -229,7 +239,7 @@ mod linux_impl {
     use std::fs::{self, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -252,6 +262,10 @@ mod linux_impl {
 
     const STAGE_BACKING_DIR: &str = "/mnt/scratch/run_stage";
     const RUN_BACKING_DIR: &str = "/mnt/scratch/run_root";
+    /// Owner-only mode while a staged file is still streaming in and unverified.
+    const STAGE_PENDING_MODE: u32 = 0o600;
+    /// Mode of a writable staged file: agent read/write, agent group read.
+    const WRITABLE_STAGED_MODE: u32 = 0o640;
     const DEVICE_WAIT_ATTEMPTS: usize = 100;
     const DEVICE_WAIT_DELAY: Duration = Duration::from_millis(5);
 
@@ -299,15 +313,53 @@ mod linux_impl {
             let _ = kill_pgid(self.pgid, libc::SIGKILL);
             let _ = self.child.wait();
 
-            let mut status: libc::c_int = 0;
-            loop {
-                // SAFETY: Reaping any orphaned child processes adopted by PID 1 using `WNOHANG`.
-                let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
-                if pid <= 0 {
-                    break;
-                }
+            if std::process::id() == 1 {
+                // A CLI descendant that called `setsid` left the process group above but is
+                // still alive; as PID 1 every other process in the guest belongs to the run.
+                kill_all_and_reap()
+            } else {
+                reap_exited_children();
+                Ok(())
             }
-            Ok(())
+        }
+    }
+
+    /// SIGKILLs every process except PID 1 and blocks until all of them are reaped.
+    fn kill_all_and_reap() -> Result<(), SupervisorError> {
+        // SAFETY: `kill(-1, SIGKILL)` takes no pointers; from PID 1 it signals every process
+        // except the caller, which is the intent.
+        let rc = unsafe { libc::kill(-1, libc::SIGKILL) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(SupervisorError::from(err));
+            }
+        }
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `status` is a valid, writable `c_int` for the duration of the call.
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, 0) };
+            if pid > 0 {
+                continue;
+            }
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::ECHILD) => return Ok(()),
+                _ => return Err(SupervisorError::from(err)),
+            }
+        }
+    }
+
+    /// Reaps children that have already exited without waiting for the rest.
+    fn reap_exited_children() {
+        let mut status: libc::c_int = 0;
+        loop {
+            // SAFETY: `status` is a valid, writable `c_int` for the duration of the call.
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+            if pid <= 0 {
+                break;
+            }
         }
     }
 
@@ -350,8 +402,16 @@ mod linux_impl {
             fs::create_dir_all(&rootfs_plan.upperdir)?;
             fs::create_dir_all(&rootfs_plan.workdir)?;
 
+            // The agent rootfs image is untrusted input: setuid binaries and device nodes in it
+            // must not grant privileges once the CLI drops to the agent uid.
             let opts = rootfs_plan.mount_options();
-            mount_fs("overlay", MERGED_DIR, "overlay", 0, Some(&opts))?;
+            mount_fs(
+                "overlay",
+                MERGED_DIR,
+                "overlay",
+                libc::MS_NOSUID | libc::MS_NODEV,
+                Some(&opts),
+            )?;
 
             for (source, rel_target, fstype) in [
                 ("proc", "proc", "proc"),
@@ -458,35 +518,46 @@ mod linux_impl {
             Ok(PROXY_CA_GUEST_PATH.to_owned())
         }
 
+        fn create_staged_file(
+            &self,
+            rel_path: &str,
+        ) -> Result<Box<dyn Write + Send>, SupervisorError> {
+            validate_relative_wire_path(rel_path)?;
+            let backing_path = Path::new(STAGE_BACKING_DIR).join(rel_path);
+            if let Some(parent) = backing_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(STAGE_PENDING_MODE)
+                .open(&backing_path)?;
+            Ok(Box::new(file))
+        }
+
         #[expect(
             clippy::similar_names,
             reason = "trait signature pairs POSIX agent_uid and agent_gid"
         )]
-        fn write_staged_file(
+        fn commit_staged_file(
             &self,
             rel_path: &str,
-            data: &[u8],
             read_only: bool,
             agent_uid: u32,
             agent_gid: u32,
         ) -> Result<(), SupervisorError> {
             validate_relative_wire_path(rel_path)?;
-
             let backing_path = Path::new(STAGE_BACKING_DIR).join(rel_path);
-            if let Some(parent) = backing_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&backing_path, data)?;
-
-            let target_path = Path::new(MERGED_DIR).join("run").join(rel_path);
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if !target_path.exists() {
-                fs::write(&target_path, [])?;
-            }
 
             if read_only {
+                let target_path = Path::new(MERGED_DIR).join("run").join(rel_path);
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !target_path.exists() {
+                    fs::write(&target_path, [])?;
+                }
                 chown_path(&backing_path, 0, agent_gid)?;
                 fs::set_permissions(&backing_path, fs::Permissions::from_mode(STAGED_FILE_MODE))?;
                 let src_str = backing_path.to_string_lossy();
@@ -505,9 +576,15 @@ mod linux_impl {
                     None,
                 )?;
             } else {
-                fs::write(&target_path, data)?;
-                chown_path(&target_path, agent_uid, agent_gid)?;
-                fs::set_permissions(&target_path, fs::Permissions::from_mode(0o640))?;
+                // Rename within the scratch filesystem: `MERGED_DIR/run` is a bind mount of
+                // `RUN_BACKING_DIR`, and `rename(2)` across mount points fails with `EXDEV`.
+                let run_path = Path::new(RUN_BACKING_DIR).join(rel_path);
+                if let Some(parent) = run_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&backing_path, &run_path)?;
+                chown_path(&run_path, agent_uid, agent_gid)?;
+                fs::set_permissions(&run_path, fs::Permissions::from_mode(WRITABLE_STAGED_MODE))?;
             }
 
             Ok(())
@@ -588,7 +665,8 @@ mod linux_impl {
             let gid = req.agent_gid;
 
             // SAFETY: Only async-signal-safe syscalls (`setsid`, `chroot`, `chdir`, `setgroups`,
-            // `setgid`, `setuid`) execute in `pre_exec` using pre-allocated `CString` buffers.
+            // `setgid`, `setuid`, `prctl`) execute in `pre_exec` using pre-allocated `CString`
+            // buffers.
             unsafe {
                 cmd.pre_exec(move || {
                     if libc::setsid() < 0 {
@@ -607,6 +685,19 @@ mod linux_impl {
                         return Err(io::Error::last_os_error());
                     }
                     if libc::setuid(uid) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Forbid regaining privileges through setuid/setgid or file capabilities.
+                    let no_new_privs: libc::c_ulong = 1;
+                    let unused: libc::c_ulong = 0;
+                    if libc::prctl(
+                        libc::PR_SET_NO_NEW_PRIVS,
+                        no_new_privs,
+                        unused,
+                        unused,
+                        unused,
+                    ) != 0
+                    {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())
@@ -674,12 +765,15 @@ mod linux_impl {
                     unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
                 }
             }
-            // SAFETY: Issuing `LINUX_REBOOT_CMD_RESTART` from PID 1 triggers Firecracker's
-            // clean i8042 reset controller so the VMM exits with `exit_code = 0`.
-            unsafe {
-                libc::sync();
-                libc::reboot(libc::LINUX_REBOOT_CMD_RESTART)
-            };
+            // SAFETY: `sync` has no preconditions.
+            unsafe { libc::sync() };
+            // SAFETY: `reboot` takes no pointers. `LINUX_REBOOT_CMD_RESTART` from PID 1 triggers
+            // Firecracker's clean i8042 reset controller so the VMM exits with `exit_code = 0`;
+            // on success the call does not return.
+            let rc = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_RESTART) };
+            if rc != 0 {
+                return Err(SupervisorError::from(io::Error::last_os_error()));
+            }
             Ok(())
         }
     }

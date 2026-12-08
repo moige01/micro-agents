@@ -33,12 +33,25 @@ pub const DEFAULT_AUDIT_TTL_DAYS: u32 = 30;
 /// Maximum number of weekly SQLite shards queried via Rust fan-out per query (never `ATTACH`).
 pub const MAX_QUERY_SHARDS: usize = 2;
 
+/// Pending rows the writer thread accepts before `record` reports backpressure; a few seconds of
+/// peak egress across all Sandboxes.
 const WRITER_CHANNEL_CAPACITY: usize = 4096;
+/// Rows committed per SQLite transaction; bounds how long the shard write lock is held.
 const MAX_BATCH_ROWS: usize = 500;
+/// Longest a recorded row waits before the writer commits a partial batch.
 const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+/// Page size for audit queries that do not set `limit`.
 const DEFAULT_PAGE_LIMIT: usize = 50;
+/// Largest page an audit query may request, keeping one response bounded in memory.
 const MAX_PAGE_LIMIT: usize = 200;
+/// Routine (denied, non-exfiltration) entries kept per Invocation in the JSONL artifact buffer.
+///
+/// A Sandbox looping on denied hosts must not grow host memory without bound; entries past the
+/// cap are counted and reported in the artifact's `truncated` trailer line.
 const MAX_INVOCATION_AUDIT_ENTRIES: usize = 10_000;
+/// Priority (allowed or `sentinel_exfiltration`) entries kept per Invocation, counted separately
+/// so a denial flood cannot evict them.
+const MAX_PRIORITY_AUDIT_ENTRIES: usize = 10_000;
 
 const AUDIT_SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS egress_audit (
@@ -442,6 +455,8 @@ fn flush_batch(
     Ok(())
 }
 
+/// How long a shard connection waits on a competing lock before failing with `SQLITE_BUSY`;
+/// covers a full [`MAX_BATCH_ROWS`] commit by the writer thread with ample margin.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 fn open_shard_rw(path: &Path) -> Result<Connection, AuditError> {
@@ -455,10 +470,16 @@ fn open_shard_rw(path: &Path) -> Result<Connection, AuditError> {
             path.display()
         ))
     })?;
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
-    )
-    .map_err(|err| AuditError::backend(format!("failed configuring audit shard pragmas: {err}")))?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+        .map_err(|err| {
+            AuditError::backend(format!("failed configuring audit shard pragmas: {err}"))
+        })?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(|err| {
+        AuditError::backend(format!(
+            "failed configuring busy_timeout on audit shard '{}': {err}",
+            path.display()
+        ))
+    })?;
     conn.execute_batch(AUDIT_SCHEMA_SQL)
         .map_err(|err| AuditError::backend(format!("failed initializing audit schema: {err}")))?;
     Ok(conn)
@@ -772,7 +793,46 @@ pub struct InvocationAuditLog {
     invocation_id: InvocationId,
     store: Arc<dyn AuditStore>,
     redaction_secrets: RwLock<Vec<String>>,
-    entries: Mutex<Vec<AuditEntry>>,
+    entries: Mutex<BufferedEntries>,
+    dropped_entries: AtomicU64,
+}
+
+/// Recorded entries in arrival order, with separate caps for routine and priority entries.
+#[derive(Default)]
+struct BufferedEntries {
+    entries: Vec<AuditEntry>,
+    routine: usize,
+    priority: usize,
+}
+
+impl BufferedEntries {
+    /// Appends `entry` unless its class is at capacity; returns `false` when it was dropped.
+    fn push(&mut self, entry: AuditEntry) -> bool {
+        let (count, cap) = if is_priority_entry(&entry) {
+            (&mut self.priority, MAX_PRIORITY_AUDIT_ENTRIES)
+        } else {
+            (&mut self.routine, MAX_INVOCATION_AUDIT_ENTRIES)
+        };
+        if *count >= cap {
+            return false;
+        }
+        *count += 1;
+        self.entries.push(entry);
+        true
+    }
+}
+
+/// Allowed traffic and Sentinel Token exfiltration attempts are what investigations need most.
+fn is_priority_entry(entry: &AuditEntry) -> bool {
+    entry.decision == "allow" || entry.reason.as_deref() == Some("sentinel_exfiltration")
+}
+
+/// Last line of an egress audit JSONL artifact whose buffer dropped entries.
+#[derive(Serialize)]
+struct TruncationTrailer {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    dropped_entries: u64,
 }
 
 impl Debug for InvocationAuditLog {
@@ -780,7 +840,8 @@ impl Debug for InvocationAuditLog {
         f.debug_struct("InvocationAuditLog")
             .field("flow_run_id", &self.flow_run_id)
             .field("invocation_id", &self.invocation_id)
-            .field("buffered_entries", &self.entries.lock().len())
+            .field("buffered_entries", &self.entries.lock().entries.len())
+            .field("dropped_entries", &self.dropped_entries())
             .finish_non_exhaustive()
     }
 }
@@ -798,7 +859,8 @@ impl InvocationAuditLog {
             invocation_id,
             store,
             redaction_secrets: RwLock::new(Vec::new()),
-            entries: Mutex::new(Vec::new()),
+            entries: Mutex::new(BufferedEntries::default()),
+            dropped_entries: AtomicU64::new(0),
         }
     }
 
@@ -815,14 +877,16 @@ impl InvocationAuditLog {
     }
 
     /// Redacts and records `entry` into both the JSONL buffer and the backing [`AuditStore`].
+    ///
+    /// The JSONL buffer keeps allowed and `sentinel_exfiltration` entries apart from routine
+    /// denials, each with its own cap; entries past a cap are counted in
+    /// [`dropped_entries`](Self::dropped_entries) but still reach the [`AuditStore`].
     pub async fn record(&self, entry: AuditEntry) {
         let secrets = self.redaction_secrets.read().clone();
         let redacted = redact_audit_entry(entry, &secrets);
-        {
-            let mut buf = self.entries.lock();
-            if buf.len() < MAX_INVOCATION_AUDIT_ENTRIES {
-                buf.push(redacted.clone());
-            }
+        let kept = self.entries.lock().push(redacted.clone());
+        if !kept {
+            self.dropped_entries.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(err) = self.store.record(redacted).await {
             tracing::warn!(error = %err, "failed recording egress audit entry");
@@ -832,11 +896,19 @@ impl InvocationAuditLog {
     /// Returns a snapshot of recorded redacted entries for this Invocation (for diagnostic bundles).
     #[must_use]
     pub fn snapshot(&self) -> Vec<AuditEntry> {
-        self.entries.lock().clone()
+        self.entries.lock().entries.clone()
+    }
+
+    /// Returns how many entries were left out of the JSONL buffer because their class was full.
+    #[must_use]
+    pub fn dropped_entries(&self) -> u64 {
+        self.dropped_entries.load(Ordering::Relaxed)
     }
 
     /// Archives all recorded secret-redacted audit entries as a per-Invocation JSONL Artifact
     /// at `runs/<flow_run_id>/<invocation_id>/egress-audit.jsonl` in `object_store`.
+    ///
+    /// When entries were dropped, the last line is `{"type":"truncated","dropped_entries":N}`.
     ///
     /// # Errors
     ///
@@ -845,17 +917,27 @@ impl InvocationAuditLog {
         &self,
         object_store: &dyn ObjectStore,
     ) -> Result<ObjectMeta, ProxyError> {
-        let entries = self.entries.lock().clone();
+        let entries = self.snapshot();
         let secrets = self.redaction_secrets.read().clone();
+        let serialize_err = |err: serde_json::Error| {
+            ProxyError::from(AuditError::backend(format!(
+                "failed serializing egress audit JSONL line: {err}"
+            )))
+        };
 
         let mut jsonl = String::new();
         for entry in entries {
-            let line = serde_json::to_string(&entry).map_err(|err| {
-                ProxyError::from(AuditError::backend(format!(
-                    "failed serializing egress audit JSONL line: {err}"
-                )))
-            })?;
+            let line = serde_json::to_string(&entry).map_err(serialize_err)?;
             jsonl.push_str(&redact_text(&line, &secrets));
+            jsonl.push('\n');
+        }
+        let dropped_entries = self.dropped_entries();
+        if dropped_entries > 0 {
+            let trailer = TruncationTrailer {
+                kind: "truncated",
+                dropped_entries,
+            };
+            jsonl.push_str(&serde_json::to_string(&trailer).map_err(serialize_err)?);
             jsonl.push('\n');
         }
 

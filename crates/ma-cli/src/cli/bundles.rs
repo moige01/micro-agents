@@ -10,6 +10,8 @@ use ma_core::manifest::load_bundle_from_dir;
 use ma_core::validate::ValidationMode;
 use ma_store::{BundleStore, LocalFsObjectStore};
 
+use crate::cli::context::CliError;
+
 /// Arguments for `micro-agents publish`.
 #[derive(Debug, Args)]
 pub struct PublishArgs {
@@ -45,27 +47,43 @@ pub enum BundlesCommand {
 ///
 /// # Errors
 ///
-/// Returns an error if YAML loading, static validation, or Object Store persistence fails.
+/// Returns a validation error (exit code `2`) when a manifest does not parse or the bundle fails
+/// static validation, and an operational error (exit code `1`) when reading manifests or
+/// persisting to the Object Store fails.
 pub async fn execute_publish(
     args: &PublishArgs,
     config: &RuntimeConfig,
     json_output: bool,
-) -> Result<String> {
-    let bundle = load_bundle_from_dir(&args.dir)?;
-    let obj_store = LocalFsObjectStore::new(config.object_store_local_root())?;
+) -> Result<String, CliError> {
+    let bundle = load_bundle_from_dir(&args.dir).map_err(|err| {
+        if err.is_yaml() {
+            CliError::validation(err.to_string())
+        } else {
+            CliError::operational(err.to_string())
+        }
+    })?;
+    let obj_store = LocalFsObjectStore::new(config.object_store_local_root())
+        .map_err(|err| CliError::operational(err.to_string()))?;
     let store = BundleStore::new(obj_store);
     let mode = if args.dev {
         ValidationMode::Dev
     } else {
         ValidationMode::Strict
     };
-    let digest = store.publish(&bundle, mode, None).await?;
+    let digest = store.publish(&bundle, mode, None).await.map_err(|err| {
+        if err.is_validation() {
+            CliError::validation(err.to_string())
+        } else {
+            CliError::operational(err.to_string())
+        }
+    })?;
 
     if json_output {
-        return Ok(serde_json::to_string_pretty(&serde_json::json!({
+        return serde_json::to_string_pretty(&serde_json::json!({
             "digest": digest,
             "active": true,
-        }))?);
+        }))
+        .map_err(|err| CliError::operational(err.to_string()));
     }
     Ok(format!("Published and activated bundle {digest}"))
 }

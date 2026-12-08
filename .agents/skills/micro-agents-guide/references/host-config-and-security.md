@@ -4,6 +4,17 @@
 
 `runtime.toml` requires `schema_version = "v1"` and strictly rejects unknown keys.
 
+Mode strings are checked at load time, after environment and CLI overrides are applied, so a typo fails startup with `invalid runtime.toml setting '<key>': ...` instead of falling back to a default:
+
+| Key | Accepted values |
+| --- | --- |
+| `vmm.backend` | `firecracker`, `vz`, `fake` |
+| `vmm.isolation_mode` | `direct`, `jailer` (case-insensitive) |
+| `secrets.provider` | `encrypted_file`, `env_file` |
+| `egress.ceiling.sentinel_exfiltration_mode` | `block_and_flag`, `terminate_sandbox` (or unset) |
+| `credentials.<name>.algorithm` (`hmac_secret`) | `sha256`, `sha512` (case-insensitive) |
+| `object_store.url` | `file://<path>` or a plain local path; other URL schemes (`s3://`, ...) are rejected |
+
 ### Configuration Precedence (Highest → Lowest)
 
 1. **CLI flags** (`--runtime-dir`, `--socket`, `--backend`)
@@ -33,7 +44,7 @@ trust_proxy_tls = false                 # true when an external reverse proxy te
 tls_cert_file = "/path/cert.pem"        # Optional (requires tls_key_file)
 tls_key_file = "/path/key.pem"          # Optional (requires tls_cert_file)
 allowed_hosts = ["agents.example.com"]  # Host/Origin allowlist against DNS-rebinding & CSRF
-session_ttl = "12h"                     # Signed Dashboard session cookie lifetime
+session_ttl = "12h"                     # Signed Dashboard session cookie lifetime (> 0, at most 1 year; startup fails otherwise)
 
 # RBAC bearer tokens for Operator HTTP listener (constant-time comparison)
 [[listeners.operator.tokens]]
@@ -48,7 +59,7 @@ http_bind = "0.0.0.0:8081"              # Optional. Serves only POST /webhooks/v
 http_bind = "127.0.0.1:9090"            # Optional. Serves only /healthz, /readyz, /metrics
 
 [object_store]
-url = "file://<runtime_dir>/objects"    # Local default
+url = "file://<runtime_dir>/objects"    # Local default; only file:// or plain local paths are accepted
 
 [secrets]
 provider = "encrypted_file"             # "encrypted_file" | "env_file"
@@ -86,7 +97,7 @@ sentinel_exfiltration_mode = "block_and_flag"             # "block_and_flag" | "
 | Role | Operator HTTP Permissions |
 | --- | --- |
 | `admin` | Full Operator API control (raw secret writes are still forbidden over HTTP). |
-| `operator` | Manage bundles, start/cancel **Flow Runs**, approve/reject **Actions**, replay DLQ, acknowledge alerts. |
+| `operator` | Manage bundles (strict validation only; `dev: true` publishes need `admin`), start/cancel **Flow Runs**, approve/reject **Actions**, replay DLQ, acknowledge alerts. |
 | `ingest` | Read access plus local event injection (`POST /api/v1/triggers/{name}/events`). |
 | `read_only` | Strictly read-only (`GET`/`HEAD`). |
 
@@ -162,11 +173,13 @@ Manifests never contain raw keys or tokens; they reference a named **Credential 
 - **Providers**:
   - `encrypted_file` (default): AES-256-GCM encrypted store at `<runtime_dir>/secrets.enc` with `0600` permissions.
   - `env_file`: plain `.env` key-value file (handy for local testing).
-- **Master Key precedence** (256-bit key as 64 hex chars, `base64:<...>`, 32 raw bytes, or SHA-256-derived passphrase):
+- **Read failures stop the Invocation**: before a Sandbox boots, the Runtime reads every secret bound through the step's credential profiles to register it for log and audit redaction. If the provider returns an error for any of them, the attempt fails with `failure_class: infra` and no Sandbox starts. A secret that simply does not exist is skipped.
+- **Master Key precedence** (256-bit key as 64 hex chars, `base64:<32 bytes>`, or 32 raw bytes in a key file; passphrases and other formats are rejected):
   1. `secrets.master_key_file` in `runtime.toml`
   2. `CREDENTIALS_DIRECTORY/master.key` (`systemd` `LoadCredential=`)
   3. Environment variable `MICRO_AGENTS_MASTER_KEY_FILE`
   4. Environment variable `MICRO_AGENTS_MASTER_KEY`
+- **Missing or unreadable key**: if a key source is configured but cannot be read (for example `master_key_file` points at a missing file), the daemon refuses to start, and a live reload (`secrets set`/`delete`/`rotate-key`) fails instead of silently keeping the old key. Only when *no* source is configured and `secrets.enc` does not exist yet does the daemon generate an in-memory key, logging a warning; that store cannot be reopened after a restart until a master key is configured.
 - **Adding, updating, deleting, rotating secrets** (strictly local CLI/UDS; rejected with exit code `4` against remote HTTP contexts):
 
   ```bash
@@ -189,6 +202,8 @@ Manifests never contain raw keys or tokens; they reference a named **Credential 
   ```
 
   Saving, deleting, or rotating a key automatically triggers a live reload of the local daemon via UDS without restarting listeners or interrupting active **Sandboxes**.
+
+  `rotate-key` stages the new key as `<key file>.new`, re-encrypts `secrets.enc`, then renames the staged key into place, so a key that decrypts `secrets.enc` is on disk at every step. It refuses (exit `2`) to generate a key when neither `--new-key-file` nor `secrets.master_key_file` names a place to save it. To rotate to a key you already hold, put its hex in an environment variable and pass `--new-key-from-env <VAR>`; keys are never accepted as command-line arguments, where `ps` and shell history would expose them.
 - **HTTP boundary**: `GET /api/v1/secrets` returns metadata only (names and update timestamps); never raw values or mutations.
 
 ---
@@ -198,23 +213,28 @@ Manifests never contain raw keys or tokens; they reference a named **Credential 
 The **Credential Proxy** runs on the host on port `5002` per **Sandbox**:
 
 1. **Default-Deny & Air-Gapped mode**: if a **Sandbox** has neither `egress.allow` nor hosts derived from bound **Credential Profiles**, `egress_enabled` is `false` and port `5002` rejects all connections.
-2. **Global ceiling (`[egress.ceiling]`)**: `deny_domains` patterns (e.g., `*.internal`, `metadata.google.internal`) always override manifests.
-3. **Anti-SSRF protection**: DNS is resolved on the host; private, loopback, link-local, and reserved IP ranges are blocked at dial time.
-4. **Blind tunnel vs Selective TLS MITM**:
+2. **Global ceiling (`[egress.ceiling]`)**: `deny_domains` patterns (e.g., `*.internal`, `metadata.google.internal`) always override manifests. A deny pattern without a port blocks every port.
+3. **Ports**: an `egress.allow` entry, credential profile host, or L7 profile host without a port permits port `443` only. Name any other port explicitly as `host:port` (for example `mirror.example:80`, `gitlab.internal.example:8443`, or `[2001:db8::1]:8443`). A known host on an unlisted port is denied with `port_not_allowed`.
+4. **Host canonicalization**: destination hosts are lowercased and lose one trailing dot (`GitHub.com.` matches `github.com`); a host that is not an IP literal or a valid letter-digit-hyphen DNS name is denied with `invalid_host`. The same canonical host is used for policy matching, SNI verification, and the upstream dial.
+5. **Anti-SSRF protection**: DNS is resolved on the host; private, loopback, link-local, site-local, and reserved IP ranges are blocked at dial time, including IPv6 forms that embed an IPv4 address (IPv4-mapped/compatible, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`, Teredo `2001::/32`).
+6. **Blind tunnel vs Selective TLS MITM**:
    - Hosts in `egress.allow` with no bound credentials or L7 profile: blind HTTPS `CONNECT` tunnel verified by SNI (no decryption).
    - Hosts with bound credentials or L7 profile: **selective TLS MITM** using an ephemeral in-memory ECDSA P-256 CA unique to that **Sandbox**. Enables real header injection, request auditing, unbuffered SSE LLM token observation, and L7 profiles:
      - `rest_read_only`: allows only `GET` and `HEAD`.
      - `git_read_only`: allows only smart-HTTP `git-upload-pack` (optionally scoped to allowed repos); blocks `git-receive-pack` (`git push`).
-5. **Default per-Sandbox quotas**:
+   - Inside a MITM tunnel, a request whose `Host` header or absolute-form URI names a different host or port than the `CONNECT` target (or that carries several `Host` headers) is denied with `host_header_mismatch`. Forwarded requests always carry the canonical `Host` and an origin-form URI.
+7. **Default per-Sandbox quotas**:
    - Max `32` concurrent connections
    - Max `256 MiB` cumulative transfer (sent + received)
-   - Max `600` requests/minute (60s sliding window)
-   - `60s` per-connection idle timeout
+   - Max `600` requests/minute (60s sliding window). Denied `CONNECT` attempts and blind tunnels count as one request each; MITM tunnels count each decrypted request.
+   - `60s` per-connection idle timeout. It applies only while no request is outstanding: a request waiting on a slow upstream or streaming its response may stay quiet for up to 10 minutes. A blind tunnel is idle only when neither direction moves a byte, so a long download with a silent client stays open.
+8. **Audit artifact**: each **Invocation** archives `runs/<flow_run_id>/<invocation_id>/egress-audit.jsonl`. Allowed requests and `sentinel_exfiltration` denials are kept separately from routine denials (10,000 of each), so a denial flood cannot evict them. When entries were dropped, the last line is `{"type":"truncated","dropped_entries":N}`; the weekly SQLite audit store still records every entry.
 
 ### Sentinel Tokens (`ma_sec_*`) & Exfiltration Detection
 
 - Each **Invocation** receives a unique opaque **Sentinel Token** (`ma_sec_...`) in the env var declared under `agents/*.yaml` (`secrets.<slot>.env`).
 - When the **Sandbox** sends `ma_sec_*` to a host authorized by its **Credential Profile**, the **Credential Proxy** replaces it in memory with the real **Secret**.
+- Substitution happens only in the profile's header, and only when that header's whole value is `prefix + token` (for example `Authorization: Bearer ma_sec_...` or `PRIVATE-TOKEN: ma_sec_...`). A token in the URL, in any other header, or inside a longer header value is never substituted: the request is denied with `403` and `sentinel_misplaced`. Substituted header values are marked sensitive.
 - If the **Sandbox** attempts to send `ma_sec_*` to an **unauthorized** host:
   - `block_and_flag` (default): returns `403 Forbidden`, records audit entry, emits critical alert `sentinel_exfiltration`.
   - `terminate_sandbox`: additionally destroys the **Sandbox** immediately with `(policy, sentinel_exfiltration)`.

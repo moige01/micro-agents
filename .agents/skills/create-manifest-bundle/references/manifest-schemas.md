@@ -164,7 +164,7 @@ Common: `id` (unique), `kind` (`invocation` | `action`), `depends_on` (`string[]
   - `retries`: `{ max: u32, backoff: fixed | exponential }`.
   - `allow_consult`: keys declared under `flow.consultations`.
   - `secrets`: `{ <agent_slot>: <credential_profile_name> }`.
-  - `workspace`: `{ source: git | local_path, connector?, credential_by_connector?, credential?, repo?, clone_url?, head_sha?, base_sha?, path?, mode: read_only | read_write, depth?, submodules?, lfs?, sparse_paths? }`.
+  - `workspace`: `{ source: git | local_path, connector?, credential_by_connector?, credential?, repo?, clone_url?, head_sha?, base_sha?, path?, mode: read_only | read_write, depth?, submodules?, lfs?, sparse_paths? }`. `local_path` is a `micro-agents dev` capability: strict validation rejects it with `local_path_workspace_not_allowed`.
   - `inputs`: map of `<input_key>: '<CEL expression>'`.
 - **`kind: action`**:
   - `connector` (required): literal connector or `'event.connector'`.

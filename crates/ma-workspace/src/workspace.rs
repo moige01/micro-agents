@@ -323,6 +323,19 @@ enum FlightErrorKind {
     Git,
 }
 
+impl FlightErrorKind {
+    fn into_error(self, message: String) -> WorkspaceError {
+        match self {
+            Self::QuotaExceeded => WorkspaceError::quota_exceeded(message),
+            Self::InvalidPath => WorkspaceError::invalid_path(message),
+            Self::PolicyViolation => WorkspaceError::policy_violation(message),
+            Self::InvalidInput => WorkspaceError::invalid_input(message),
+            Self::Timeout => WorkspaceError::timeout(message),
+            Self::Git => WorkspaceError::git(message),
+        }
+    }
+}
+
 impl FlightOutcome {
     fn from_error(err: &WorkspaceError) -> Self {
         let kind = if err.is_quota_exceeded() {
@@ -341,17 +354,6 @@ impl FlightOutcome {
         Self::Failed {
             kind,
             message: err.to_string(),
-        }
-    }
-
-    fn into_error(kind: FlightErrorKind, message: String) -> WorkspaceError {
-        match kind {
-            FlightErrorKind::QuotaExceeded => WorkspaceError::quota_exceeded(message),
-            FlightErrorKind::InvalidPath => WorkspaceError::invalid_path(message),
-            FlightErrorKind::PolicyViolation => WorkspaceError::policy_violation(message),
-            FlightErrorKind::InvalidInput => WorkspaceError::invalid_input(message),
-            FlightErrorKind::Timeout => WorkspaceError::timeout(message),
-            FlightErrorKind::Git => WorkspaceError::git(message),
         }
     }
 }
@@ -628,10 +630,8 @@ impl WorkspaceCache {
         req: &LocalWorkspaceRequest,
     ) -> Result<WorkspaceLease, WorkspaceError> {
         let start = Instant::now();
-        let _permit = self
-            .inner
-            .prep_semaphore
-            .acquire()
+        let permit = Arc::clone(&self.inner.prep_semaphore)
+            .acquire_owned()
             .await
             .map_err(|_closed| WorkspaceError::git("workspace prep semaphore closed"))?;
 
@@ -646,7 +646,9 @@ impl WorkspaceCache {
         let builder = Arc::clone(&self.inner.builder);
         let max_bytes = self.inner.config.max_workspace_size_bytes;
 
+        // The permit lives as long as the build itself, which a timeout below cannot cancel.
         let fut = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             builder.build_ro_image(&src_path, &output_image, max_bytes)
         });
 
@@ -763,21 +765,23 @@ impl WorkspaceCache {
                     );
                     Ok(lease)
                 }
-                Ok(FlightOutcome::Failed { kind, message }) => {
-                    Err(FlightOutcome::into_error(kind, message))
-                }
+                Ok(FlightOutcome::Failed { kind, message }) => Err(kind.into_error(message)),
                 Err(_) => Err(WorkspaceError::git(format!(
                     "in-flight workspace preparation for '{snapshot_key}' terminated unexpectedly"
                 ))),
             },
             FlightRole::Leader(tx) => {
-                let _guard = InFlightGuard {
+                let guard = InFlightGuard {
                     inner: Arc::clone(&self.inner),
                     key: snapshot_key.clone(),
+                    tx: tx.clone(),
                 };
                 let res = self
                     .execute_git_prep(req, &snapshot_key, &target_path)
                     .await;
+                // Unregister before publishing so a caller arriving after the send takes the
+                // on-disk cache path instead of joining a channel that never sends again.
+                drop(guard);
                 match res {
                     Ok(size_bytes) => {
                         let lease = self.acquire_snapshot_lease(
@@ -852,10 +856,8 @@ impl WorkspaceCache {
         _snapshot_key: &str,
         target_path: &Path,
     ) -> Result<u64, WorkspaceError> {
-        let _permit = self
-            .inner
-            .prep_semaphore
-            .acquire()
+        let permit = Arc::clone(&self.inner.prep_semaphore)
+            .acquire_owned()
             .await
             .map_err(|_closed| WorkspaceError::git("workspace prep semaphore closed"))?;
 
@@ -873,9 +875,10 @@ impl WorkspaceCache {
             )
         };
 
+        let prep_timeout = self.inner.config.workspace_prep_timeout;
         let fut = async {
-            let _mirror_guard = mirror_lock.lock().await;
-            self.mark_mirror_in_use(&repo_hash, true);
+            let mirror_guard = mirror_lock.lock_owned().await;
+            let in_use = MirrorInUse::mark(Arc::clone(&self.inner), repo_hash.clone());
 
             let mirror_dir = self.mirror_dir(&repo_hash);
             let sanitized_url = strip_url_credentials(&req.clone_url);
@@ -885,20 +888,27 @@ impl WorkspaceCache {
             let builder = Arc::clone(&self.inner.builder);
             let max_bytes = self.inner.config.max_workspace_size_bytes;
             let allow_http = self.inner.config.allow_insecure_http_git;
+            let deadline = Instant::now() + prep_timeout;
 
+            // The prep permit, mirror lock and in-use mark move into the blocking task: a prep
+            // timeout drops this future, but git and mke2fs keep running until the deadline
+            // kills them, and the mirror must stay locked and pinned until they are gone.
             let blocking_res = tokio::task::spawn_blocking(move || {
-                fetch_into_bare_mirror(
-                    &mirror_dir,
-                    &sanitized_url,
-                    &req_owned,
-                    auth_header.as_deref(),
-                )?;
+                let _permit = permit;
+                let _mirror_guard = mirror_guard;
+                let _in_use = in_use;
+                let auth = auth_header.map(|header| GitAuth::new(header, &sanitized_url));
+                let git = GitRun {
+                    auth: auth.as_ref(),
+                    deadline,
+                };
+                fetch_into_bare_mirror(&mirror_dir, &sanitized_url, &req_owned, &git)?;
                 let mirror_size = compute_dir_size_bytes(&mirror_dir).unwrap_or(0);
                 let info = build_sanitized_checkout_snapshot(
                     &mirror_dir,
                     &sanitized_url,
                     &req_owned,
-                    auth_header.as_deref(),
+                    &git,
                     &snapshots_dir,
                     &target_owned,
                     builder.as_ref(),
@@ -910,35 +920,20 @@ impl WorkspaceCache {
             .await
             .map_err(|err| WorkspaceError::git(format!("git workspace prep panicked: {err}")))?;
 
-            match blocking_res {
-                Ok((snapshot_size, mirror_size)) => {
-                    self.record_mirror_usage(&repo_hash, mirror_size);
-                    let _ = self.evict_idle_mirrors();
-                    Ok(snapshot_size)
-                }
-                Err(err) => {
-                    self.mark_mirror_in_use(&repo_hash, false);
-                    Err(err)
-                }
-            }
+            let (snapshot_size, mirror_size) = blocking_res?;
+            self.record_mirror_usage(&repo_hash, mirror_size);
+            let _ = self.evict_idle_mirrors();
+            Ok(snapshot_size)
         };
 
-        tokio::time::timeout(self.inner.config.workspace_prep_timeout, fut)
+        tokio::time::timeout(prep_timeout, fut)
             .await
             .map_err(|_elapsed| {
                 WorkspaceError::timeout(format!(
-                    "workspace preparation for '{}' exceeded workspace_prep_timeout ({:?})",
-                    req.repo, self.inner.config.workspace_prep_timeout
+                    "workspace preparation for '{}' exceeded workspace_prep_timeout ({prep_timeout:?})",
+                    req.repo
                 ))
             })?
-    }
-
-    fn mark_mirror_in_use(&self, repo_hash: &str, in_use: bool) {
-        let mut mirrors = self.inner.mirrors.lock();
-        if let Some(entry) = mirrors.get_mut(repo_hash) {
-            entry.in_use = in_use;
-            entry.last_used_at = Instant::now();
-        }
     }
 
     fn record_mirror_usage(&self, repo_hash: &str, size_bytes: u64) {
@@ -980,11 +975,106 @@ enum FlightRole {
 struct InFlightGuard {
     inner: Arc<WorkspaceCacheInner>,
     key: String,
+    tx: broadcast::Sender<FlightOutcome>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.inner.in_flight.lock().remove(&self.key);
+        let mut map = self.inner.in_flight.lock();
+        if map
+            .get(&self.key)
+            .is_some_and(|current| current.same_channel(&self.tx))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Pins a bare mirror against eviction for as long as git runs against it.
+struct MirrorInUse {
+    inner: Arc<WorkspaceCacheInner>,
+    repo_hash: String,
+}
+
+impl MirrorInUse {
+    fn mark(inner: Arc<WorkspaceCacheInner>, repo_hash: String) -> Self {
+        set_mirror_in_use(&inner, &repo_hash, true);
+        Self { inner, repo_hash }
+    }
+}
+
+impl Drop for MirrorInUse {
+    fn drop(&mut self) {
+        set_mirror_in_use(&self.inner, &self.repo_hash, false);
+    }
+}
+
+fn set_mirror_in_use(inner: &WorkspaceCacheInner, repo_hash: &str, in_use: bool) {
+    let mut mirrors = inner.mirrors.lock();
+    if let Some(entry) = mirrors.get_mut(repo_hash) {
+        entry.in_use = in_use;
+        entry.last_used_at = Instant::now();
+    }
+}
+
+/// Credential header for one repository, scoped so git and git-lfs only send it to that host.
+struct GitAuth {
+    header: String,
+    scope_url: String,
+    lfs_url: String,
+}
+
+impl GitAuth {
+    fn new(header: String, sanitized_url: &str) -> Self {
+        let scope_url = Url::parse(sanitized_url).map_or_else(
+            |_err| sanitized_url.to_owned(),
+            |url| {
+                let host = url.host_str().unwrap_or_default();
+                match url.port() {
+                    Some(port) => format!("{}://{host}:{port}/", url.scheme()),
+                    None => format!("{}://{host}/", url.scheme()),
+                }
+            },
+        );
+        let lfs_url = format!("{}/info/lfs", sanitized_url.trim_end_matches('/'));
+        Self {
+            header,
+            scope_url,
+            lfs_url,
+        }
+    }
+
+    /// `GIT_CONFIG_*` environment entries carrying the scoped header and the pinned LFS endpoint.
+    ///
+    /// Environment config outranks a repository's `.lfsconfig`, so a checked-out tree cannot
+    /// redirect the credential to another LFS server.
+    fn config_env(&self) -> [(String, String); 5] {
+        [
+            ("GIT_CONFIG_COUNT".to_owned(), "2".to_owned()),
+            (
+                "GIT_CONFIG_KEY_0".to_owned(),
+                format!("http.{}.extraHeader", self.scope_url),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_owned(), self.header.clone()),
+            ("GIT_CONFIG_KEY_1".to_owned(), "lfs.url".to_owned()),
+            ("GIT_CONFIG_VALUE_1".to_owned(), self.lfs_url.clone()),
+        ]
+    }
+}
+
+/// Settings shared by every git invocation of one Workspace preparation.
+#[derive(Clone, Copy)]
+struct GitRun<'a> {
+    auth: Option<&'a GitAuth>,
+    deadline: Instant,
+}
+
+impl GitRun<'_> {
+    fn without_auth(self) -> Self {
+        Self {
+            auth: None,
+            deadline: self.deadline,
+        }
     }
 }
 
@@ -1070,11 +1160,15 @@ fn validate_git_request(
     Ok(())
 }
 
+/// Accepts only full object ids (SHA-1 or SHA-256) in lowercase hex, exactly as git prints them.
+///
+/// Abbreviated ids cannot be fetched by want, and case or whitespace variants would alias the
+/// snapshot cache key while git itself rejects them.
 fn validate_commit_sha(field: &str, sha: &str) -> Result<(), WorkspaceError> {
-    let trimmed = sha.trim();
-    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let full_length = sha.len() == 40 || sha.len() == 64;
+    if !full_length || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(WorkspaceError::invalid_input(format!(
-            "invalid git {field} '{trimmed}': expected 7..=64 hexadecimal characters"
+            "invalid git {field} '{sha}': expected a full 40 or 64 character lowercase hex object id"
         )));
     }
     Ok(())
@@ -1084,14 +1178,14 @@ fn fetch_into_bare_mirror(
     mirror_dir: &Path,
     sanitized_url: &str,
     req: &GitWorkspaceRequest,
-    auth_header: Option<&str>,
+    git: &GitRun<'_>,
 ) -> Result<(), WorkspaceError> {
     if !mirror_dir.join("HEAD").exists() {
         fs::create_dir_all(mirror_dir)?;
         run_hardened_git(
             None,
             &["init", "--bare", mirror_dir.to_string_lossy().as_ref()],
-            None,
+            &git.without_auth(),
             true,
         )?;
     }
@@ -1113,7 +1207,7 @@ fn fetch_into_bare_mirror(
     fetch_args.push(req.base_sha.clone());
 
     let fetch_refs: Vec<&str> = fetch_args.iter().map(String::as_str).collect();
-    if run_hardened_git(None, &fetch_refs, auth_header, true).is_err() {
+    if run_hardened_git(None, &fetch_refs, git, true).is_err() {
         // Fallback: fetch all heads/tags when server does not allow direct SHA-in-want.
         let mut fallback: Vec<String> = vec![
             "--git-dir".to_owned(),
@@ -1129,27 +1223,31 @@ fn fetch_into_bare_mirror(
         fallback.push(sanitized_url.to_owned());
         fallback.push("+refs/heads/*:refs/heads/*".to_owned());
         let fallback_refs: Vec<&str> = fallback.iter().map(String::as_str).collect();
-        run_hardened_git(None, &fallback_refs, auth_header, true)?;
+        run_hardened_git(None, &fallback_refs, git, true)?;
     }
 
     // Ensure merge-base of base_sha..head_sha is present, deepening shallow mirrors as needed.
-    ensure_merge_base_in_mirror(mirror_dir, sanitized_url, req, auth_header)?;
+    ensure_merge_base_in_mirror(mirror_dir, sanitized_url, req, git)?;
     Ok(())
 }
+
+/// Successive `--deepen` steps tried before a full `--unshallow`: most PR merge-bases sit within a
+/// few dozen commits, and each step multiplies the history fetched by four.
+const MERGE_BASE_DEEPEN_STEPS: [u32; 3] = [32, 128, 512];
 
 fn ensure_merge_base_in_mirror(
     mirror_dir: &Path,
     sanitized_url: &str,
     req: &GitWorkspaceRequest,
-    auth_header: Option<&str>,
+    git: &GitRun<'_>,
 ) -> Result<(), WorkspaceError> {
     let git_dir_str = mirror_dir.to_string_lossy().into_owned();
-    if git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha) {
+    if git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha, git) {
         return Ok(());
     }
 
     // Progressively deepen shallow history until merge-base is reachable.
-    for deepen in [32_u32, 128, 512] {
+    for deepen in MERGE_BASE_DEEPEN_STEPS {
         if !mirror_dir.join("shallow").exists() {
             break;
         }
@@ -1164,8 +1262,8 @@ fn ensure_merge_base_in_mirror(
             req.head_sha.as_str(),
             req.base_sha.as_str(),
         ];
-        let _ = run_hardened_git(None, &args, auth_header, true);
-        if git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha) {
+        let _ = run_hardened_git(None, &args, git, true);
+        if git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha, git) {
             return Ok(());
         }
     }
@@ -1182,7 +1280,7 @@ fn ensure_merge_base_in_mirror(
             req.head_sha.as_str(),
             req.base_sha.as_str(),
         ];
-        if run_hardened_git(None, &args, auth_header, true).is_err() {
+        if run_hardened_git(None, &args, git, true).is_err() {
             let fallback = [
                 "--git-dir",
                 git_dir_str.as_str(),
@@ -1192,11 +1290,11 @@ fn ensure_merge_base_in_mirror(
                 sanitized_url,
                 "+refs/heads/*:refs/heads/*",
             ];
-            let _ = run_hardened_git(None, &fallback, auth_header, true);
+            let _ = run_hardened_git(None, &fallback, git, true);
         }
     }
 
-    if !git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha) {
+    if !git_merge_base_exists(&git_dir_str, &req.base_sha, &req.head_sha, git) {
         return Err(WorkspaceError::git(format!(
             "unable to locate merge-base between base_sha '{}' and head_sha '{}' in mirror",
             req.base_sha, req.head_sha
@@ -1205,11 +1303,11 @@ fn ensure_merge_base_in_mirror(
     Ok(())
 }
 
-fn git_merge_base_exists(git_dir: &str, base_sha: &str, head_sha: &str) -> bool {
+fn git_merge_base_exists(git_dir: &str, base_sha: &str, head_sha: &str, git: &GitRun<'_>) -> bool {
     run_hardened_git(
         None,
         &["--git-dir", git_dir, "merge-base", base_sha, head_sha],
-        None,
+        &git.without_auth(),
         true,
     )
     .is_ok()
@@ -1223,7 +1321,7 @@ fn build_sanitized_checkout_snapshot(
     mirror_dir: &Path,
     sanitized_url: &str,
     req: &GitWorkspaceRequest,
-    auth_header: Option<&str>,
+    git: &GitRun<'_>,
     snapshots_dir: &Path,
     target_image: &Path,
     builder: &dyn BlockImageBuilder,
@@ -1233,8 +1331,9 @@ fn build_sanitized_checkout_snapshot(
     let checkout_tmp = TempDir::new_in(snapshots_dir)?;
     let checkout_dir = checkout_tmp.path().join("workspace");
     fs::create_dir_all(&checkout_dir)?;
+    let local = git.without_auth();
 
-    run_hardened_git(Some(&checkout_dir), &["init", "-b", "main"], None, true)?;
+    run_hardened_git(Some(&checkout_dir), &["init", "-b", "main"], &local, true)?;
 
     // Copy object store and refs from local bare mirror directly into checkout/.git so the
     // snapshot is 100% self-contained (no host alternates) and never spawns a local shell transport.
@@ -1248,7 +1347,7 @@ fn build_sanitized_checkout_snapshot(
             "refs/micro-agents/base",
             req.base_sha.as_str(),
         ],
-        None,
+        &local,
         true,
     )?;
     run_hardened_git(
@@ -1258,7 +1357,7 @@ fn build_sanitized_checkout_snapshot(
             "refs/micro-agents/head",
             req.head_sha.as_str(),
         ],
-        None,
+        &local,
         true,
     )?;
 
@@ -1267,21 +1366,21 @@ fn build_sanitized_checkout_snapshot(
         run_hardened_git(
             Some(&checkout_dir),
             &["sparse-checkout", "init", "--no-cone"],
-            None,
+            &local,
             true,
         )?;
         let mut args = vec!["sparse-checkout", "set", "--no-cone", "--"];
         for p in &req.sparse_paths {
             args.push(p.as_str());
         }
-        run_hardened_git(Some(&checkout_dir), &args, None, true)?;
+        run_hardened_git(Some(&checkout_dir), &args, &local, true)?;
     }
 
     // Checkout detached HEAD at head_sha (skipping LFS smudge unless opt-in).
     run_hardened_git(
         Some(&checkout_dir),
         &["checkout", "--detach", req.head_sha.as_str()],
-        None,
+        &local,
         !req.lfs,
     )?;
 
@@ -1289,7 +1388,12 @@ fn build_sanitized_checkout_snapshot(
     if req.submodules == SubmodulePolicy::SameHostHttps
         && checkout_dir.join(".gitmodules").is_file()
     {
-        validate_gitmodules_same_host(&checkout_dir, sanitized_url, allow_insecure_http_git)?;
+        validate_gitmodules_same_host(
+            &checkout_dir,
+            sanitized_url,
+            allow_insecure_http_git,
+            &local,
+        )?;
         run_hardened_git(
             Some(&checkout_dir),
             &[
@@ -1300,14 +1404,14 @@ fn build_sanitized_checkout_snapshot(
                 "--depth",
                 "1",
             ],
-            auth_header,
+            git,
             !req.lfs,
         )?;
     }
 
     // Opt-in git-lfs smudge pull.
     if req.lfs {
-        run_hardened_git(Some(&checkout_dir), &["lfs", "pull"], auth_header, false)?;
+        run_hardened_git(Some(&checkout_dir), &["lfs", "pull"], git, false)?;
     }
 
     // Sanitize .git metadata: strip hooks, embedded credentials, host paths, and dangerous hooks/config.
@@ -1329,6 +1433,7 @@ fn validate_gitmodules_same_host(
     checkout_dir: &Path,
     parent_url: &str,
     allow_insecure_http_git: bool,
+    git: &GitRun<'_>,
 ) -> Result<(), WorkspaceError> {
     let parent = Url::parse(parent_url)
         .map_err(|err| WorkspaceError::invalid_input(format!("invalid parent URL: {err}")))?;
@@ -1346,7 +1451,7 @@ fn validate_gitmodules_same_host(
             "--get-regexp",
             r"^submodule\..*\.url$",
         ],
-        None,
+        git,
         true,
     )?;
 
@@ -1458,10 +1563,13 @@ fn sanitize_checkout_git_metadata(
     Ok(())
 }
 
+/// Poll interval while waiting for a host git process to exit before its deadline.
+const GIT_WAIT_POLL: Duration = Duration::from_millis(50);
+
 fn run_hardened_git(
     cwd: Option<&Path>,
     args: &[&str],
-    auth_header: Option<&str>,
+    git: &GitRun<'_>,
     skip_lfs_smudge: bool,
 ) -> Result<String, WorkspaceError> {
     let mut cmd = Command::new("git");
@@ -1484,17 +1592,13 @@ fn run_hardened_git(
     if skip_lfs_smudge {
         cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
     }
-    if let Some(header) = auth_header {
+    if let Some(auth) = git.auth {
         // Inject auth strictly through ephemeral process environment variables so credentials
         // are never written into .git/config or exposed on the command line.
-        cmd.env("GIT_CONFIG_COUNT", "1");
-        cmd.env("GIT_CONFIG_KEY_0", "http.extraHeader");
-        cmd.env("GIT_CONFIG_VALUE_0", header);
+        cmd.envs(auth.config_env());
     }
 
-    let output = cmd
-        .output()
-        .map_err(|err| WorkspaceError::git(format!("failed spawning host git: {err}")))?;
+    let output = wait_with_deadline(cmd, git.deadline, args)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1507,6 +1611,66 @@ fn run_hardened_git(
     }
 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Runs `cmd` to completion, killing it once `deadline` passes.
+fn wait_with_deadline(
+    mut cmd: Command,
+    deadline: Instant,
+    args: &[&str],
+) -> Result<std::process::Output, WorkspaceError> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| WorkspaceError::git(format!("failed spawning host git: {err}")))?;
+
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WorkspaceError::timeout(format!(
+                "git {:?} killed after exceeding workspace_prep_timeout",
+                args.first().copied().unwrap_or("")
+            )));
+        }
+        std::thread::sleep(GIT_WAIT_POLL);
+    };
+
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 fn scan_existing_snapshots(dir: &Path, now: Instant) -> BTreeMap<String, SnapshotEntry> {
@@ -1584,4 +1748,67 @@ pub fn strip_url_credentials(raw: &str) -> String {
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_credentials_are_scoped_to_the_clone_host_and_pin_the_lfs_endpoint() {
+        let auth = GitAuth::new(
+            "Authorization: Basic abc".to_owned(),
+            "https://git.example.com:8443/acme/repo.git",
+        );
+        let env: BTreeMap<String, String> = auth.config_env().into_iter().collect();
+
+        assert_eq!(env["GIT_CONFIG_COUNT"], "2");
+        assert_eq!(
+            env["GIT_CONFIG_KEY_0"],
+            "http.https://git.example.com:8443/.extraHeader"
+        );
+        assert_eq!(env["GIT_CONFIG_VALUE_0"], "Authorization: Basic abc");
+        assert_eq!(env["GIT_CONFIG_KEY_1"], "lfs.url");
+        assert_eq!(
+            env["GIT_CONFIG_VALUE_1"],
+            "https://git.example.com:8443/acme/repo.git/info/lfs"
+        );
+    }
+
+    #[test]
+    fn commit_shas_must_be_full_lowercase_object_ids() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef".repeat(4);
+        validate_commit_sha("head_sha", sha1).unwrap();
+        validate_commit_sha("head_sha", &sha256).unwrap();
+
+        for bad in [
+            "0123456",
+            &sha1.to_uppercase(),
+            &format!(" {sha1}"),
+            &format!("{sha1}\n"),
+            "g123456789abcdef0123456789abcdef01234567",
+        ] {
+            let err = validate_commit_sha("head_sha", bad).unwrap_err();
+            assert!(err.is_invalid_input(), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn git_processes_past_their_deadline_are_killed() {
+        let mut quick = Command::new("git");
+        quick.arg("--version");
+        let ok = wait_with_deadline(
+            quick,
+            Instant::now() + Duration::from_secs(30),
+            &["--version"],
+        );
+        assert!(ok.unwrap().status.success());
+
+        let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let mut hang = Command::new("git");
+        hang.args(["-c", "alias.hang=!sleep 30", "hang"]);
+        let err = wait_with_deadline(hang, expired, &["hang"]).unwrap_err();
+        assert!(err.is_timeout(), "{err}");
+    }
 }

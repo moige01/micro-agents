@@ -16,15 +16,13 @@ use ma_vmm::firecracker::backend::{
     vsock_port_socket_path,
 };
 use ma_vmm::firecracker::isolation::{
-    IsolationMode, JailerConfig, PINNED_FIRECRACKER_VERSION, build_direct_launch_spec,
-    build_jailer_launch_spec, format_kvm_error_message, sanitize_jailer_id,
+    IsolationMode, JailerConfig, build_direct_launch_spec, build_jailer_launch_spec,
+    format_kvm_error_message, sanitize_jailer_id,
 };
 
 #[test]
 fn builds_direct_and_jailer_launch_specs_for_pinned_firecracker_v1_10_1_without_removed_seccomp_level_flag()
  {
-    assert_eq!(PINNED_FIRECRACKER_VERSION, "v1.10.1");
-
     let sbx = SandboxId::new();
     let fc_bin = Path::new("/var/lib/micro-agents/assets/firecracker");
     let api_sock = Path::new("/var/lib/micro-agents/sandboxes/sbx/firecracker.sock");

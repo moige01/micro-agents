@@ -6,11 +6,11 @@
 
 1. **Pre-reservation single-flight prep**: prepares OCI images (`@sha256` → `images/<hex>.ext4`) and **Workspaces** (`workspaces/snapshots/<key>.ext4`) before reserving host RAM/vCPU, deduplicating concurrent work. Transient prep failures consume `max_infra_retries` without tripping the VMM circuit breaker.
 2. **Budgets & Consultation floor**: enforces RAM, scratch disk, vCPUs (with `vcpu_oversubscription`), `max_sandboxes`, and per-Flow caps. Normal **Invocations** only draw from `total - reserved_consult_floor`, guaranteeing **Consultations** (`priority: consult`) never deadlock waiting for capacity.
-3. **Fairness & anti-starvation**: round-robin across **Flows**; once a large **Invocation** waits longer than `starvation_threshold` (`30s`), smaller jobs stop backfilling ahead of it.
+3. **Fairness & anti-starvation**: round-robin across **Flows**; once a large **Invocation** waits longer than `starvation_threshold` (`30s`), smaller jobs stop backfilling ahead of it. A starved **Invocation** whose own **Flow** is at its per-Flow cap does not hold back other **Flows**.
 4. **Pressure brake & `spawn_breaker`**:
    - **Pressure Brake**: reads host resource pressure (`cgroup v2` on Linux / `rusage` on macOS) and pauses admission under memory/CPU pressure.
-   - **`spawn_breaker`**: opens temporarily after `spawn_breaker_threshold` (`5`) consecutive VMM spawn failures before probing in `HalfOpen`.
-5. **Drain & crash recovery**: on `SIGTERM`, drains running **Sandboxes** up to `shutdown_drain_timeout` (`30s`) and marks leftovers `interrupted`. On restart, cleans up orphan sandboxes/cgroups and reconciles pending queues and **Actions**. A leftover VMM process is killed only while its PID still matches the start time recorded in `<sandbox_dir>/vmm.pid`, so a PID the OS has since reused is never signalled.
+   - **`spawn_breaker`**: opens temporarily after `spawn_breaker_threshold` (`5`) consecutive VMM spawn failures before probing in `HalfOpen`. A probe that ends without a boot verdict (cancelled, or failed before boot) frees the probe slot so the next **Invocation** can probe.
+5. **Drain & crash recovery**: on `SIGTERM`, drains running **Sandboxes** up to `shutdown_drain_timeout` (`30s`) and marks leftovers `interrupted`, keeping their infra retry count. On restart, cleans up orphan sandboxes/cgroups and reconciles pending queues and **Actions**: `queued` and `preparing` rows are queued again (preparation reruns), and a row whose stored request no longer decodes is marked `failed` (`scheduler.recovery.decode_failed`). The orphan reaper lists leases and `sandboxes/*` before it snapshots live **Sandboxes**, so a **Sandbox** that starts during a sweep is never reaped. An **Invocation** cancelled while its image or workspace is being prepared ends `cancelled` with a reply to the caller. A leftover VMM process is killed only while its PID still matches the start time recorded in `<sandbox_dir>/vmm.pid`, so a PID the OS has since reused is never signalled.
 
 ### Canonical `(FailureClass, FailureCode)` Taxonomy
 
@@ -37,7 +37,7 @@ On abnormal termination, the **Runtime** captures a bounded **Diagnostic Bundle*
 ### Telemetry & Dual LLM Token Accounting
 
 - **Live samples**: in-memory ring buffer sampled every `1s`–`2s` (no disk writes), served at `GET /api/v1/observability/live`.
-- **Historical rollups**: async aggregation to `telemetry_1m_YYYY-Www.db` (7d) and `telemetry_1h.db` (90d) for `GET /api/v1/observability/timeseries`, low-cardinality Prometheus `/metrics`, and optional OTLP HTTP export.
+- **Historical rollups**: async aggregation to `telemetry_1m_YYYY-Www.db` (7d) and `telemetry_1h.db` (90d) for `GET /api/v1/observability/timeseries`, low-cardinality Prometheus `/metrics`, and optional OTLP HTTP export. Buffered rollups are committed at least every flush interval (`10s`) even under continuous load. Histogram buckets span `5ms` to `10m`: metrics named `*_ms` are bucketed in milliseconds, all others in seconds. Hourly rows older than 90 days are removed with `SqliteMetricsStore::expire_1h_rollups_before`.
 - **Dual LLM token accounting**: reconciles tokens reported by `cli_profile` against passive SSE observation in the **Credential Proxy**, recording `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `total_tokens`, `estimated_cost_usd`, and `discrepancy_detected` if sources diverge by more than `25%`.
 
 ### HTTP Routes Across the 3 Listeners
@@ -53,9 +53,20 @@ On abnormal termination, the **Runtime** captures a bounded **Diagnostic Bundle*
 - Observability, audit & alerts: `GET /api/v1/observability/live`, `GET /api/v1/observability/timeseries`, `GET /api/v1/events/stream` (SSE), `GET /api/v1/audit/egress`, `GET /api/v1/alerts`, `POST /api/v1/alerts/{id}/ack`.
 - Local UDS only: `POST /_local/reload`.
 
+Route behavior worth knowing:
+
+- `POST /api/v1/flows/{name}/runs` runs the **Flow** to completion and answers `201 Created` with the finished **Flow Run**. The run continues even if the client disconnects; poll `GET /api/v1/flow-runs` to find it. It answers `403` when the **Flow** uses a `local_path` Workspace outside `micro-agents dev`.
+- `POST /api/v1/bundles` with `"dev": true` requires the `admin` role over HTTP (the local socket is always allowed).
+- `Idempotency-Key` on `POST` routes: keys are scoped to the caller (each HTTP token or session subject, or the local socket). Repeating a key with the same body replays the stored response with `Idempotency-Replayed: true`; a different body, or a repeat while the first request is still running, gets `409 Conflict`. Server errors and responses over `4 MiB` are not stored, so those keys can be retried.
+- `GET /api/v1/artifacts/{id}/content` refuses Artifacts above `64 MiB` with `413`. Archived Invocation logs are served up to `16 MiB` decompressed.
+- `GET /api/v1/observability/timeseries` serves `step` values under `3600` from the `1m` rollups and `3600` or more from the `1h` rollups; `step_secs` in the response reports the resolution actually used.
+- `GET /api/v1/observability/live` reports `scheduler_queue_depth` as the total number of queued **Flow Runs**.
+
 **Webhook Ingress** (`listeners.webhooks.http_bind`): `POST /webhooks/v1/{trigger}`
 
-**Observability** (`listeners.observability.http_bind`): `GET /healthz`, `GET /readyz`, `GET /metrics`
+**Observability** (`listeners.observability.http_bind`): `GET /healthz`, `GET /readyz`, `GET /metrics`. `/readyz` checks the Object Store with a single `head` of `_health/readyz` (a missing key still counts as reachable), never a full listing.
+
+**`GET /api/v1/events/stream` replay**: a `Last-Event-ID` newer than anything the **Runtime** has issued (for example, an ID from before a daemon restart) yields a `lagged` notice with `skipped: 0`, then every buffered event and all new ones.
 
 ### Embedded Web Dashboard
 
@@ -80,16 +91,16 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 
 | Command | Usage & Purpose |
 | --- | --- |
-| `init` | `micro-agents init [--service] [--platform linux\|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]` — Initializes `<runtime_dir>`, `runtime.toml`, SHA-256-verified assets, and optional `systemd` (`Delegate=yes`, `DelegateSubgroup=daemon`) / `launchd` service units. |
+| `init` | `micro-agents init [--service] [--platform linux\|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]` — Initializes `<runtime_dir>`, `runtime.toml`, SHA-256-verified assets, and optional `systemd` (`Delegate=yes`, `DelegateSubgroup=daemon`) / `launchd` service units. Uses the `runtime_dir` of an existing `--config` file (unless `--force`), honors `MICRO_AGENTS__RUNTIME_DIR`, and writes absolute paths. |
 | `assets` | `micro-agents assets init [--platform linux\|macos] [--search-dir <dir>]... [--firecracker\|--jailer\|--vmlinux\|--initramfs\|--vz-helper <path>] [--url-mode auto\|relative\|file \| --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]` — Offline discovery of local guest/VMM assets (`firecracker`, optional `jailer`, `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`), SHA-256 hashing, and atomic `assets.json` generation for `micro-agents init --assets-manifest`. |
-| `doctor` | `micro-agents doctor [--platform linux\|macos] [--kvm-device <path>]` — Preflight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset checksums, and `runtime.toml` security checks. |
+| `doctor` | `micro-agents doctor [--platform linux\|macos] [--kvm-device <path>]` — Preflight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset checksums, and `runtime.toml` security checks (with `MICRO_AGENTS__*` environment overrides applied, as the daemon does). |
 | `validate` | `micro-agents validate [dir] [--dev] [--export-schemas <out_dir>]` — Validates `runtime.toml` and YAML manifests or exports JSON Schemas. |
 | `publish` | `micro-agents publish [dir] [--dev]` — Validates, publishes, and activates an immutable manifest bundle atomically. |
 | `bundles` | `micro-agents bundles list` / `micro-agents bundles activate <sha256:...>` — Lists bundles or switches/rolls back active bundle. |
-| `daemon` | `micro-agents daemon [--backend firecracker\|vz\|fake]` — Runs the production **Runtime** with `SIGTERM` drain and `SIGHUP` reload. |
+| `daemon` | `micro-agents daemon [--backend firecracker\|vz\|fake]` — Runs the production **Runtime** with `SIGTERM` drain and `SIGHUP` reload. Refuses to start while another daemon listens on `runtime.sock`; on Unix the socket directory is `0700` and only the daemon's user (or root) may connect. |
 | `dev` | `micro-agents dev [--manifests <dir>] [--http-bind 127.0.0.1:8080] [--backend fake\|firecracker\|vz] [--debounce-ms 150] [-v\|--verbose] [--log-file <path>]` — Local development **Runtime** with manifest hot-reload (fails fast with exit code `2` if `--manifests` lacks `agents/*.yaml` or `flows/*.yaml`; keeps last valid bundle on reload error), relaxed `@sha256`, repeatable verbosity (`warn` default, `-v` = `info`, `-vv` = `ma_*` `debug`, `-vvv` = `ma_*` `trace`, `-vvvv` = global `trace`), plain-text log teeing (defaults to `<runtime_dir>/dev.log`), and auto-authenticated Dashboard. |
 | `status` | `micro-agents status` — Shows daemon status, backend, active bundle, and WAL size. |
-| `secrets` | `micro-agents secrets list` / `set <name> [--value \| --value-file \| --from-env]` / `delete <name>` / `rotate-key [--new-key-file \| --new-key-hex]` — Local-only encrypted secret management with live reload. |
+| `secrets` | `micro-agents secrets list` / `set <name> [--value \| --value-file \| --from-env]` / `delete <name>` / `rotate-key [--new-key-file <path>] [--new-key-from-env <VAR>]` — Local-only encrypted secret management with live reload. |
 | `run` | `micro-agents run <flow> [--input '<json>'\|@file] [--follow] [--idempotency-key <k>]` — Starts a **Flow Run** manually. |
 | `inspect` | `micro-agents inspect <run_...\|inv_...\|art_...>` — Inspects full details of a **Flow Run**, **Invocation**, or **Artifact**. |
 | `trigger` | `micro-agents trigger <name> --event '<json>'\|@file [--idempotency-key <k>]` — Injects a local **Trigger Event** into a **Trigger**. |
@@ -99,7 +110,7 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 | `reject` | `micro-agents reject <act_...> [--reason "..."]` — Rejects a pending **Action** (rejects `--all` with exit code `2`). |
 | `actions` | `micro-agents actions list [--status ...] [--flow-run run_...] [--limit N] [--cursor C]` / `resubmit <act_...>` — Lists or resubmits **Actions**. |
 | `alerts` | `micro-agents alerts list [--limit N] [--cursor C]` / `ack <alt_...>` — Lists and acknowledges **Runtime** alerts. |
-| `logs` | `micro-agents logs <inv_...> [-f\|--follow]` — Prints archived logs or streams live SSE logs. |
+| `logs` | `micro-agents logs <inv_...> [-f\|--follow]` — Prints archived logs or streams live SSE logs line by line as they arrive. |
 
 ### Semantic Exit Codes
 
@@ -124,6 +135,8 @@ url = "https://agents.example.com"
 token_env = "MICRO_AGENTS_PROD_TOKEN"      # Alternatives: `token_file = "..."` or `token = "..."`
 ca_cert = "/etc/ssl/certs/internal-ca.pem" # Optional
 ```
+
+A context with a token must use `https://`; plain `http://` is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) and exits `2` otherwise. Requests give up with exit code `3` after 10 s connecting (5 s over local IPC) or 120 s waiting for an answer; `run` and `logs -f` wait without an overall limit.
 
 ---
 
@@ -150,7 +163,7 @@ micro-agents logs inv_01JXYZ... --follow
 
 **Local testing tips**:
 
-- Use `workspace.source: local_path` (`path: "./my-repo"`) to test against a local directory without remote git cloning.
+- Use `workspace.source: local_path` (`path: "./my-repo"`) to test against a local directory without remote git cloning. It works only under `micro-agents dev`; switch to `source: git` before publishing to a production daemon.
 - Use `approval: dry_run` on **Actions** to verify `target` and `params` without external side effects, or `approval: require_human` to test operator approvals via `micro-agents actions list` and `micro-agents approve <act_...>`.
 
 ### Local Testing with Real Sandboxes (`firecracker` / `vz`)

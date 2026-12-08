@@ -4,8 +4,10 @@
 //! cleaned up on Flow Run completion, streams human-formatted logs, and serves an auto-authenticated
 //! loopback Operator HTTP and embedded Web Dashboard listener.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,15 +16,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Args};
-use ma_core::config::{OperatorRole, OperatorTokenConfig, RuntimeConfig};
+use ma_core::config::{OperatorRole, OperatorTokenConfig, RuntimeConfig, detect_wsl};
 use ma_core::ids::{BundleDigest, FlowRunId};
 use ma_core::manifest::{FlowManifest, WorkspaceSource, load_bundle_from_dir};
 use ma_core::validate::ValidationMode;
 use ma_proto::WorkspaceMode;
 use ma_store::{BundleStore, LocalFsObjectStore};
-use ma_vmm::FakeSandboxBackend;
-use ma_vmm::firecracker::FirecrackerBackend;
-use ma_vmm::vz::VzBackend;
 use ma_workspace::workspace::{
     LocalWorkspaceRequest, WorkspaceCache, WorkspaceLease, WorkspacePrepRequest,
 };
@@ -34,8 +33,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
+use crate::cli::daemon::BackendKind;
 use crate::server::auth::hash_bearer_token;
-use crate::server::start_daemon;
+use crate::server::{DaemonOptions, start_daemon_with_options};
 
 /// Default Operator HTTP & embedded Dashboard bind address in `micro-agents dev`.
 pub const DEFAULT_DEV_HTTP_BIND: &str = "127.0.0.1:8080";
@@ -56,8 +56,8 @@ pub struct DevArgs {
     #[arg(long, default_value = DEFAULT_DEV_HTTP_BIND)]
     pub http_bind: String,
     /// VMM backend to run locally (`fake`, `firecracker`, or `vz`).
-    #[arg(long, default_value = "fake")]
-    pub backend: String,
+    #[arg(long, value_enum, default_value_t = BackendKind::Fake)]
+    pub backend: BackendKind,
     /// File-watcher debounce interval in milliseconds.
     #[arg(long, default_value_t = DEFAULT_WATCH_DEBOUNCE_MS)]
     pub debounce_ms: u64,
@@ -722,23 +722,8 @@ pub async fn start_dev_runtime(
 ) -> Result<DevRuntimeHandle> {
     validate_dev_manifests_dir(&args.manifests)?;
 
-    config.vmm.backend.clone_from(&args.backend);
-    let backend: Arc<dyn ma_core::traits::SandboxBackend> = match args.backend.as_str() {
-        "fake" => Arc::new(FakeSandboxBackend::echo_default()),
-        "firecracker" => {
-            let fc = FirecrackerBackend::from_runtime_config(&config);
-            ma_vmm::firecracker::isolation::check_kvm_device(&fc.config().kvm_device_path)?;
-            Arc::new(fc)
-        }
-        "vz" => {
-            let vz = VzBackend::from_runtime_config(&config);
-            vz.preflight_check()?;
-            Arc::new(vz)
-        }
-        other => {
-            bail!("unsupported dev VMM backend '{other}'; expected 'fake', 'firecracker', or 'vz'")
-        }
-    };
+    args.backend.as_str().clone_into(&mut config.vmm.backend);
+    let backend = args.backend.build(&config)?;
 
     // Mint an ephemeral bearer token in memory (never written to disk) and attach it to the
     // Operator HTTP listener so the Dashboard and local API are immediately authenticated.
@@ -755,7 +740,18 @@ pub async fn start_dev_runtime(
     let objects_root = config.object_store_local_root();
     let log_file_path = resolve_dev_log_path(args.log_file.as_deref(), &config.runtime_dir);
     let config_for_validation = config.clone();
-    let daemon = start_daemon(config, backend).await?;
+    let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+    let daemon = start_daemon_with_options(
+        config,
+        backend,
+        detect_wsl(),
+        &env_vars,
+        DaemonOptions {
+            allow_local_path_workspaces: true,
+            ..DaemonOptions::default()
+        },
+    )
+    .await?;
     let http_addr = daemon
         .operator_http_addr()
         .context("dev runtime expected Operator HTTP listener to bind")?;
@@ -784,7 +780,7 @@ pub async fn start_dev_runtime(
         http_addr,
         &sock_path,
         &args.manifests,
-        &args.backend,
+        args.backend.as_str(),
         &log_file_path,
         initial_digest.as_ref(),
         token.expose(),
@@ -945,14 +941,15 @@ pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
     let active_log_file = init_dev_logging_with_file(args.verbose, Some(&log_path));
     tracing::info!(
         manifests_dir = %args.manifests.display(),
-        backend = %args.backend,
+        backend = args.backend.as_str(),
         http_bind = %args.http_bind,
         verbose = args.verbose,
         log_file = active_log_file.as_deref().map(|p| tracing::field::display(p.display())),
         "starting micro-agents dev runtime"
     );
     let handle = start_dev_runtime(args, config, Duration::from_millis(args.debounce_ms)).await?;
-    println!("{}", handle.startup_banner());
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{}", handle.startup_banner()).and_then(|()| stdout.flush());
 
     #[cfg(unix)]
     {

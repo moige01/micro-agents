@@ -70,12 +70,19 @@ impl CalleeExecutor for RecordingExecutor {
     async fn execute(&self, req: CalleeLaunchRequest) -> CalleeOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.observed_timeouts.lock().push(req.timeout);
-        if let Some(started) = &self.started {
-            started.notify_waiters();
+        // Register on the gate before announcing the start, so a release sent right after
+        // `started` fires cannot be lost; `notify_one` keeps a permit for a late waiter.
+        let gate_wait = self.hold_gate.as_deref().map(Notify::notified);
+        tokio::pin!(gate_wait);
+        if let Some(waiter) = gate_wait.as_mut().as_pin_mut() {
+            waiter.enable();
         }
-        if let Some(gate) = &self.hold_gate {
+        if let Some(started) = &self.started {
+            started.notify_one();
+        }
+        if let Some(gate) = gate_wait.as_pin_mut() {
             tokio::select! {
-                () = gate.notified() => {}
+                () = gate => {}
                 () = req.cancel.cancelled() => {
                     return CalleeOutcome::Cancelled {
                         invocation_id: req.invocation_id,
@@ -575,7 +582,9 @@ async fn enforces_invocation_concurrency_flow_budgets_and_idempotency_dedup() {
         )
         .await
     });
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("callee never started");
 
     // Second concurrent call from same parent exceeds max_concurrent_per_invocation = 1.
     let resp_conc = rpc(
@@ -646,7 +655,9 @@ async fn enforces_invocation_concurrency_flow_budgets_and_idempotency_dedup() {
         )
         .await
     });
-    started2.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started2.notified())
+        .await
+        .expect("callee never started");
     gate2.notify_waiters();
     assert!(matches!(
         task2.await.unwrap(),
@@ -694,7 +705,9 @@ async fn enforces_invocation_concurrency_flow_budgets_and_idempotency_dedup() {
         )
         .await
     });
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("callee never started");
     gate.notify_waiters();
     let resp_other_parent = task3.await.unwrap();
     match resp_other_parent {

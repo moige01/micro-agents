@@ -598,6 +598,13 @@ where
 ///
 /// Returns [`ProtoError`] if CBOR encoding fails, the encoded frame exceeds `max_len`, or
 /// writing to `writer` fails.
+///
+/// # Cancel safety
+///
+/// This function is not cancel safe. If the future is dropped (for example by a timeout or a
+/// losing `select!` branch) after part of the frame was written, the peer sees a truncated
+/// frame and every later frame on `writer` is misread. Do not write to `writer` again after
+/// cancelling this future.
 #[cfg(feature = "tokio")]
 pub async fn write_frame_limited_async<W, T>(
     mut writer: W,
@@ -629,6 +636,16 @@ where
 /// # Errors
 ///
 /// Returns [`ProtoError`] on EOF, oversized frame header, I/O error, or CBOR decode failure.
+///
+/// # Cancel safety
+///
+/// This function is not cancel safe. If the future is dropped (for example by a timeout or a
+/// losing `select!` branch) after it consumed part of a frame, those bytes are lost and
+/// `reader` is left mid-frame: the next read would treat payload bytes as a length header.
+/// Do not read from `reader` again after cancelling this future. To bound the wait for the
+/// next frame without that risk, wait for its first byte with a cancel-safe
+/// [`tokio::io::AsyncReadExt::read`], then read the rest of the frame from that byte chained
+/// with `reader`.
 #[cfg(feature = "tokio")]
 pub async fn read_frame_limited_async<R, T>(mut reader: R, max_len: usize) -> Result<T, ProtoError>
 where

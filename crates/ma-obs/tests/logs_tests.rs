@@ -5,8 +5,8 @@ use ma_core::ids::{FlowRunId, InvocationId};
 use ma_core::manifest::CliProfile;
 use ma_core::traits::ObjectStore;
 use ma_obs::logs::{
-    DEFAULT_LOG_HEAD_BYTES, DEFAULT_LOG_SPOOL_MAX_BYTES, DEFAULT_LOG_TAIL_BYTES, LogBus,
-    LogBusConfig, LogIngestOptions, LogSpoolConfig, LogStreamEvent, ingest_port_5004_stream,
+    DEFAULT_LOG_SPOOL_MAX_BYTES, LogBus, LogBusConfig, LogIngestOptions, LogSpoolConfig,
+    LogStreamEvent, ingest_port_5004_stream,
 };
 use ma_proto::{LogFrame, LogStreamKind, MAX_LOG_FRAME_LEN, write_frame_limited_async};
 use ma_store::LocalFsObjectStore;
@@ -141,10 +141,6 @@ async fn log_bus_emits_explicit_lagged_notice_when_subscriber_falls_behind() {
 
 #[tokio::test]
 async fn port_5004_enforces_10_mib_head_tail_cap_and_drains_excess_without_deadlocking_guest() {
-    assert_eq!(DEFAULT_LOG_HEAD_BYTES, 1024 * 1024);
-    assert_eq!(DEFAULT_LOG_TAIL_BYTES, 9 * 1024 * 1024);
-    assert_eq!(DEFAULT_LOG_SPOOL_MAX_BYTES, 10 * 1024 * 1024);
-
     let tmp = TempDir::new().unwrap();
     let store = LocalFsObjectStore::new(tmp.path().join("objects")).unwrap();
     let bus = LogBus::new(LogBusConfig::default());

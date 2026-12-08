@@ -4,6 +4,7 @@ use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use ma_core::ids::{FlowRunId, InvocationId, SandboxId};
@@ -198,6 +199,10 @@ pub struct EnqueueParams<'a> {
     pub payload_json: &'a str,
 }
 
+/// SQLite `busy_timeout` (`5s`) shared with the `StateStore` writers on `state/runtime.db`: long
+/// enough to ride out a WAL checkpoint, short enough that a wedged writer surfaces as an error.
+const QUEUE_DB_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// SQLite WAL repository storing `scheduler_queue` and `sandbox_leases` in `state/runtime.db`.
 #[derive(Clone)]
 pub struct SchedulerQueueStore {
@@ -231,23 +236,24 @@ impl SchedulerQueueStore {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|err| SchedulerError::queue_db(format!("failed opening queue db: {err}")))?;
+        .map_err(|err| SchedulerError::sqlite("failed opening queue db", err))?;
 
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA foreign_keys=ON;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA foreign_keys=ON;",
         )
-        .map_err(|err| SchedulerError::queue_db(format!("failed configuring WAL: {err}")))?;
+        .map_err(|err| SchedulerError::sqlite("failed configuring WAL", err))?;
+        conn.busy_timeout(QUEUE_DB_BUSY_TIMEOUT)
+            .map_err(|err| SchedulerError::sqlite("failed setting busy timeout", err))?;
 
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| SchedulerError::queue_db(format!("BEGIN IMMEDIATE failed: {err}")))?;
+            .map_err(|err| SchedulerError::sqlite("BEGIN IMMEDIATE failed", err))?;
         tx.execute_batch(QUEUE_SCHEMA_SQL)
-            .map_err(|err| SchedulerError::queue_db(format!("schema migration failed: {err}")))?;
+            .map_err(|err| SchedulerError::sqlite("schema migration failed", err))?;
         tx.commit()
-            .map_err(|err| SchedulerError::queue_db(format!("schema commit failed: {err}")))?;
+            .map_err(|err| SchedulerError::sqlite("schema commit failed", err))?;
 
         Ok(Self {
             db_path,
@@ -401,6 +407,29 @@ impl SchedulerQueueStore {
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Updates a queue row's status while keeping its stored `infra_retries_used` counter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] if SQLite update fails.
+    pub fn update_status_keep_retries(
+        &self,
+        invocation_id: &InvocationId,
+        status: QueueItemStatus,
+    ) -> Result<(), SchedulerError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE scheduler_queue SET status = ?1, updated_at = ?2 WHERE invocation_id = ?3",
+            params![
+                status.as_str(),
+                Utc::now().to_rfc3339(),
+                invocation_id.as_str()
+            ],
+        )
+        .map_err(db_err)?;
         Ok(())
     }
 
@@ -622,10 +651,6 @@ fn str_to_conflict(raw: &str) -> ConcurrencyConflict {
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used directly as Result::map_err(db_err) adapter"
-)]
 fn db_err(err: rusqlite::Error) -> SchedulerError {
-    SchedulerError::queue_db(err.to_string())
+    SchedulerError::sqlite("statement failed", err)
 }

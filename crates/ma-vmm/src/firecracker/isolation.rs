@@ -148,13 +148,7 @@ pub fn build_jailer_launch_spec(
         )));
     }
     let id = sanitize_jailer_id(sandbox_id)?;
-    let exec_name = firecracker_binary
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("firecracker");
-    let chroot_root = jailer
-        .chroot_base_dir
-        .join(exec_name)
+    let chroot_root = jail_exec_dir(firecracker_binary, jailer)
         .join(&id)
         .join("root");
     let effective_api_sock = chroot_root.join("run").join("firecracker.socket");
@@ -189,6 +183,46 @@ pub fn build_jailer_launch_spec(
         effective_api_sock,
         chroot_root: Some(chroot_root),
     })
+}
+
+/// Directory under which `jailer` creates one `<id>/root` chroot per instance
+/// (`<chroot_base>/<exec file name>`).
+#[must_use]
+pub fn jail_exec_dir(firecracker_binary: &Path, jailer: &JailerConfig) -> PathBuf {
+    jailer
+        .chroot_base_dir
+        .join(exec_file_name(firecracker_binary))
+}
+
+/// `cgroup v2` directory `jailer` creates for one instance
+/// (`/sys/fs/cgroup/<parent_cgroup or exec file name>/<id>`); `None` for `cgroup v1`.
+///
+/// # Errors
+///
+/// Returns [`VmmError`] if `sandbox_id` cannot form a valid jailer ID.
+pub fn jailer_cgroup_dir(
+    firecracker_binary: &Path,
+    sandbox_id: &SandboxId,
+    jailer: &JailerConfig,
+) -> Result<Option<PathBuf>, VmmError> {
+    /// Unified `cgroup v2` mount point `jailer` writes under.
+    const CGROUP_V2_MOUNT: &str = "/sys/fs/cgroup";
+    if jailer.cgroup_version != 2 {
+        return Ok(None);
+    }
+    let id = sanitize_jailer_id(sandbox_id)?;
+    let parent = jailer
+        .parent_cgroup
+        .clone()
+        .unwrap_or_else(|| exec_file_name(firecracker_binary).to_owned());
+    Ok(Some(Path::new(CGROUP_V2_MOUNT).join(parent).join(id)))
+}
+
+fn exec_file_name(firecracker_binary: &Path) -> &str {
+    firecracker_binary
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("firecracker")
 }
 
 /// Formats an actionable `/dev/kvm` failure message tailored for Linux and WSL 2 hosts.
@@ -253,26 +287,29 @@ pub fn check_kvm_device(kvm_path: &Path) -> Result<(), VmmError> {
 /// Registers `PR_SET_PDEATHSIG(SIGKILL)` on a newly forked Firecracker child process so any
 /// abrupt termination of the Runtime daemon immediately kills all Sandbox VMM children.
 ///
+/// Meant for `CommandExt::pre_exec`: it makes only async-signal-safe calls (`prctl`, `getppid`,
+/// `_exit`) and never allocates. If the process is no longer a child of `parent_pid` (the
+/// parent died before `prctl` ran), it exits immediately with status 1.
+///
+/// The kernel clears the parent-death signal when the process changes credentials, so it does
+/// not survive `jailer`'s uid/gid drop; jailed launches also use
+/// [`crate::firecracker::watchdog::ParentDeathWatchdog`].
+///
 /// # Errors
 ///
 /// Returns an I/O error if `prctl(PR_SET_PDEATHSIG, SIGKILL)` fails.
-///
-/// # Safety
-///
-/// Must only be called inside `CommandExt::pre_exec` (async-signal-safe `prctl` syscall only).
 #[cfg(target_os = "linux")]
-pub unsafe fn pre_exec_set_pdeathsig_sigkill(parent_pid: libc::pid_t) -> io::Result<()> {
-    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` is async-signal-safe and takes integer arguments.
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+pub fn pre_exec_set_pdeathsig_sigkill(parent_pid: libc::pid_t) -> io::Result<()> {
+    let signal = libc::c_ulong::from(libc::SIGKILL.unsigned_abs());
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, sig)` takes plain integers; `prctl` is variadic, so the
+    // argument is passed as the `unsigned long` the kernel reads.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, signal) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Guard against the narrow race where the parent already died before `prctl` ran.
-    // SAFETY: `getppid` is async-signal-safe and has no preconditions.
+    // SAFETY: `getppid` has no preconditions.
     if unsafe { libc::getppid() } != parent_pid {
-        // SAFETY: Exiting immediately in the child if parent already died.
-        unsafe {
-            libc::_exit(1);
-        }
+        // SAFETY: `_exit` takes a plain status and terminates the process without unwinding.
+        unsafe { libc::_exit(1) };
     }
     Ok(())
 }

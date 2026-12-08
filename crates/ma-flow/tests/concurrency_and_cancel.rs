@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use ma_core::domain::{FailureClass, FailureCode, FlowRunStatus, InvocationStatus, TriggerEvent};
+use ma_core::domain::{
+    FailureClass, FailureCode, FlowRunStatus, InvocationStatus, ListFilter, TriggerEvent,
+};
 use ma_core::ids::{SandboxId, TriggerEventId};
 use ma_core::manifest::{
     ActionApproval, AgentManifest, CliConfig, CliProfile, ConcurrencyConfig, ConcurrencyConflict,
@@ -599,8 +601,26 @@ async fn queue_concurrency_serializes_runs_in_same_group() {
         .unwrap()
     });
 
-    // Give t2 a brief chance to reach the queue mutex; it MUST NOT spawn a second sandbox yet.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until Run 2 is persisted as Queued behind the group lock; it MUST NOT spawn yet.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let queued = state
+            .list_flow_runs(ListFilter {
+                status: Some(FlowRunStatus::Queued),
+                limit: 10,
+                ..ListFilter::default()
+            })
+            .await
+            .unwrap();
+        if queued.items.len() == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run 2 never queued behind the group lock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(backend.spawn_count.load(Ordering::SeqCst), 1);
 
     // Release Run 1 -> Run 1 finishes, then Run 2 acquires the group lock and succeeds.

@@ -17,7 +17,7 @@ use ma_core::domain::{
 };
 use ma_core::ids::{AlertId, BundleDigest, FlowRunId, TriggerEventId};
 use ma_core::manifest::{ConcurrencyConflict, ManifestBundle, TriggerManifest, TriggerMode};
-use ma_core::traits::{StateStore, StoreError, WebhookRequest};
+use ma_core::traits::{StateStore, StoreError, SupersededGroup, WebhookRequest};
 use ma_obs::service::{ALERT_CAPACITY_REJECTED_BURST, ObservabilityService};
 use ma_secrets::{CredentialResolver, ResolvedProfile};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use subtle::ConstantTimeEq;
 use ulid::Ulid;
 
 use crate::cel::{CelContext, eval_bool, eval_string};
-use crate::runner::FlowRunner;
+use crate::runner::{FlowRunner, STORE_PAGE_SIZE, allow_terminal_conflict};
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
@@ -303,7 +303,8 @@ impl TriggerIngestor {
                 .await;
         }
 
-        self.verify_webhook_auth(trigger, &headers, &request.body, now)
+        let basis = self
+            .verify_webhook_auth(trigger, &headers, &request.body, now)
             .await?;
 
         // Authenticated payload: parse JSON; if malformed, persist to dead_letter!
@@ -339,7 +340,7 @@ impl TriggerIngestor {
             }
         };
 
-        let event = normalize_http_event(trigger, &headers, &request.body, parsed, now);
+        let event = normalize_http_event(trigger, &headers, &request.body, parsed, now, &basis);
         self.dispatch_trigger_event(bundle, bundle_digest, trigger, event)
             .await
     }
@@ -366,7 +367,14 @@ impl TriggerIngestor {
         }
 
         let raw_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let event = normalize_http_event(trigger, &BTreeMap::new(), &raw_bytes, payload, now);
+        let event = normalize_http_event(
+            trigger,
+            &BTreeMap::new(),
+            &raw_bytes,
+            payload,
+            now,
+            &DedupeBasis::TrustedHeaders,
+        );
         self.dispatch_trigger_event(bundle, bundle_digest, trigger, event)
             .await
     }
@@ -421,8 +429,14 @@ impl TriggerIngestor {
         }
 
         let raw_bytes = serde_json::to_vec(&payload).unwrap_or_default();
-        let event =
-            normalize_http_event(trigger, &BTreeMap::new(), &raw_bytes, payload, Utc::now());
+        let event = normalize_http_event(
+            trigger,
+            &BTreeMap::new(),
+            &raw_bytes,
+            payload,
+            Utc::now(),
+            &DedupeBasis::TrustedHeaders,
+        );
         let outcome = self
             .dispatch_trigger_event(bundle, bundle_digest, trigger, event)
             .await?;
@@ -517,7 +531,10 @@ impl TriggerIngestor {
     ) -> Result<Option<DeadLetterRecord>, StoreError> {
         let mut cursor = None;
         loop {
-            let page = self.state.list_dead_letters(cursor, 200).await?;
+            let page = self
+                .state
+                .list_dead_letters(cursor, STORE_PAGE_SIZE)
+                .await?;
             if let Some(found) = page.items.into_iter().find(|r| r.id == dead_letter_id) {
                 return Ok(Some(found));
             }
@@ -535,7 +552,7 @@ impl TriggerIngestor {
         headers: &BTreeMap<String, String>,
         body: &[u8],
         now: DateTime<Utc>,
-    ) -> Result<(), IngestError> {
+    ) -> Result<DedupeBasis, IngestError> {
         let Some(cred_name) = &trigger.webhook_credential else {
             return Err(IngestError::new(ErrorKind::Unauthorized(format!(
                 "trigger '{}' has no webhook_credential configured",
@@ -599,7 +616,7 @@ impl TriggerIngestor {
                         "invalid webhook static token".to_owned(),
                     )));
                 }
-                Ok(())
+                Ok(DedupeBasis::TrustedHeaders)
             }
             other => Err(IngestError::new(ErrorKind::Unauthorized(format!(
                 "credential profile '{cred_name}' ({other:?}) is not a supported webhook verification profile"
@@ -638,14 +655,17 @@ impl TriggerIngestor {
                 }
             };
 
-        let primary_cancel_key = cancel_keys.first().map(|(_, k)| k.clone());
+        let primary_group = cancel_keys.first().map(|(flow_name, key)| SupersededGroup {
+            flow_name: flow_name.clone(),
+            concurrency_key: key.clone(),
+        });
         let event_id = event.id.clone();
         let idem_key = event.idempotency_key.clone();
         let run_ids: Vec<FlowRunId> = runs.iter().map(|r| r.id.clone()).collect();
 
         let inserted = self
             .state
-            .insert_trigger_event_and_runs(event.clone(), runs.clone(), primary_cancel_key)
+            .insert_trigger_event_and_runs(event.clone(), runs.clone(), primary_group)
             .await?;
 
         if !inserted {
@@ -656,12 +676,13 @@ impl TriggerIngestor {
 
         // Cascade cancellation to any active in-memory Sandboxes in superseded concurrency groups
         // BEFORE enforcing `max_queue_depth` backpressure.
-        for (flow_name, key) in &cancel_keys {
+        for (index, (flow_name, key)) in cancel_keys.iter().enumerate() {
             let _ = self
                 .flow_runner
                 .cancel_concurrency_group(Some(flow_name), key, &run_ids);
-            // If multiple distinct cancel keys existed on one event, also cancel secondary keys in DB.
-            if cancel_keys.len() > 1 {
+            // The insert transaction already superseded the first group; later groups are
+            // cancelled here.
+            if index > 0 {
                 self.cancel_secondary_db_runs(flow_name, key, &run_ids)
                     .await;
             }
@@ -724,7 +745,7 @@ impl TriggerIngestor {
                     flow_name: None,
                     status: Some(FlowRunStatus::Queued),
                     cursor,
-                    limit: 200,
+                    limit: STORE_PAGE_SIZE,
                 })
                 .await?;
             for r in &page.items {
@@ -764,39 +785,77 @@ impl TriggerIngestor {
         }
     }
 
+    /// Cancels every in-flight run of `flow_name` in concurrency group `key`, except `exclude`.
+    ///
+    /// Failures are logged rather than returned: the triggering event is already persisted.
     async fn cancel_secondary_db_runs(&self, flow_name: &str, key: &str, exclude: &[FlowRunId]) {
+        let superseded = match self.superseded_run_ids(flow_name, key, exclude).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(%err, flow_name, "listing superseded flow runs failed");
+                return;
+            }
+        };
+        for run_id in superseded {
+            let res = allow_terminal_conflict(
+                self.state
+                    .update_flow_run_status(
+                        &run_id,
+                        FlowRunStatus::Cancelled,
+                        None,
+                        Some(FailureClass::Cancelled),
+                        Some(FailureCode::Superseded),
+                        Some("superseded by newer event in concurrency group".to_owned()),
+                    )
+                    .await,
+            );
+            if let Err(err) = res {
+                tracing::warn!(%err, %run_id, "cancelling superseded flow run failed");
+            }
+        }
+    }
+
+    /// Lists every in-flight run of `flow_name` in group `key` across all pages.
+    ///
+    /// Collected before any status change so cancellations cannot shift the pagination.
+    async fn superseded_run_ids(
+        &self,
+        flow_name: &str,
+        key: &str,
+        exclude: &[FlowRunId],
+    ) -> Result<Vec<FlowRunId>, StoreError> {
+        let mut ids = Vec::new();
         for status in [
             FlowRunStatus::Queued,
             FlowRunStatus::Running,
             FlowRunStatus::WaitingApproval,
         ] {
-            if let Ok(page) = self
-                .state
-                .list_flow_runs(ListFilter {
-                    flow_name: Some(flow_name.to_owned()),
-                    status: Some(status),
-                    cursor: None,
-                    limit: 200,
-                })
-                .await
-            {
-                for r in page.items {
-                    if !exclude.contains(&r.id) && r.concurrency_key.as_deref() == Some(key) {
-                        let _ = self
-                            .state
-                            .update_flow_run_status(
-                                &r.id,
-                                FlowRunStatus::Cancelled,
-                                None,
-                                Some(FailureClass::Cancelled),
-                                Some(FailureCode::Superseded),
-                                Some("superseded by newer event in concurrency group".to_owned()),
-                            )
-                            .await;
-                    }
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .state
+                    .list_flow_runs(ListFilter {
+                        flow_name: Some(flow_name.to_owned()),
+                        status: Some(status),
+                        cursor,
+                        limit: STORE_PAGE_SIZE,
+                    })
+                    .await?;
+                ids.extend(
+                    page.items
+                        .into_iter()
+                        .filter(|r| {
+                            !exclude.contains(&r.id) && r.concurrency_key.as_deref() == Some(key)
+                        })
+                        .map(|r| r.id),
+                );
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
                 }
             }
         }
+        Ok(ids)
     }
 
     async fn record_dead_letter(
@@ -945,13 +1004,28 @@ fn verify_replay_window(
     Ok(())
 }
 
+/// Which parts of a webhook request were authenticated, deciding what may drive deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DedupeBasis {
+    /// The sender proved possession of a shared token, so its headers are trusted.
+    TrustedHeaders,
+    /// Only the body is signed: anyone replaying the body can rewrite the headers.
+    SignedBody,
+    /// `<timestamp>.<body>` is signed; the timestamp tells intentional repeats apart.
+    SignedTimestampedBody(String),
+}
+
+/// Verifies a webhook HMAC signature.
+///
+/// When a timestamp header is present the signature must cover `<timestamp>.<body>`, so the
+/// replay-window check is authenticated; otherwise it must cover the body alone.
 fn verify_hmac_signature(
     algorithm: &str,
     secret: &[u8],
     sig_header: &str,
     body: &[u8],
     timestamp_raw: Option<&str>,
-) -> Result<(), IngestError> {
+) -> Result<DedupeBasis, IngestError> {
     let trimmed = sig_header.trim();
     let hex_sig = trimmed
         .strip_prefix("sha256=")
@@ -963,24 +1037,30 @@ fn verify_hmac_signature(
         )))
     })?;
 
-    let matches_body = compute_and_ct_eq_hmac(algorithm, secret, body, &provided)?;
-    if matches_body {
-        return Ok(());
-    }
-
-    if let Some(ts) = timestamp_raw {
-        let mut signed_payload = Vec::with_capacity(ts.len() + 1 + body.len());
-        signed_payload.extend_from_slice(ts.trim().as_bytes());
-        signed_payload.push(b'.');
-        signed_payload.extend_from_slice(body);
-        if compute_and_ct_eq_hmac(algorithm, secret, &signed_payload, &provided)? {
-            return Ok(());
+    let verified = match timestamp_raw {
+        Some(ts) => {
+            let ts = ts.trim();
+            let signed_payload = timestamped_payload(ts, body);
+            compute_and_ct_eq_hmac(algorithm, secret, &signed_payload, &provided)?
+                .then(|| DedupeBasis::SignedTimestampedBody(ts.to_owned()))
         }
-    }
+        None => compute_and_ct_eq_hmac(algorithm, secret, body, &provided)?
+            .then_some(DedupeBasis::SignedBody),
+    };
 
-    Err(IngestError::new(ErrorKind::Unauthorized(
-        "webhook HMAC signature verification failed".to_owned(),
-    )))
+    verified.ok_or_else(|| {
+        IngestError::new(ErrorKind::Unauthorized(
+            "webhook HMAC signature verification failed".to_owned(),
+        ))
+    })
+}
+
+fn timestamped_payload(ts: &str, body: &[u8]) -> Vec<u8> {
+    let mut signed_payload = Vec::with_capacity(ts.len() + 1 + body.len());
+    signed_payload.extend_from_slice(ts.as_bytes());
+    signed_payload.push(b'.');
+    signed_payload.extend_from_slice(body);
+    signed_payload
 }
 
 fn compute_and_ct_eq_hmac(
@@ -1022,6 +1102,7 @@ fn normalize_http_event(
     raw_bytes: &[u8],
     parsed: Value,
     now: DateTime<Utc>,
+    basis: &DedupeBasis,
 ) -> TriggerEvent {
     let event_type = parsed
         .get("type")
@@ -1030,33 +1111,53 @@ fn normalize_http_event(
         .unwrap_or("http.push")
         .to_owned();
 
-    let provider_delivery_id = headers
+    let body_delivery_id = parsed
+        .get("provider_delivery_id")
+        .or_else(|| parsed.get("delivery_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let header_delivery_id = headers
         .get("x-delivery-id")
         .or_else(|| headers.get("x-github-delivery"))
         .or_else(|| headers.get("x-request-id"))
-        .cloned()
-        .or_else(|| {
-            parsed
-                .get("provider_delivery_id")
-                .or_else(|| parsed.get("delivery_id"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        });
+        .cloned();
+    // A header delivery id only ever merges duplicates, so it is kept even when unsigned.
+    let provider_delivery_id = header_delivery_id
+        .clone()
+        .or_else(|| body_delivery_id.clone());
 
-    let idempotency_key = parsed
+    let body_key = parsed
         .get("idempotency_key")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| headers.get("x-idempotency-key").cloned())
-        .or_else(|| headers.get("idempotency-key").cloned())
-        .unwrap_or_else(|| {
-            if let Some(deliv) = &provider_delivery_id {
-                format!("{}:{event_type}:{deliv}", trigger.name)
-            } else {
-                let hash = hex::encode(Sha256::digest(raw_bytes));
-                format!("{}:{event_type}:sha256:{hash}", trigger.name)
-            }
-        });
+        .map(ToOwned::to_owned);
+    let idempotency_key = match basis {
+        DedupeBasis::TrustedHeaders => body_key
+            .or_else(|| headers.get("x-idempotency-key").cloned())
+            .or_else(|| headers.get("idempotency-key").cloned())
+            .or_else(|| {
+                provider_delivery_id
+                    .as_ref()
+                    .map(|deliv| format!("{}:{event_type}:{deliv}", trigger.name))
+            })
+            .unwrap_or_else(|| body_hash_key(trigger, &event_type, raw_bytes)),
+        // Unsigned headers must not create a fresh key for a replayed signed body.
+        DedupeBasis::SignedBody => body_key
+            .or_else(|| {
+                body_delivery_id
+                    .as_ref()
+                    .map(|deliv| format!("{}:{event_type}:{deliv}", trigger.name))
+            })
+            .unwrap_or_else(|| body_hash_key(trigger, &event_type, raw_bytes)),
+        DedupeBasis::SignedTimestampedBody(ts) => body_key
+            .or_else(|| {
+                body_delivery_id
+                    .as_ref()
+                    .map(|deliv| format!("{}:{event_type}:{deliv}", trigger.name))
+            })
+            .unwrap_or_else(|| {
+                body_hash_key(trigger, &event_type, &timestamped_payload(ts, raw_bytes))
+            }),
+    };
 
     let concurrency_key = parsed
         .get("concurrency_key")
@@ -1089,6 +1190,11 @@ fn normalize_http_event(
         data,
         raw: parsed,
     }
+}
+
+fn body_hash_key(trigger: &TriggerManifest, event_type: &str, bytes: &[u8]) -> String {
+    let hash = hex::encode(Sha256::digest(bytes));
+    format!("{}:{event_type}:sha256:{hash}", trigger.name)
 }
 
 fn extract_replayable_payload(stored: &Value) -> Result<Value, IngestError> {

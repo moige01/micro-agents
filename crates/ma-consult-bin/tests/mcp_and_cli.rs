@@ -535,7 +535,9 @@ async fn cli_subcommands_cover_list_sync_attach_fetch_async_and_cancel() {
     assert_eq!(async_res.0, 0);
     let async_val: Value = serde_json::from_str(&async_res.1).unwrap();
     let async_inv_id = async_val["invocation_id"].as_str().unwrap().to_owned();
-    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("async child never reached Exec");
 
     let cancel_res = run_cli_args(addr, &["ma-consult", "cancel", &async_inv_id]).await;
     assert_eq!(cancel_res.0, 0);

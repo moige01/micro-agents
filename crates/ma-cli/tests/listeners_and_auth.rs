@@ -1,16 +1,18 @@
+#[path = "common/operator_token.rs"]
+mod operator_token;
+
+use operator_token::token_cfg;
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
-use http::{Method, StatusCode, header};
+use http::{StatusCode, header};
 use ma_cli::problem::{PROBLEM_JSON_CONTENT_TYPE, ProblemDetails};
-use ma_cli::server::auth::{
-    IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER, hash_bearer_token,
-};
+use ma_cli::server::auth::{IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER};
 use ma_cli::server::start_daemon_with_env;
 use ma_core::config::{
     ListenersConfig, ObservabilityListenerConfig, OperatorListenerConfig, OperatorRole,
-    OperatorTokenConfig, RuntimeConfig, SecretsConfig, WebhookListenerConfig,
+    RuntimeConfig, SecretsConfig, WebhookListenerConfig,
 };
 use ma_core::domain::SecretBytes;
 use ma_core::manifest::load_bundle_from_dir;
@@ -21,15 +23,6 @@ use ma_store::{BundleStore, LocalFsObjectStore};
 use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-fn token_cfg(name: &str, role: OperatorRole, raw: &str) -> OperatorTokenConfig {
-    OperatorTokenConfig {
-        name: name.to_owned(),
-        role,
-        token_sha256: Some(hash_bearer_token(raw)),
-        secret: None,
-    }
-}
 
 fn generate_self_signed_pem(cn: &str) -> (String, String, Vec<u8>) {
     let mut params =
@@ -810,9 +803,6 @@ async fn reload_handle_live_reloads_secrets_and_tls_certificates_without_restart
         .await
         .unwrap();
     assert_eq!(sec2["items"].as_array().unwrap().len(), 2);
-
-    // Keep Method import used cleanly
-    let _ = Method::GET;
 
     daemon.shutdown().await.unwrap();
 }

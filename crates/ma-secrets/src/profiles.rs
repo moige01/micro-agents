@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// Default GitHub REST API base URL used for minting GitHub App installation tokens.
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
@@ -151,6 +152,18 @@ struct CachedGithubToken {
     expires_at: DateTime<Utc>,
 }
 
+/// Total timeout for one GitHub App installation-token exchange. Long enough for a slow GitHub
+/// Enterprise Server, short enough that a hung endpoint cannot stall every Action and Workspace
+/// preparation that resolves a `github_app` profile.
+const GITHUB_TOKEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn github_http_client(timeout: std::time::Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .expect("reqwest client with a rustls backend and a timeout always builds")
+}
+
 /// Resolves named `[credentials.<name>]` Credential Profiles against a host [`SecretProvider`].
 pub struct CredentialResolver {
     profiles: BTreeMap<String, CredentialProfile>,
@@ -162,6 +175,11 @@ pub struct CredentialResolver {
 
 impl CredentialResolver {
     /// Creates a new [`CredentialResolver`] backed by `profiles` and `provider`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TLS backend of the HTTP client cannot initialize, as
+    /// [`reqwest::Client::new`] does.
     #[must_use]
     pub fn new(
         profiles: BTreeMap<String, CredentialProfile>,
@@ -170,7 +188,7 @@ impl CredentialResolver {
         Self {
             profiles,
             provider,
-            http: reqwest::Client::new(),
+            http: github_http_client(GITHUB_TOKEN_REQUEST_TIMEOUT),
             github_api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_owned(),
             github_cache: Mutex::new(BTreeMap::new()),
         }
@@ -183,6 +201,17 @@ impl CredentialResolver {
             .as_ref()
             .trim_end_matches('/')
             .clone_into(&mut self.github_api_base_url);
+        self
+    }
+
+    /// Overrides the total timeout of each GitHub App installation-token exchange.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TLS backend of the HTTP client cannot initialize.
+    #[must_use]
+    pub fn with_github_request_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.http = github_http_client(timeout);
         self
     }
 
@@ -473,15 +502,17 @@ fn parse_rsa_pem(pem: &str) -> Result<RsaKeyPair, SecretError> {
     ))
 }
 
-fn extract_pem_block(pem: &str, label: &str) -> Option<Vec<u8>> {
+fn extract_pem_block(pem: &str, label: &str) -> Option<Zeroizing<Vec<u8>>> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
     let start_idx = pem.find(&begin)? + begin.len();
     let rest = &pem[start_idx..];
     let end_idx = rest.find(&end)?;
-    let b64: String = rest[..end_idx]
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    STANDARD.decode(&b64).ok()
+    let b64: Zeroizing<String> = Zeroizing::new(
+        rest[..end_idx]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect(),
+    );
+    STANDARD.decode(b64.as_bytes()).ok().map(Zeroizing::new)
 }

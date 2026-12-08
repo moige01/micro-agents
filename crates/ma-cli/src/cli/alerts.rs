@@ -49,18 +49,13 @@ pub async fn execute(
 ) -> Result<String, CliError> {
     match &args.action {
         AlertsCommand::List { limit, cursor } => {
-            let mut route = "/api/v1/alerts".to_owned();
-            let mut params = Vec::new();
-            if let Some(lim) = limit {
-                params.push(format!("limit={lim}"));
-            }
-            if let Some(cur) = cursor {
-                params.push(format!("cursor={cur}"));
-            }
-            if !params.is_empty() {
-                route.push('?');
-                route.push_str(&params.join("&"));
-            }
+            let route = super::with_query(
+                "/api/v1/alerts",
+                &[
+                    ("limit", limit.map(|lim| lim.to_string())),
+                    ("cursor", cursor.clone()),
+                ],
+            );
 
             let resp = client.request(Method::GET, &route, None, None).await?;
             if !resp.status.is_success() {
@@ -102,7 +97,7 @@ pub async fn execute(
             let resp = client
                 .request(
                     Method::POST,
-                    &format!("/api/v1/alerts/{id}/ack"),
+                    &format!("/api/v1/alerts/{}/ack", super::encode_path_segment(id)),
                     None,
                     None,
                 )

@@ -515,28 +515,29 @@ async fn vz_five_port_bridge_parity_executes_ready_through_shutdown_lifecycle() 
 #[ignore = "requires macOS with Virtualization.framework, signed micro-agents-vz-helper, vmlinux, and initramfs (MICRO_AGENTS_VZ_TESTS=1)"]
 #[expect(
     clippy::too_many_lines,
-    reason = "end-to-end 8-phase real macOS Virtualization.framework integration test"
+    reason = "end-to-end 7-phase real macOS Virtualization.framework integration test"
 )]
-async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_shutdown() {
+async fn real_macos_vz_executes_ready_prepare_stage_exec_egress_harvest_shutdown() {
     use std::path::PathBuf;
     use std::time::Duration;
 
     use ma_core::ids::InvocationId;
     use ma_core::traits::{SandboxBackend, SandboxSpec};
     use ma_proto::{
-        ConsultRequest, ConsultResponse, GuestControlMsg, HostControlMsg, LogFrame,
-        MAX_CONSULT_FRAME_LEN, MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN,
-        PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION,
-        StageFileEntry, StageManifest, TransferMsg, WorkspaceMode, read_frame_limited_async,
-        write_frame_limited_async,
+        GuestControlMsg, HostControlMsg, LogFrame, MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN,
+        MAX_TRANSFER_FRAME_LEN, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER,
+        PROTOCOL_VERSION, StageFileEntry, StageManifest, TransferMsg, WorkspaceMode,
+        read_frame_limited_async, write_frame_limited_async,
     };
     use ma_vmm::vz::{MacosResourceProbe, VzBackend, VzConfig};
     use ma_vz_helper::DEFAULT_VZ_BOOT_ARGS;
     use sha2::{Digest, Sha256};
 
-    if std::env::var("MICRO_AGENTS_VZ_TESTS").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("MICRO_AGENTS_VZ_TESTS").as_deref(),
+        Ok("1"),
+        "set MICRO_AGENTS_VZ_TESTS=1 (and the asset variables) to run this ignored test"
+    );
 
     let assets_dir = PathBuf::from(
         std::env::var("MICRO_AGENTS_VZ_ASSETS_DIR")
@@ -590,10 +591,11 @@ async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_
 
     let handle = backend.spawn(spec.clone()).await.unwrap();
     let probe = MacosResourceProbe::new(tmp.path());
-    if let Some(pid) = handle.pid() {
-        let snap = probe.sandbox_snapshot(&sbx_id, Some(pid));
-        assert!(snap.is_some());
-    }
+    let pid = handle.pid().expect("vz helper pid");
+    assert!(
+        probe.sandbox_snapshot(&sbx_id, Some(pid)).is_some(),
+        "rusage snapshot must be available for the running vz helper"
+    );
 
     // 1. Ready
     let mut ctrl = handle.accept_port(PORT_CONTROL).await.unwrap();
@@ -693,15 +695,18 @@ async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_
         GuestControlMsg::Staged
     );
 
-    // 4. Exec + 5. Consult (Port 5003) + 6. Egress (Port 5002)
+    // 4. Exec + 5. Egress: the agent connects to the guest loopback proxy, which opens Port 5002.
     write_frame_limited_async(
         &mut ctrl,
         &HostControlMsg::Exec {
             command: "/bin/sh".to_owned(),
             args: vec![
                 "-c".to_owned(),
-                "test \"$(ls /sys/class/net)\" = \"lo\" && cp /run/input.json /run/output.json"
-                    .to_owned(),
+                concat!(
+                    "test \"$(ls /sys/class/net)\" = \"lo\" && cp /run/input.json /run/output.json && ",
+                    "(curl -s -m 3 -o /dev/null \"$HTTP_PROXY\" || wget -q -T 3 -O /dev/null \"$HTTP_PROXY\" || true)"
+                )
+                .to_owned(),
             ],
             env: Vec::new(),
             workdir: "/".to_owned(),
@@ -717,13 +722,9 @@ async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_
             .is_ok()
         {}
     });
-    assert_eq!(PORT_CONSULT, 5003);
-    assert_eq!(PORT_EGRESS_PROXY, 5002);
-    // Optional Consult (5003) and Egress (5002) handlers are wired when guest opens those ports.
-    let consult_probe = handle.accept_port(PORT_CONSULT);
     let egress_probe = handle.accept_port(PORT_EGRESS_PROXY);
-    tokio::pin!(consult_probe);
     tokio::pin!(egress_probe);
+    let mut egress_seen = false;
 
     let exited = loop {
         tokio::select! {
@@ -733,20 +734,18 @@ async fn real_macos_vz_executes_ready_prepare_stage_exec_consult_egress_harvest_
                     other => break other,
                 }
             }
-            Ok(mut consult_stream) = &mut consult_probe => {
-                if let Ok(ConsultRequest::ListTargets) =
-                    read_frame_limited_async::<_, ConsultRequest>(&mut consult_stream, MAX_CONSULT_FRAME_LEN).await
-                {
-                    let _ = write_frame_limited_async(
-                        &mut consult_stream,
-                        &ConsultResponse::Targets { targets: vec![] },
-                        MAX_CONSULT_FRAME_LEN,
-                    ).await;
-                }
+            egress = &mut egress_probe, if !egress_seen => {
+                drop(egress.expect("accept Port 5002"));
+                egress_seen = true;
             }
-            Ok(_egress_stream) = &mut egress_probe => {}
         }
     };
+    if !egress_seen {
+        let egress = tokio::time::timeout(Duration::from_secs(10), &mut egress_probe)
+            .await
+            .expect("guest loopback proxy never opened Port 5002");
+        drop(egress.expect("accept Port 5002"));
+    }
     assert_eq!(
         exited,
         GuestControlMsg::Exited {

@@ -26,6 +26,7 @@ enum ErrorKind {
     UnsupportedSchemaVersion(String),
     InvalidEnvOverride { key: String, reason: String },
     DrvFsUnsupported(PathBuf),
+    InvalidSetting { key: String, reason: String },
 }
 
 impl ConfigError {
@@ -40,6 +41,12 @@ impl ConfigError {
     #[must_use]
     pub fn is_drvfs_unsupported(&self) -> bool {
         matches!(self.kind, ErrorKind::DrvFsUnsupported(_))
+    }
+
+    /// Returns `true` when a setting holds a value outside its supported set.
+    #[must_use]
+    pub fn is_invalid_setting(&self) -> bool {
+        matches!(self.kind, ErrorKind::InvalidSetting { .. })
     }
 
     /// Returns `true` when parsing TOML failed (including unknown fields).
@@ -67,6 +74,9 @@ impl Display for ConfigError {
             }
             ErrorKind::InvalidEnvOverride { key, reason } => {
                 write!(f, "invalid environment override '{key}': {reason}")
+            }
+            ErrorKind::InvalidSetting { key, reason } => {
+                write!(f, "invalid runtime.toml setting '{key}': {reason}")
             }
             ErrorKind::DrvFsUnsupported(path) => write!(
                 f,
@@ -545,7 +555,10 @@ pub struct ConfigOverrides {
 /// # Errors
 ///
 /// Returns [`ConfigError`] when TOML parsing fails (including unknown fields), the
-/// `schema_version` is unsupported, or an environment override cannot be parsed.
+/// `schema_version` is unsupported, an environment override cannot be parsed, or a mode
+/// setting (`vmm.backend`, `vmm.isolation_mode`, `secrets.provider`,
+/// `egress.ceiling.sentinel_exfiltration_mode`, HMAC `algorithm`, `object_store.url` scheme)
+/// holds an unsupported value.
 pub fn load_runtime_config(
     toml_content: Option<&str>,
     env_vars: &BTreeMap<String, String>,
@@ -575,7 +588,84 @@ pub fn load_runtime_config(
         cfg.listeners.operator.uds_path = Some(uds_path.clone());
     }
 
+    validate_settings(&cfg)?;
     Ok(cfg)
+}
+
+/// Supported `vmm.backend` identifiers.
+const VMM_BACKENDS: &[&str] = &["firecracker", "vz", "fake"];
+/// Supported `vmm.isolation_mode` values (matched case-insensitively by the Firecracker backend).
+const ISOLATION_MODES: &[&str] = &["direct", "jailer"];
+/// Supported `secrets.provider` values.
+const SECRET_PROVIDERS: &[&str] = &["env_file", "encrypted_file"];
+/// Supported `egress.ceiling.sentinel_exfiltration_mode` values (empty means the default).
+const EXFILTRATION_MODES: &[&str] = &["", "block_and_flag", "terminate_sandbox"];
+/// Supported `hmac_secret` digest algorithms (matched case-insensitively).
+const HMAC_ALGORITHMS: &[&str] = &["sha256", "sha512"];
+
+fn validate_settings(cfg: &RuntimeConfig) -> Result<(), ConfigError> {
+    check_one_of("vmm.backend", &cfg.vmm.backend, VMM_BACKENDS, false)?;
+    check_one_of(
+        "vmm.isolation_mode",
+        &cfg.vmm.isolation_mode,
+        ISOLATION_MODES,
+        true,
+    )?;
+    check_one_of(
+        "secrets.provider",
+        &cfg.secrets.provider,
+        SECRET_PROVIDERS,
+        false,
+    )?;
+    check_one_of(
+        "egress.ceiling.sentinel_exfiltration_mode",
+        &cfg.egress.ceiling.sentinel_exfiltration_mode,
+        EXFILTRATION_MODES,
+        false,
+    )?;
+    for (name, profile) in &cfg.credentials {
+        if let CredentialProfile::HmacSecret { algorithm, .. } = profile {
+            check_one_of(
+                &format!("credentials.{name}.algorithm"),
+                algorithm,
+                HMAC_ALGORITHMS,
+                true,
+            )?;
+        }
+    }
+    if let Some(url) = &cfg.object_store.url
+        && url.contains("://")
+        && !url.starts_with("file://")
+    {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "object_store.url".to_owned(),
+            reason: format!("unsupported object store URL '{url}' (only file:// is supported)"),
+        }));
+    }
+    Ok(())
+}
+
+fn check_one_of(
+    key: &str,
+    value: &str,
+    allowed: &[&str],
+    ignore_case: bool,
+) -> Result<(), ConfigError> {
+    let matches = |candidate: &&str| {
+        if ignore_case {
+            candidate.eq_ignore_ascii_case(value)
+        } else {
+            *candidate == value
+        }
+    };
+    if allowed.iter().any(matches) {
+        return Ok(());
+    }
+    let listed: Vec<&str> = allowed.iter().copied().filter(|v| !v.is_empty()).collect();
+    Err(ConfigError::new(ErrorKind::InvalidSetting {
+        key: key.to_owned(),
+        reason: format!("'{value}' is not one of {}", listed.join(", ")),
+    }))
 }
 
 fn apply_env_overrides(

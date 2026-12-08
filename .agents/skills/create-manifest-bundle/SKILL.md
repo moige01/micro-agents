@@ -46,7 +46,7 @@ Ask the user for any missing details in one concise batch (omit questions the us
      - **Windows (`ma-sandbox`)**: all manifests live under `~/manifests` inside `ma-sandbox` (`~/manifests/<bundle-name>`).
      - **Linux or macOS**: default folder is `~/micro-agents/manifests` (`~/micro-agents/manifests/<bundle-name>`); ask the user whether to keep this default or specify their own output folder.
    - How it starts: Trigger (`http`, `cron`, `github`, `gitlab` with `push` / `poll` / `push_or_poll`, optional `filter` CEL, `schedule` or `repos`/`events`), or manual `micro-agents run` (`triggers: []`).
-   - Flow topology: single or multi-step DAG, optional `workspace` (`git` or `local_path`), optional host-only `action` step (`approval: auto | require_human | dry_run`), optional `concurrency` or `consultations`.
+   - Flow topology: single or multi-step DAG, optional `workspace` (`git`, or `local_path` for `micro-agents dev` only), optional host-only `action` step (`approval: auto | require_human | dry_run`), optional `concurrency` or `consultations`.
 2. **Image & Agent CLI (what image)**:
    - Agent image reference (`<repo>@sha256:<64hex>`, local OCI tag, or coding agent CLI such as `claude`, `codex`, `opencode`, `pi`, `agy`, or custom).
    - `cli.profile` (`claude | codex | opencode | custom`), `output_mode` (`file` or `stdout_json`), optional `command`/`args`, and resource limits/timeout (defaults: `vcpus: 2`, `memory_mib: 1024`, `scratch_disk_mib: 1024`, `timeout: "5m"`).

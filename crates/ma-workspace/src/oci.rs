@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -15,7 +15,8 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::block_builder::{BlockImageBuilder, default_block_builder};
 use crate::error::WorkspaceError;
@@ -24,6 +25,34 @@ use crate::error::WorkspaceError;
 pub const DEFAULT_MAX_OCI_IMAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default OCI pull timeout (`120s`).
 pub const DEFAULT_OCI_PULL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default number of distinct images pulled at once.
+///
+/// Registry bandwidth and unpack disk I/O, not CPU, bound a pull; four keeps a cold start of a
+/// multi-agent flow parallel without saturating a typical uplink.
+pub const DEFAULT_MAX_CONCURRENT_IMAGE_PULLS: u32 = 4;
+
+/// Upper bound on a manifest or index document; real manifests are a few KiB, so anything
+/// larger is a misbehaving registry and is refused before it is buffered.
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Read buffer used while copying layer entries into the staging rootfs.
+const LAYER_COPY_BUF_BYTES: usize = 32 * 1024;
+
+/// `User-Agent` sent to OCI registries, tracking the workspace release version.
+const REGISTRY_USER_AGENT: &str = concat!("micro-agents/", env!("CARGO_PKG_VERSION"));
+
+/// OCI `platform.architecture` matching the host the image boots on.
+#[cfg(target_arch = "x86_64")]
+const OCI_ARCH: &str = "amd64";
+/// OCI `platform.architecture` matching the host the image boots on.
+#[cfg(target_arch = "aarch64")]
+const OCI_ARCH: &str = "arm64";
+/// OCI `platform.architecture` matching the host the image boots on.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+const OCI_ARCH: &str = std::env::consts::ARCH;
+
+/// OCI `platform.os` of every bootable guest image.
+const OCI_OS: &str = "linux";
 
 const OCI_ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, \
     application/vnd.docker.distribution.manifest.v2+json, \
@@ -149,7 +178,7 @@ impl OciCacheConfig {
     pub fn new(images_dir: impl Into<PathBuf>) -> Self {
         Self {
             images_dir: images_dir.into(),
-            max_concurrent_image_pulls: 4,
+            max_concurrent_image_pulls: DEFAULT_MAX_CONCURRENT_IMAGE_PULLS,
             pull_timeout: DEFAULT_OCI_PULL_TIMEOUT,
             max_image_size_bytes: DEFAULT_MAX_OCI_IMAGE_BYTES,
             allow_insecure_http: false,
@@ -186,14 +215,29 @@ enum FlightOutcome {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum FlightErrorKind {
     QuotaExceeded,
     InvalidPath,
     PolicyViolation,
-    DigestMismatch,
+    DigestMismatch { expected: String, actual: String },
     Timeout,
     Oci,
+}
+
+impl FlightErrorKind {
+    fn into_error(self, message: String) -> WorkspaceError {
+        match self {
+            Self::QuotaExceeded => WorkspaceError::quota_exceeded(message),
+            Self::InvalidPath => WorkspaceError::invalid_path(message),
+            Self::PolicyViolation => WorkspaceError::policy_violation(message),
+            Self::DigestMismatch { expected, actual } => {
+                WorkspaceError::oci_digest_mismatch(expected, actual)
+            }
+            Self::Timeout => WorkspaceError::timeout(message),
+            Self::Oci => WorkspaceError::oci(message),
+        }
+    }
 }
 
 impl FlightOutcome {
@@ -204,8 +248,11 @@ impl FlightOutcome {
             FlightErrorKind::InvalidPath
         } else if err.is_policy_violation() {
             FlightErrorKind::PolicyViolation
-        } else if err.is_oci_digest_mismatch() {
-            FlightErrorKind::DigestMismatch
+        } else if let Some((expected, actual)) = err.digest_mismatch_parts() {
+            FlightErrorKind::DigestMismatch {
+                expected: expected.to_owned(),
+                actual: actual.to_owned(),
+            }
         } else if err.is_timeout() {
             FlightErrorKind::Timeout
         } else {
@@ -214,19 +261,6 @@ impl FlightOutcome {
         Self::Failed {
             kind,
             message: err.to_string(),
-        }
-    }
-
-    fn into_error(kind: FlightErrorKind, message: String) -> WorkspaceError {
-        match kind {
-            FlightErrorKind::QuotaExceeded => WorkspaceError::quota_exceeded(message),
-            FlightErrorKind::InvalidPath => WorkspaceError::invalid_path(message),
-            FlightErrorKind::PolicyViolation => WorkspaceError::policy_violation(message),
-            FlightErrorKind::DigestMismatch => {
-                WorkspaceError::oci_digest_mismatch("expected", message)
-            }
-            FlightErrorKind::Timeout => WorkspaceError::timeout(message),
-            FlightErrorKind::Oci => WorkspaceError::oci(message),
         }
     }
 }
@@ -278,10 +312,10 @@ impl OciImageCache {
     ) -> Result<Self, WorkspaceError> {
         fs::create_dir_all(&config.images_dir)?;
         let permits = usize::try_from(config.max_concurrent_image_pulls)
-            .unwrap_or(4)
-            .max(1);
+            .unwrap_or(usize::MAX)
+            .clamp(1, Semaphore::MAX_PERMITS);
         let http = reqwest::Client::builder()
-            .user_agent("micro-agents/0.1")
+            .user_agent(REGISTRY_USER_AGENT)
             .build()
             .map_err(|err| WorkspaceError::oci(format!("failed building HTTP client: {err}")))?;
         Ok(Self {
@@ -358,20 +392,34 @@ impl OciImageCache {
                     cache_hit: false,
                     coalesced: true,
                 }),
-                Ok(FlightOutcome::Failed { kind, message }) => {
-                    Err(FlightOutcome::into_error(kind, message))
-                }
-                Err(_) => Err(WorkspaceError::oci(format!(
-                    "in-flight OCI image pull for '{digest}' terminated unexpectedly"
-                ))),
+                Ok(FlightOutcome::Failed { kind, message }) => Err(kind.into_error(message)),
+                Err(_) => match fs::metadata(&target_path) {
+                    // The leader can finish between our subscribe and its send; the image on
+                    // disk is then the authoritative outcome.
+                    Ok(meta) if meta.is_file() => Ok(PreparedImage {
+                        digest,
+                        image_path: target_path,
+                        size_bytes: meta.len(),
+                        image_prep_ms: elapsed_ms(start),
+                        cache_hit: true,
+                        coalesced: true,
+                    }),
+                    _ => Err(WorkspaceError::oci(format!(
+                        "in-flight OCI image pull for '{digest}' terminated unexpectedly"
+                    ))),
+                },
             },
             FlightRole::Leader(tx) => {
                 // Guard guarantees the single-flight key is always removed even on panic or cancel.
-                let _guard = InFlightGuard {
+                let guard = InFlightGuard {
                     inner: Arc::clone(&self.inner),
                     digest: digest.clone(),
+                    tx: tx.clone(),
                 };
                 let res = self.pull_and_build(&image_ref, &target_path).await;
+                // Unregister before publishing so a caller arriving after the send finds the
+                // image on disk instead of joining a channel that never sends again.
+                drop(guard);
                 match res {
                     Ok(size_bytes) => {
                         let _ = tx.send(FlightOutcome::Ready {
@@ -401,10 +449,8 @@ impl OciImageCache {
         image_ref: &OciImageRef,
         target_path: &Path,
     ) -> Result<u64, WorkspaceError> {
-        let _permit = self
-            .inner
-            .pull_semaphore
-            .acquire()
+        let permit = Arc::clone(&self.inner.pull_semaphore)
+            .acquire_owned()
             .await
             .map_err(|_closed| WorkspaceError::oci("OCI pull semaphore closed"))?;
 
@@ -415,7 +461,7 @@ impl OciImageCache {
             return Ok(meta.len());
         }
 
-        let fut = self.execute_pull_and_build(image_ref, target_path);
+        let fut = self.execute_pull_and_build(image_ref, target_path, permit);
         tokio::time::timeout(self.inner.config.pull_timeout, fut)
             .await
             .map_err(|_elapsed| {
@@ -431,40 +477,52 @@ impl OciImageCache {
         &self,
         image_ref: &OciImageRef,
         target_path: &Path,
+        permit: OwnedSemaphorePermit,
     ) -> Result<u64, WorkspaceError> {
         let scheme = if self.inner.config.allow_insecure_http {
             "http"
         } else {
             "https"
         };
+        let max_bytes = self.inner.config.max_image_size_bytes;
         let manifest = self.fetch_resolved_manifest(scheme, image_ref).await?;
-        let mut raw_layers: Vec<(String, Vec<u8>)> = Vec::with_capacity(manifest.layers.len());
-        for layer in &manifest.layers {
-            let blob = self
-                .fetch_verified_blob(scheme, image_ref, &layer.digest)
-                .await?;
-            raw_layers.push((layer.media_type.clone(), blob));
+        let staging_tmp = TempDir::new_in(&self.inner.config.images_dir)?;
+        let mut download_budget = max_bytes;
+        let mut layer_files: Vec<(String, PathBuf)> = Vec::with_capacity(manifest.layers.len());
+        for (index, layer) in manifest.layers.iter().enumerate() {
+            let layer_path = staging_tmp.path().join(format!("layer-{index}.blob"));
+            self.fetch_verified_blob(
+                scheme,
+                image_ref,
+                &layer.digest,
+                &layer_path,
+                &mut download_budget,
+            )
+            .await?;
+            layer_files.push((layer.media_type.clone(), layer_path));
         }
 
         let builder = Arc::clone(&self.inner.builder);
-        let images_dir = self.inner.config.images_dir.clone();
         let target_owned = target_path.to_path_buf();
-        let max_bytes = self.inner.config.max_image_size_bytes;
 
+        // The permit and staging directory move into the blocking task so a pull timeout cannot
+        // release the concurrency slot or delete the staging tree while unpacking still runs.
         let info = tokio::task::spawn_blocking(move || {
-            let staging_tmp = TempDir::new_in(&images_dir)?;
+            let _permit = permit;
             let rootfs_dir = staging_tmp.path().join("rootfs");
             fs::create_dir_all(&rootfs_dir)?;
 
             let mut unpacked_bytes: u64 = 0;
-            for (media_type, bytes) in &raw_layers {
+            for (media_type, layer_path) in &layer_files {
+                let reader = BufReader::new(File::open(layer_path)?);
                 unpack_oci_layer(
                     &rootfs_dir,
                     media_type,
-                    bytes,
+                    reader,
                     max_bytes,
                     &mut unpacked_bytes,
                 )?;
+                fs::remove_file(layer_path)?;
             }
 
             builder.build_ro_image(&rootfs_dir, &target_owned, max_bytes)
@@ -493,15 +551,7 @@ impl OciImageCache {
         }
 
         if let Some(manifests) = parsed.manifests {
-            let chosen = manifests
-                .iter()
-                .find(|m| {
-                    m.platform
-                        .as_ref()
-                        .is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
-                })
-                .or_else(|| manifests.first())
-                .ok_or_else(|| WorkspaceError::oci("OCI manifest index contains no manifests"))?;
+            let chosen = select_platform_manifest(&manifests)?;
 
             let child_bytes = self
                 .fetch_manifest_bytes(scheme, image_ref, &chosen.digest)
@@ -549,20 +599,34 @@ impl OciImageCache {
             )));
         }
 
-        let bytes = resp.bytes().await.map_err(|err| {
-            WorkspaceError::oci(format!("reading manifest '{url}' failed: {err}"))
-        })?;
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| WorkspaceError::oci(format!("reading manifest '{url}' failed: {err}")))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                return Err(WorkspaceError::quota_exceeded(format!(
+                    "manifest '{url}' exceeds {MAX_MANIFEST_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
 
         verify_sha256_digest(expected_digest, &bytes)?;
-        Ok(bytes.to_vec())
+        Ok(bytes)
     }
 
+    /// Streams one layer blob to `dest`, hashing it on the way and charging `budget`.
     async fn fetch_verified_blob(
         &self,
         scheme: &str,
         image_ref: &OciImageRef,
         expected_digest: &str,
-    ) -> Result<Vec<u8>, WorkspaceError> {
+        dest: &Path,
+        budget: &mut u64,
+    ) -> Result<(), WorkspaceError> {
         let url = format!(
             "{scheme}://{}/v2/{}/blobs/{expected_digest}",
             image_ref.registry(),
@@ -580,13 +644,40 @@ impl OciImageCache {
             )));
         }
 
-        let bytes = resp
-            .bytes()
+        let Some(expected_hex) = expected_digest.strip_prefix("sha256:") else {
+            return Err(WorkspaceError::oci(format!(
+                "unsupported digest algorithm in '{expected_digest}'"
+            )));
+        };
+        let mut resp = resp;
+        let mut out = tokio::fs::File::create(dest).await?;
+        let mut hasher = Sha256::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|err| WorkspaceError::oci(format!("reading blob '{url}' failed: {err}")))?;
+            .map_err(|err| WorkspaceError::oci(format!("reading blob '{url}' failed: {err}")))?
+        {
+            let len = chunk.len() as u64;
+            if len > *budget {
+                return Err(WorkspaceError::quota_exceeded(format!(
+                    "OCI layer downloads exceeded max_image_size_bytes ({})",
+                    self.inner.config.max_image_size_bytes
+                )));
+            }
+            *budget -= len;
+            hasher.update(&chunk);
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
 
-        verify_sha256_digest(expected_digest, &bytes)?;
-        Ok(bytes.to_vec())
+        let actual_hex = hex::encode(hasher.finalize());
+        if actual_hex != expected_hex {
+            return Err(WorkspaceError::oci_digest_mismatch(
+                expected_digest,
+                format!("sha256:{actual_hex}"),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -598,12 +689,42 @@ enum FlightRole {
 struct InFlightGuard {
     inner: Arc<OciCacheInner>,
     digest: String,
+    tx: broadcast::Sender<FlightOutcome>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.inner.in_flight.lock().remove(&self.digest);
+        let mut map = self.inner.in_flight.lock();
+        if map
+            .get(&self.digest)
+            .is_some_and(|current| current.same_channel(&self.tx))
+        {
+            map.remove(&self.digest);
+        }
     }
+}
+
+fn select_platform_manifest(
+    manifests: &[OciIndexDescriptor],
+) -> Result<&OciIndexDescriptor, WorkspaceError> {
+    manifests
+        .iter()
+        .find(|m| {
+            m.platform
+                .as_ref()
+                .is_some_and(|p| p.os == OCI_OS && p.architecture == OCI_ARCH)
+        })
+        .ok_or_else(|| {
+            let available: Vec<String> = manifests
+                .iter()
+                .filter_map(|m| m.platform.as_ref())
+                .map(|p| format!("{}/{}", p.os, p.architecture))
+                .collect();
+            WorkspaceError::oci(format!(
+                "OCI image index has no {OCI_OS}/{OCI_ARCH} manifest (available: [{}])",
+                available.join(", ")
+            ))
+        })
 }
 
 #[derive(Debug, Deserialize)]
@@ -653,22 +774,45 @@ fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), WorkspaceErr
     Ok(())
 }
 
-fn unpack_oci_layer(
+fn unpack_oci_layer<R: Read + Seek>(
     rootfs_dir: &Path,
     media_type: &str,
-    blob: &[u8],
+    mut reader: R,
     max_bytes: u64,
     unpacked_bytes: &mut u64,
 ) -> Result<(), WorkspaceError> {
-    let is_gzip = media_type.contains("gzip") || blob.starts_with(&[0x1f, 0x8b]);
+    let mut magic = [0_u8; 2];
+    let sniffed = read_up_to(&mut reader, &mut magic)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let is_gzip = media_type.contains("gzip") || magic[..sniffed] == [0x1f, 0x8b];
     if is_gzip {
-        let decoder = GzDecoder::new(Cursor::new(blob));
-        unpack_tar_reader(rootfs_dir, decoder, max_bytes, unpacked_bytes)
+        unpack_tar_reader(
+            rootfs_dir,
+            GzDecoder::new(reader),
+            max_bytes,
+            unpacked_bytes,
+        )
     } else {
-        unpack_tar_reader(rootfs_dir, Cursor::new(blob), max_bytes, unpacked_bytes)
+        unpack_tar_reader(rootfs_dir, reader, max_bytes, unpacked_bytes)
     }
 }
 
+fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+/// Unpacks one layer into `rootfs_dir` without ever following a symlink the layer created.
+///
+/// Every write, whiteout and hardlink source is resolved component by component below
+/// `rootfs_dir`; an existing symlink on that path rejects the entry, so link targets (absolute or
+/// relative) are stored verbatim and only ever resolved inside the guest.
 #[expect(
     clippy::too_many_lines,
     reason = "sequential OCI tar layer unpacker handling device rejection, whiteouts, symlinks, hardlinks, and quota caps"
@@ -704,44 +848,51 @@ fn unpack_tar_reader<R: Read>(
         // Handle OCI layer whiteouts (.wh..wh..opq and .wh.<name>).
         if let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) {
             if file_name == OCI_OPAQUE_WHITEOUT {
-                let target_dir = rel_path
-                    .parent()
-                    .map_or_else(|| rootfs_dir.to_path_buf(), |p| rootfs_dir.join(p));
+                let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+                ensure_no_symlink_below(rootfs_dir, parent_rel, true)?;
+                let target_dir = rootfs_dir.join(parent_rel);
                 if target_dir.is_dir() {
                     clear_dir_contents(&target_dir)?;
                 }
                 continue;
             }
             if let Some(deleted_name) = file_name.strip_prefix(OCI_WHITEOUT_PREFIX) {
-                let target = rel_path.parent().map_or_else(
-                    || rootfs_dir.join(deleted_name),
-                    |p| rootfs_dir.join(p).join(deleted_name),
-                );
-                remove_if_exists(&target)?;
+                if deleted_name.is_empty() || deleted_name == "." || deleted_name == ".." {
+                    return Err(WorkspaceError::policy_violation(format!(
+                        "invalid OCI whiteout entry '{}'",
+                        rel_path.display()
+                    )));
+                }
+                let target_rel = rel_path.with_file_name(deleted_name);
+                ensure_no_symlink_below(rootfs_dir, &target_rel, false)?;
+                remove_if_exists(&rootfs_dir.join(target_rel))?;
                 continue;
             }
         }
 
+        ensure_no_symlink_below(rootfs_dir, &rel_path, false)?;
         let dest = rootfs_dir.join(&rel_path);
         match entry_type {
             tar::EntryType::Directory => {
+                if fs::symlink_metadata(&dest).is_ok_and(|meta| !meta.is_dir()) {
+                    remove_if_exists(&dest)?;
+                }
                 fs::create_dir_all(&dest)?;
+                apply_entry_mode(&dest, entry.header().mode()?, true)?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let declared_size = entry.header().size()?;
-                *unpacked_bytes = unpacked_bytes.saturating_add(declared_size);
-                if *unpacked_bytes > max_bytes {
-                    return Err(WorkspaceError::quota_exceeded(format!(
-                        "unpacked OCI rootfs exceeded max_image_size_bytes ({max_bytes})"
-                    )));
-                }
+                charge_unpacked(unpacked_bytes, declared_size, max_bytes)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 remove_if_exists(&dest)?;
-                let mut out = File::create(&dest)?;
+                let mut out = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)?;
                 let mut copied: u64 = 0;
-                let mut buf = vec![0_u8; 32 * 1024];
+                let mut buf = vec![0_u8; LAYER_COPY_BUF_BYTES];
                 loop {
                     let n = entry.read(&mut buf)?;
                     if n == 0 {
@@ -757,12 +908,14 @@ fn unpack_tar_reader<R: Read>(
                     }
                     io::Write::write_all(&mut out, &buf[..n])?;
                 }
+                drop(out);
+                apply_entry_mode(&dest, entry.header().mode()?, false)?;
             }
             tar::EntryType::Symlink => {
                 let target = entry.link_name()?.ok_or_else(|| {
                     WorkspaceError::policy_violation("OCI symlink entry missing target")
                 })?;
-                validate_layer_link_within_rootfs(&rel_path, &target)?;
+                validate_symlink_target(&rel_path, &target)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -785,14 +938,19 @@ fn unpack_tar_reader<R: Read>(
                         "OCI hardlink target resolves to root directory",
                     ));
                 };
+                ensure_no_symlink_below(rootfs_dir, &safe_target, true)?;
                 let src = rootfs_dir.join(&safe_target);
-                if !src.is_file() {
+                let src_meta = fs::symlink_metadata(&src)
+                    .ok()
+                    .filter(fs::Metadata::is_file);
+                let Some(src_meta) = src_meta else {
                     return Err(WorkspaceError::policy_violation(format!(
                         "OCI hardlink '{}' references missing regular file '{}'",
                         rel_path.display(),
                         safe_target.display()
                     )));
-                }
+                };
+                charge_unpacked(unpacked_bytes, src_meta.len(), max_bytes)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -802,6 +960,76 @@ fn unpack_tar_reader<R: Read>(
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn charge_unpacked(
+    unpacked_bytes: &mut u64,
+    size: u64,
+    max_bytes: u64,
+) -> Result<(), WorkspaceError> {
+    *unpacked_bytes = unpacked_bytes.saturating_add(size);
+    if *unpacked_bytes > max_bytes {
+        return Err(WorkspaceError::quota_exceeded(format!(
+            "unpacked OCI rootfs exceeded max_image_size_bytes ({max_bytes})"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects `rel` when an existing component below `root` is a symlink.
+///
+/// Ancestors are always checked; the final component only when `include_leaf` is set (it is
+/// replaced, not followed, when an entry is written).
+fn ensure_no_symlink_below(
+    root: &Path,
+    rel: &Path,
+    include_leaf: bool,
+) -> Result<(), WorkspaceError> {
+    let components: Vec<Component<'_>> = rel.components().collect();
+    let checked = if include_leaf {
+        components.len()
+    } else {
+        components.len().saturating_sub(1)
+    };
+    let mut current = root.to_path_buf();
+    for component in &components[..checked] {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(WorkspaceError::policy_violation(format!(
+                    "OCI layer entry '{}' traverses symlink '{}'",
+                    rel.display(),
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Applies a layer entry's permission bits, dropping setuid, setgid and sticky bits.
+///
+/// The owner keeps read access (and traverse/write on directories) so the unpacker and the
+/// block image builder, both running as the daemon user, can still read the staged tree.
+#[cfg(unix)]
+fn apply_entry_mode(path: &Path, mode: u32, is_dir: bool) -> Result<(), WorkspaceError> {
+    use std::os::unix::fs::PermissionsExt;
+    let owner_floor = if is_dir { 0o700 } else { 0o400 };
+    let mode = (mode & 0o777) | owner_floor;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "shares the unix signature, where setting permissions can fail"
+)]
+fn apply_entry_mode(_path: &Path, _mode: u32, _is_dir: bool) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
@@ -847,41 +1075,13 @@ fn sanitize_tar_entry_path(raw: &Path) -> Result<Option<PathBuf>, WorkspaceError
     }
 }
 
-fn validate_layer_link_within_rootfs(link_rel: &Path, target: &Path) -> Result<(), WorkspaceError> {
+fn validate_symlink_target(link_rel: &Path, target: &Path) -> Result<(), WorkspaceError> {
     let target_str = target.to_string_lossy();
-    if target_str.contains('\0') || target_str.contains('\\') {
+    if target_str.is_empty() || target_str.contains('\0') || target_str.contains('\\') {
         return Err(WorkspaceError::policy_violation(format!(
-            "unsafe symlink target '{target_str}'"
-        )));
-    }
-    if target.is_absolute() || target_str.starts_with('/') {
-        return Err(WorkspaceError::policy_violation(format!(
-            "absolute symlink '{}' -> '{target_str}' not permitted in OCI layer",
+            "unsafe symlink target '{target_str}' for '{}'",
             link_rel.display()
         )));
-    }
-    let mut depth: isize = link_rel
-        .parent()
-        .map_or(0, |p| p.components().count().cast_signed());
-    for comp in target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(WorkspaceError::policy_violation(format!(
-                        "symlink '{}' -> '{target_str}' escapes rootfs",
-                        link_rel.display()
-                    )));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(WorkspaceError::policy_violation(format!(
-                    "unsafe symlink prefix in '{target_str}'"
-                )));
-            }
-        }
     }
     Ok(())
 }
@@ -911,4 +1111,265 @@ fn remove_if_exists(path: &Path) -> Result<(), WorkspaceError> {
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "directory and symlink fixtures are only exercised by unix-only tests"
+        )
+    )]
+    enum TarItem<'a> {
+        Dir(&'a str),
+        File(&'a str, &'a [u8], u32),
+        Symlink(&'a str, &'a str),
+        Hardlink(&'a str, &'a str),
+    }
+
+    fn build_tar(items: &[TarItem<'_>]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for item in items {
+            let mut header = tar::Header::new_gnu();
+            header.set_mtime(0);
+            match item {
+                TarItem::Dir(path) => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_mode(0o755);
+                    header.set_size(0);
+                    builder.append_data(&mut header, path, io::empty()).unwrap();
+                }
+                TarItem::File(path, data, mode) => {
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_mode(*mode);
+                    header.set_size(data.len() as u64);
+                    builder.append_data(&mut header, path, *data).unwrap();
+                }
+                TarItem::Symlink(path, target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_size(0);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+                TarItem::Hardlink(path, target) => {
+                    header.set_entry_type(tar::EntryType::Link);
+                    header.set_mode(0o644);
+                    header.set_size(0);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap()
+    }
+
+    fn unpack(rootfs: &Path, items: &[TarItem<'_>], max_bytes: u64) -> Result<u64, WorkspaceError> {
+        let blob = build_tar(items);
+        let mut unpacked = 0;
+        unpack_oci_layer(
+            rootfs,
+            "application/vnd.oci.image.layer.v1.tar",
+            io::Cursor::new(blob),
+            max_bytes,
+            &mut unpacked,
+        )?;
+        Ok(unpacked)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chained_symlinks_cannot_redirect_writes_outside_rootfs() {
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+
+        let result = unpack(
+            &rootfs,
+            &[
+                TarItem::Dir("a/b/c/d/e/f/g/h"),
+                TarItem::Symlink("a/b/c/d/e/f/g/h/l", "../../../../../../../.."),
+                TarItem::Symlink("x", "a/b/c/d/e/f/g/h/l/.."),
+                TarItem::File("x/escape.txt", b"pwned", 0o644),
+            ],
+            1024 * 1024,
+        );
+
+        assert!(result.unwrap_err().is_policy_violation());
+        assert!(!tmp.path().join("escape.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whiteouts_and_hardlinks_never_traverse_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("victim"), b"keep").unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let outside_str = outside.to_str().unwrap();
+
+        let opaque = unpack(
+            &rootfs,
+            &[
+                TarItem::Symlink("esc", outside_str),
+                TarItem::File("esc/.wh..wh..opq", b"", 0o644),
+            ],
+            1024,
+        );
+        assert!(opaque.unwrap_err().is_policy_violation());
+
+        let whiteout = unpack(
+            &rootfs,
+            &[TarItem::File("esc/.wh.victim", b"", 0o644)],
+            1024,
+        );
+        assert!(whiteout.unwrap_err().is_policy_violation());
+
+        let hardlink = unpack(&rootfs, &[TarItem::Hardlink("copy", "esc/victim")], 1024);
+        assert!(hardlink.unwrap_err().is_policy_violation());
+
+        assert_eq!(fs::read(outside.join("victim")).unwrap(), b"keep");
+        assert!(!rootfs.join("copy").exists());
+    }
+
+    #[test]
+    fn whiteout_names_dot_and_dotdot_are_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("keep")).unwrap();
+
+        for name in ["keep/.wh..", "keep/.wh..."] {
+            let err = unpack(&rootfs, &[TarItem::File(name, b"", 0o644)], 1024).unwrap_err();
+            assert!(err.is_policy_violation(), "{name}: {err}");
+        }
+        assert!(rootfs.join("keep").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_symlinks_are_preserved_as_links() {
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+
+        unpack(
+            &rootfs,
+            &[
+                TarItem::Dir("etc/alternatives"),
+                TarItem::Symlink("etc/alternatives/awk", "/usr/bin/mawk"),
+            ],
+            1024,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_link(rootfs.join("etc/alternatives/awk")).unwrap(),
+            PathBuf::from("/usr/bin/mawk")
+        );
+    }
+
+    #[test]
+    fn hardlink_copies_count_toward_the_unpacked_quota() {
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let data = [7_u8; 600];
+
+        let err = unpack(
+            &rootfs,
+            &[
+                TarItem::File("big", &data, 0o644),
+                TarItem::Hardlink("big2", "big"),
+            ],
+            1000,
+        )
+        .unwrap_err();
+
+        assert!(err.is_quota_exceeded(), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_modes_are_applied_without_setuid_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+
+        unpack(
+            &rootfs,
+            &[
+                TarItem::File("bin/tool", b"#!/bin/sh\n", 0o4755),
+                TarItem::File("etc/conf", b"x", 0o640),
+            ],
+            1024,
+        )
+        .unwrap();
+
+        let tool = fs::metadata(rootfs.join("bin/tool"))
+            .unwrap()
+            .permissions()
+            .mode();
+        let conf = fs::metadata(rootfs.join("etc/conf"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(tool & 0o7777, 0o755);
+        assert_eq!(conf & 0o7777, 0o640);
+    }
+
+    #[test]
+    fn index_selects_the_host_architecture_and_rejects_foreign_only_indexes() {
+        let host = OciIndexDescriptor {
+            digest: "sha256:host".to_owned(),
+            platform: Some(OciPlatform {
+                os: "linux".to_owned(),
+                architecture: OCI_ARCH.to_owned(),
+            }),
+        };
+        let foreign = OciIndexDescriptor {
+            digest: "sha256:foreign".to_owned(),
+            platform: Some(OciPlatform {
+                os: "linux".to_owned(),
+                architecture: "s390x".to_owned(),
+            }),
+        };
+
+        let index = [foreign, host];
+        let chosen = select_platform_manifest(&index).unwrap();
+        assert_eq!(chosen.digest, "sha256:host");
+
+        let only_foreign = [OciIndexDescriptor {
+            digest: "sha256:foreign".to_owned(),
+            platform: Some(OciPlatform {
+                os: "linux".to_owned(),
+                architecture: "s390x".to_owned(),
+            }),
+        }];
+        assert!(
+            select_platform_manifest(&only_foreign)
+                .unwrap_err()
+                .is_oci()
+        );
+    }
+
+    #[test]
+    fn follower_digest_mismatch_keeps_expected_and_actual_digests() {
+        let err = WorkspaceError::oci_digest_mismatch("sha256:aaa", "sha256:bbb");
+        let FlightOutcome::Failed { kind, message } = FlightOutcome::from_error(&err) else {
+            panic!("expected failed outcome");
+        };
+        let rebuilt = kind.into_error(message);
+        let text = rebuilt.to_string();
+        assert!(rebuilt.is_oci_digest_mismatch());
+        assert!(
+            text.contains("sha256:aaa") && text.contains("sha256:bbb"),
+            "{text}"
+        );
+        assert!(!text.contains("expected expected"), "{text}");
+    }
 }

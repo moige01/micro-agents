@@ -74,7 +74,9 @@ The **Runtime** runs as `micro-agents daemon` (production) or `micro-agents dev`
 | --- | --- | --- | --- |
 | **Operator Control API** | `[listeners.operator]` (`uds_path`, optional `http_bind`) | `/api/v1/*`, OpenAPI, embedded Web Dashboard SPA; `/_local/reload` on UDS only | Local UDS (`0600`/`0660`). Non-loopback HTTP requires **RBAC tokens + TLS** (or `trust_proxy_tls = true`), anti-CSRF `Host`/`Origin` checks, and `HttpOnly; SameSite=Strict` cookies. Never accepts raw secret writes over HTTP. |
 | **Webhook Ingress** | `[listeners.webhooks]` (`http_bind`) | Only `POST /webhooks/v1/{trigger}` (everything else returns `404`) | Constant-time HMAC/token verification, `1 MiB` body cap, 5-minute anti-replay window, repository allowlist. |
-| **Observability** | `[listeners.observability]` (`http_bind`) | Only `/healthz`, `/readyz`, `/metrics` (everything else returns `404`) | Read-only monitoring surface; no control or mutation endpoints. |
+| **Observability** | `[listeners.observability]` (`http_bind`) | Only `/healthz`, `/readyz`, `/metrics` (everything else returns `404`) | Read-only monitoring surface; no control or mutation endpoints. Failure details are logged, not returned. |
+
+Every TCP listener applies the same connection limits: a TLS handshake must finish within `10s`, a complete request head (including the idle gap between keep-alive requests) must arrive within `30s`, at most `1024` connections are served at once (further clients wait in the accept backlog), and on shutdown in-flight requests get `5s` to finish before their connections are closed. The Webhook Ingress answers runtime failures with a fixed `"internal error"` detail and logs the cause.
 
 ### Canonical `<runtime_dir>` Directory Layout
 
@@ -107,6 +109,13 @@ Default is `.micro-agents` (typical production: `/var/lib/micro-agents`; local L
 - **Live reload (`SIGHUP` or UDS `/_local/reload`)**: reloads `secrets.enc`/`env_file` and TLS certs (`tls_cert_file` / `tls_key_file`) in place without restarting listeners or interrupting running **Sandboxes**.
 - **Restart vs bundle publish**: modifying `runtime.toml` requires restarting the daemon; manifest updates are applied live via `micro-agents publish`.
 
+### OCI Image Preparation (`images/`)
+
+- **Platform**: from a multi-platform index the host picks `linux/amd64` on x86-64 hosts and `linux/arm64` on aarch64 hosts; an index without that platform fails `image_prep_failed` and lists the platforms it does offer.
+- **Bounded pulls**: manifests are capped at `4 MiB`; layer blobs stream to disk with their digest verified, and every byte (blobs, unpacked files, hardlink copies) counts toward the image size cap. At most `4` pulls run at once by default, and concurrent requests for one digest share a single pull.
+- **Safe unpacking**: layer extraction never follows a symlink below the rootfs (entries, whiteouts and hardlink sources alike), rejects whiteouts whose target name is empty, `.` or `..`, preserves absolute symlinks as links, and applies tar file modes with setuid, setgid and sticky bits stripped (owner read always kept).
+- **ext4 sizing**: the `mke2fs` image reserves a `4 KiB` block per entry plus `25 %` slack and sets the inode count to the entry count, so trees of many small files fit.
+
 ---
 
 ## 4. VMM Backends & Sandbox Lifecycle
@@ -116,8 +125,22 @@ Default is `.micro-agents` (typical production: `/var/lib/micro-agents`; local L
 | Backend | Platform | How It Works | Expected Assets in `<runtime_dir>/assets/` |
 | --- | --- | --- | --- |
 | **`firecracker`** | Linux & WSL 2 (Tier 1) | Spawns one pinned Firecracker (`v1.10.1`) KVM process per **Sandbox** inside a delegated `cgroup v2` leaf (`memory.oom.group=1`) with default strict seccomp and `PR_SET_PDEATHSIG(SIGKILL)`. Supports `isolation_mode = "direct"` (rootless default) or `"jailer"` (hardened chroot/UID for Linux VPS). | `firecracker`, `vmlinux`, `initramfs.cpio.gz` (plus `jailer` for `jailer` mode). |
-| **`vz`** | macOS (Tier 2) | Uses Apple `Virtualization.framework` via dedicated `micro-agents-vz-helper` signed with `com.apple.security.virtualization`, parent-death watchdog, and `VZVirtioSocketDevice` Unix socket bridging. | `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`. |
+| **`vz`** | macOS (Tier 2) | Uses Apple `Virtualization.framework` via dedicated `micro-agents-vz-helper` signed with `com.apple.security.virtualization`, parent-death watchdog, and `VZVirtioSocketDevice` Unix socket bridging. On `SIGTERM`/`SIGINT` the helper asks the guest to stop and forces the stop after `2s`; on parent death it forces the stop immediately. | `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`. |
 | **`fake`** | Any OS (Linux / macOS / Windows) | In-process simulated backend requiring no hypervisor. Default in `micro-agents dev` for fast local testing of **Flows** and manifests. | None. |
+
+Both real backends create the sparse `ext4` scratch disk with `mke2fs` (e2fsprogs) at spawn; it must be on `PATH` (Homebrew `e2fsprogs` paths are also searched on macOS).
+
+### Firecracker `jailer` Mode (`isolation_mode = "jailer"`)
+
+`jailer` chroots Firecracker into `/srv/jailer/firecracker/<id>/root` (`<id>` is the Sandbox ID with `_` replaced by `-`) and drops it to uid/gid `1000` before `exec`. The Runtime daemon must run as root in this mode. Before launch the daemon prepares the chroot:
+
+- Kernel, initramfs, OCI rootfs and Workspace image are hard-linked into the jail (`/vmlinux`, `/initramfs`, `/rootfs.ext4`, `/workspace.ext4`) when world-readable, otherwise copied with owner `1000:1000` mode `0400`. Shared images are never re-owned.
+- The scratch disk is created inside the jail (`/scratch.ext4`, `0600`, owned by the jailed uid).
+- The 5 vsock listeners are bound in the jail's `run/` directory (`/run/vsock.sock_<port>`, `0600`, owned by the jailed uid); the boot plan uses only in-jail paths.
+
+The kernel clears `PR_SET_PDEATHSIG` when `jailer` changes credentials, so each jailed Firecracker also gets a parent-death watchdog: a small forked process holding a pidfd for the VMM and the read end of a pipe whose write end only the daemon holds. When the daemon exits for any reason (including `SIGKILL`), the watchdog `SIGKILL`s the VMM. It requires Linux `5.3+` (`pidfd_open`). `destroy` removes the jail directory and the `jailer` cgroup (`/sys/fs/cgroup/firecracker/<id>`); `reap_orphans` removes `sbx-*` jail directories left by a crashed daemon.
+
+Every Firecracker API request (connect, each boot-plan `PUT`, `SendCtrlAltDel` on stop) is bounded by `5s`.
 
 ### The 5 `virtio-vsock` Ports (Strictly Guest → Host)
 
@@ -128,20 +151,21 @@ Before booting the microVM, the host pre-binds `<sandbox_dir>/vsock.sock_5001`..
 | **`5001`** | **Control & Heartbeats** | `1 MiB` | Lifecycle state machine: `Ready → Prepare → Prepared → Stage → Staged → Exec → Heartbeat / Cancel → Exited → Harvest → Harvested → Shutdown`. |
 | **`5002`** | **Credential Proxy** | Raw TCP stream | Outbound HTTP/HTTPS tunnel (1:1 per connection from guest loopback proxy). Immediately rejected if the **Sandbox** is air-gapped. |
 | **`5003`** | **Consultation RPC** | `4 MiB` | Used by `/opt/micro-agents/bin/ma-consult` for `ListTargets`, `InvokeSync`, `InvokeAsync`, `Cancel`, `FetchArtifact`. Rejected if no consultation targets are authorized. |
-| **`5004`** | **Log Streaming** | `256 KiB` | Opened before `Exec`. Streams `stdout`/`stderr` to live SSE, redacts `ma_sec_*`, spools to Object Store (`1 MiB` head + `9 MiB` tail), and feeds the `cli_profile` parser. |
+| **`5004`** | **Log Streaming** | `256 KiB` | Opened before `Exec`. Streams `stdout`/`stderr` to live SSE, redacts `ma_sec_*` and bound raw secrets (including ones split across frames), spools to Object Store (`1 MiB` head + `9 MiB` tail), and feeds the `cli_profile` parser. The scheduler's in-memory capture keeps at most a `2 MiB` stdout tail and a `10 MiB` combined log tail. |
 | **`5005`** | **Staging & Harvest** | `512 KiB` (`256 KiB` chunks) | Connected on demand during `Stage` (downloads `/run/*`) and `Harvest` (uploads `/run/output.json` and `/run/artifacts/*`). |
 
 ### Guest Supervisor (PID 1) Sequence
 
-1. **Boot & Overlay**: kernel boots `initramfs` with **Guest Supervisor** as PID 1, overlays `/dev/vda` (OCI rootfs `ext4` RO) + `/dev/vdb` (scratch `ext4` RW) onto `/mnt/merged`, mounts `/opt/micro-agents/bin` (containing `ma-consult`) RO (`0555`), and sends `Ready` on port `5001`.
-2. **`Prepare`**: mounts `/dev/vdc` (**Workspace**) at `/workspace` as `MS_RDONLY` (`read_only`) or overlay over scratch (`read_write`). When `egress_enabled = true`, installs the ephemeral proxy CA at `/etc/micro-agents/proxy-ca.pem` (and overlay CA bundle) and starts a loopback proxy `127.0.0.1:<port>` forwarding to port `5002`.
-3. **`Stage`**: connects to port `5005`, downloads staged files to scratch, verifies SHA-256 digests, and mounts input/runtime files read-only (`MS_RDONLY,NOSUID,NODEV,NOEXEC`, `0440`).
-4. **`Exec`**: opens port `5004`, runs `chroot("/mnt/merged")`, `setsid()`, drops privileges to `agent_uid:agent_gid`, and launches the agent CLI with environment precedence `Runtime > manifest > OCI`, emitting periodic `Heartbeat` frames on `5001`.
-5. **`Exited` & `Harvest`**: on exit (or after `Cancel`: `SIGTERM` to `-pgid` → `teardown_grace` → `SIGKILL`), PID 1 reaps the process group, closes `5004`, and sends `Exited`:
+1. **Boot & Overlay**: kernel boots `initramfs` with **Guest Supervisor** as PID 1, overlays `/dev/vda` (OCI rootfs `ext4` RO) + `/dev/vdb` (scratch `ext4` RW) onto `/mnt/merged` with `nosuid,nodev` (setuid binaries and device nodes in the image grant nothing), mounts `/opt/micro-agents/bin` (containing `ma-consult`) RO (`0555`), and sends `Ready` on port `5001`.
+2. **`Prepare`**: rejects `agent_uid = 0` or `agent_gid = 0` with `security_violation`, then mounts `/dev/vdc` (**Workspace**) at `/workspace` as `MS_RDONLY` (`read_only`) or overlay over scratch (`read_write`). When `egress_enabled = true`, installs the ephemeral proxy CA at `/etc/micro-agents/proxy-ca.pem` (and overlay CA bundle) and starts a loopback proxy `127.0.0.1:<port>` forwarding to port `5002`.
+3. **`Stage`**: connects to port `5005` and streams each staged file straight to scratch (never buffered in guest RAM). A file missing from the `StageManifest`, or whose size, SHA-256 or `read_only` flag differs from its manifest entry, is a `security_violation`. Verified input/runtime files are mounted read-only (`MS_RDONLY,NOSUID,NODEV,NOEXEC`, `0440`).
+4. **`Exec`**: opens port `5004`, runs `chroot("/mnt/merged")`, `setsid()`, drops privileges to `agent_uid:agent_gid`, sets `PR_SET_NO_NEW_PRIVS`, and launches the agent CLI with environment precedence `Runtime > manifest > OCI`, emitting periodic `Heartbeat` frames on `5001`.
+5. **`Exited` & `Harvest`**: on exit (or after `Cancel`: `SIGTERM` to `-pgid` → `teardown_grace` → `SIGKILL`), PID 1 `SIGKILL`s every remaining guest process (including descendants that left the process group with `setsid`) and reaps them all, closes `5004`, and sends `Exited`:
    - Exit `0`: host runs `Harvest` on `5005` using safe traversal (`openat` + `O_NOFOLLOW | O_CLOEXEC`, regular files only, max depth 8).
+   - The host accepts only `output.json` and `artifacts/*` paths, rejects a file that sends more bytes than it declared or whose SHA-256 differs from the guest's `FileEnd` digest, and stops a harvest still running after `30s` (the guest stops starting new files after `5s`).
    - Failure / timeout: bounded `5s` diagnostic harvest; `/run/output.json` is never trusted.
    - Cancellation / VMM crash / OOM: skips `Harvest`; preserves port `5004` logs and `Diagnostic Bundle`.
-6. **`Shutdown`**: PID 1 syncs, unmounts, and cleanly powers off the microVM (`exit_code = 0`). Host cleans up cgroup, Sandbox temp dir, Workspace snapshot refcount, and Scheduler lease.
+6. **`Shutdown`**: PID 1 syncs, unmounts, and cleanly powers off the microVM (`exit_code = 0`); a failed `reboot` is reported as an error. Host cleans up cgroup, Sandbox temp dir, Workspace snapshot refcount, and Scheduler lease.
 
 ### `/run/` Contract Inside Every Sandbox
 

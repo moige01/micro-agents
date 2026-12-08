@@ -1,13 +1,16 @@
+#[path = "common/webhook_sig.rs"]
+mod webhook_sig;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use webhook_sig::sign_hmac;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use hmac::{Hmac, Mac};
 use ma_cli::cli::context::CliExitCode;
 use ma_cli::cli::run_cli_with_exit;
 use ma_cli::server::start_daemon_with_connectors;
@@ -23,11 +26,8 @@ use ma_core::traits::SandboxBackend;
 use ma_store::{BundleStore, LocalFsObjectStore};
 use ma_vmm::{FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Default)]
 struct MockProviderState {
@@ -251,12 +251,6 @@ fn build_e2e_bundle() -> ManifestBundle {
     }
 }
 
-fn sign_gh(secret: &[u8], body: &[u8]) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret).unwrap();
-    mac.update(body);
-    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
-}
-
 #[tokio::test]
 async fn cli_rejects_all_flag_on_approve_and_reject_with_exit_code_2() {
     let err = run_cli_with_exit(["micro-agents", "approve", "--all"])
@@ -413,7 +407,10 @@ async fn daemon_webhook_actions_approve_reject_resubmit_and_409_on_supersede_e2e
     let resp = http
         .post(format!("http://{wh_addr}/webhooks/v1/github-pr"))
         .header("X-GitHub-Event", "pull_request")
-        .header("X-Hub-Signature-256", sign_gh(b"gh_secret", &bad_repo_body))
+        .header(
+            "X-Hub-Signature-256",
+            sign_hmac(b"gh_secret", &bad_repo_body),
+        )
         .body(bad_repo_body)
         .send()
         .await
@@ -439,7 +436,7 @@ async fn daemon_webhook_actions_approve_reject_resubmit_and_409_on_supersede_e2e
         .post(format!("http://{wh_addr}/webhooks/v1/github-pr"))
         .header("X-GitHub-Event", "pull_request")
         .header("X-GitHub-Delivery", "e2e-gh-1")
-        .header("X-Hub-Signature-256", sign_gh(b"gh_secret", &gh_body))
+        .header("X-Hub-Signature-256", sign_hmac(b"gh_secret", &gh_body))
         .body(gh_body)
         .send()
         .await

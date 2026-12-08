@@ -14,6 +14,7 @@ use ma_core::domain::SecretBytes;
 use ma_core::traits::SecretProvider;
 use ma_secrets::permissions::atomic_write_owner_only;
 use ma_secrets::{EncryptedFileSecretProvider, EnvFileSecretProvider, MasterKey};
+use zeroize::Zeroizing;
 
 use crate::cli::context::{CliError, OperatorClient, OutputStyle};
 use crate::ipc::LocalIpcClient;
@@ -51,13 +52,17 @@ pub enum SecretsCommand {
         name: String,
     },
     /// Re-encrypt `secrets.enc` under a fresh 256-bit master key and live-reload the daemon.
+    ///
+    /// The new key is written next to its destination as `<key file>.new` before `secrets.enc`
+    /// is touched, and renamed into place afterwards. A generated key needs a destination
+    /// (`--new-key-file` or `secrets.master_key_file`); otherwise the command refuses to rotate.
     RotateKey {
-        /// Optional destination path for the newly generated master key (defaults to `secrets.master_key_file`).
+        /// Destination path for the new master key (defaults to `secrets.master_key_file`).
         #[arg(long)]
         new_key_file: Option<PathBuf>,
-        /// Optional explicit 64-character hex master key to rotate to instead of generating one.
-        #[arg(long)]
-        new_key_hex: Option<String>,
+        /// Name of an environment variable holding the master key (64 hex characters) to rotate to.
+        #[arg(long, value_name = "VAR")]
+        new_key_from_env: Option<String>,
     },
 }
 
@@ -137,32 +142,25 @@ pub async fn execute(
         }
         SecretsCommand::RotateKey {
             new_key_file,
-            new_key_hex,
+            new_key_from_env,
         } => {
             require_local_transport(client, "secrets rotate-key")?;
-            let provider = open_encrypted_store_for_write(config, false)?;
-            let new_key = match new_key_hex {
-                Some(hex_str) => MasterKey::from_encoded(hex_str)
-                    .map_err(|err| CliError::validation(err.to_string()))?,
-                None => MasterKey::generate(),
-            };
             let target_key_file = new_key_file
                 .clone()
                 .or_else(|| config.secrets.master_key_file.clone());
-
-            provider
-                .rotate_key(new_key.clone())
-                .map_err(|err| CliError::operational(err.to_string()))?;
-
-            if let Some(key_path) = &target_key_file {
-                let hex_key = new_key.to_hex();
-                atomic_write_owner_only(key_path, hex_key.as_bytes()).map_err(|err| {
-                    CliError::operational(format!(
-                        "failed writing rotated master key '{}': {err}",
-                        key_path.display()
-                    ))
-                })?;
-            }
+            let new_key = match new_key_from_env {
+                Some(var) => read_master_key_from_env(var)?,
+                None if target_key_file.is_none() => {
+                    return Err(CliError::validation(
+                        "refusing to rotate to a generated master key with nowhere to save it; \
+                         pass --new-key-file <path>, set `secrets.master_key_file`, or supply \
+                         the key with --new-key-from-env <VAR>",
+                    ));
+                }
+                None => MasterKey::generate(),
+            };
+            let provider = open_encrypted_store_for_write(config, false)?;
+            rotate_with_staged_key(&provider, new_key, target_key_file.as_deref())?;
 
             let reloaded = notify_local_daemon_reload(client.local_socket_path()).await;
             if json_output {
@@ -259,6 +257,64 @@ async fn execute_list(
         })
         .collect();
     Ok(lines.join("\n"))
+}
+
+fn read_master_key_from_env(var: &str) -> Result<MasterKey, CliError> {
+    let encoded = Zeroizing::new(std::env::var(var).map_err(|_err| {
+        CliError::validation(format!(
+            "environment variable '{var}' passed to --new-key-from-env is not set"
+        ))
+    })?);
+    MasterKey::from_encoded(&encoded).map_err(|err| {
+        CliError::validation(format!(
+            "environment variable '{var}' does not hold a valid master key: {err}"
+        ))
+    })
+}
+
+/// Re-encrypts `secrets.enc` under `new_key`, persisting the key to `key_file` when given.
+///
+/// The key is staged at `<key_file>.new` before `secrets.enc` changes, so a failure at any
+/// point leaves a key on disk that decrypts the current `secrets.enc`.
+fn rotate_with_staged_key(
+    provider: &EncryptedFileSecretProvider,
+    new_key: MasterKey,
+    key_file: Option<&Path>,
+) -> Result<(), CliError> {
+    let Some(key_path) = key_file else {
+        return provider
+            .rotate_key(new_key)
+            .map_err(|err| CliError::operational(err.to_string()));
+    };
+
+    let staged = staged_key_path(key_path);
+    atomic_write_owner_only(&staged, new_key.to_hex().as_bytes()).map_err(|err| {
+        CliError::operational(format!(
+            "failed staging new master key '{}': {err}",
+            staged.display()
+        ))
+    })?;
+
+    if let Err(err) = provider.rotate_key(new_key) {
+        let _ = fs::remove_file(&staged);
+        return Err(CliError::operational(format!(
+            "failed re-encrypting secrets.enc; the previous master key is still in use: {err}"
+        )));
+    }
+
+    fs::rename(&staged, key_path).map_err(|err| {
+        CliError::operational(format!(
+            "secrets.enc now uses the new master key saved at '{}', but moving it to '{}' failed: {err}",
+            staged.display(),
+            key_path.display()
+        ))
+    })
+}
+
+fn staged_key_path(key_path: &Path) -> PathBuf {
+    let mut name = key_path.as_os_str().to_owned();
+    name.push(".new");
+    PathBuf::from(name)
 }
 
 fn require_local_transport(client: &OperatorClient, op: &str) -> Result<(), CliError> {

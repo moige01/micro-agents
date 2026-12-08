@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
 use std::thread;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -21,15 +21,22 @@ use ma_core::ids::{
     ActionId, AlertId, ArtifactId, BundleDigest, FlowRunId, InvocationId, ObjectKey, SandboxId,
     TriggerEventId,
 };
-use ma_core::traits::{StateStore, StoreError};
+use ma_core::traits::{StateStore, StoreError, SupersededGroup};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
+/// Pending write commands buffered ahead of the single writer thread; when full, writers
+/// wait asynchronously instead of growing memory without bound during a burst.
 const WRITER_QUEUE_CAPACITY: usize = 1024;
+/// Read-only connections served round-robin; WAL readers never block the writer, and four
+/// covers the API, scheduler and flow engine reading concurrently.
 const READER_POOL_SIZE: usize = 4;
+/// Milliseconds a connection waits on a locked database before failing with `SQLITE_BUSY`;
+/// covers WAL checkpoints and the migration transaction at startup.
+const BUSY_TIMEOUT_MS: u32 = 5000;
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 200;
 
@@ -163,7 +170,7 @@ enum WriteCmd {
     InsertTriggerEventAndRuns {
         event: TriggerEvent,
         runs: Vec<FlowRunRecord>,
-        cancel_concurrency_key: Option<String>,
+        supersede: Option<SupersededGroup>,
         reply: oneshot::Sender<Result<bool, StoreError>>,
     },
     InsertFlowRun {
@@ -228,7 +235,7 @@ enum WriteCmd {
 
 struct Inner {
     db_path: PathBuf,
-    writer_tx: SyncSender<WriteCmd>,
+    writer_tx: mpsc::Sender<WriteCmd>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicUsize,
 }
@@ -279,9 +286,9 @@ impl SqliteStateStore {
             .execute_batch(
                 "PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=NORMAL;
-                 PRAGMA foreign_keys=ON;
-                 PRAGMA busy_timeout=5000;",
+                 PRAGMA foreign_keys=ON;",
             )
+            .and_then(|()| writer_conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into())))
             .map_err(|err| StoreError::backend(format!("failed configuring SQLite WAL: {err}")))?;
 
         let tx = writer_conn
@@ -312,17 +319,18 @@ impl SqliteStateStore {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(|err| StoreError::backend(format!("failed opening SQLite reader: {err}")))?;
-            conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")
+            conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))
+                .and_then(|()| conn.execute_batch("PRAGMA query_only=ON;"))
                 .map_err(|err| {
                     StoreError::backend(format!("failed configuring SQLite reader: {err}"))
                 })?;
             readers.push(Mutex::new(conn));
         }
 
-        let (writer_tx, writer_rx) = mpsc::sync_channel::<WriteCmd>(WRITER_QUEUE_CAPACITY);
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WriteCmd>(WRITER_QUEUE_CAPACITY);
         thread::Builder::new()
             .name("ma-sqlite-writer".to_owned())
-            .spawn(move || writer_loop(&mut writer_conn, &writer_rx))
+            .spawn(move || writer_loop(&mut writer_conn, &mut writer_rx))
             .map_err(|err| StoreError::backend(format!("failed spawning writer thread: {err}")))?;
 
         Ok(Self {
@@ -370,6 +378,7 @@ impl SqliteStateStore {
         self.inner
             .writer_tx
             .send(build(tx))
+            .await
             .map_err(|_closed| StoreError::backend("SQLite writer thread closed"))?;
         rx.await
             .map_err(|_dropped| StoreError::backend("SQLite writer dropped reply channel"))?
@@ -382,12 +391,12 @@ impl StateStore for SqliteStateStore {
         &self,
         event: TriggerEvent,
         runs: Vec<FlowRunRecord>,
-        cancel_concurrency_key: Option<String>,
+        supersede: Option<SupersededGroup>,
     ) -> Result<bool, StoreError> {
         self.send_write(|reply| WriteCmd::InsertTriggerEventAndRuns {
             event,
             runs,
-            cancel_concurrency_key,
+            supersede,
             reply,
         })
         .await
@@ -608,21 +617,17 @@ impl StateStore for SqliteStateStore {
     }
 }
 
-fn writer_loop(conn: &mut Connection, rx: &mpsc::Receiver<WriteCmd>) {
-    while let Ok(cmd) = rx.recv() {
+fn writer_loop(conn: &mut Connection, rx: &mut mpsc::Receiver<WriteCmd>) {
+    while let Some(cmd) = rx.blocking_recv() {
         match cmd {
             WriteCmd::InsertTriggerEventAndRuns {
                 event,
                 runs,
-                cancel_concurrency_key,
+                supersede,
                 reply,
             } => {
-                let res = exec_insert_trigger_event_and_runs(
-                    conn,
-                    &event,
-                    &runs,
-                    cancel_concurrency_key.as_deref(),
-                );
+                let res =
+                    exec_insert_trigger_event_and_runs(conn, &event, &runs, supersede.as_ref());
                 let _ = reply.send(res);
             }
             WriteCmd::InsertFlowRun { run, reply } => {
@@ -718,7 +723,7 @@ fn exec_insert_trigger_event_and_runs(
     conn: &mut Connection,
     event: &TriggerEvent,
     runs: &[FlowRunRecord],
-    cancel_concurrency_key: Option<&str>,
+    supersede: Option<&SupersededGroup>,
 ) -> Result<bool, StoreError> {
     with_immediate_tx(conn, |tx| {
         let dup_idem: Option<String> = tx
@@ -766,7 +771,7 @@ fn exec_insert_trigger_event_and_runs(
         )
         .map_err(sql_err)?;
 
-        if let Some(key) = cancel_concurrency_key {
+        if let Some(group) = supersede {
             let now = Utc::now().to_rfc3339();
             tx.execute(
                 "UPDATE actions
@@ -776,18 +781,21 @@ fn exec_insert_trigger_event_and_runs(
                  WHERE flow_run_id IN (
                      SELECT id FROM flow_runs
                      WHERE concurrency_key = ?2
+                       AND flow_name = ?3
                        AND status IN ('queued', 'running', 'waiting_approval')
                  )
                    AND status IN ('pending', 'waiting_approval')",
-                params![now, key],
+                params![now, group.concurrency_key, group.flow_name],
             )
             .map_err(sql_err)?;
             tx.execute(
                 "UPDATE flow_runs
                  SET status = 'cancelled', failure_class = 'cancelled', failure_code = 'superseded',
                      finished_at = ?1
-                 WHERE concurrency_key = ?2 AND status IN ('queued', 'running', 'waiting_approval')",
-                params![now, key],
+                 WHERE concurrency_key = ?2
+                   AND flow_name = ?3
+                   AND status IN ('queued', 'running', 'waiting_approval')",
+                params![now, group.concurrency_key, group.flow_name],
             )
             .map_err(sql_err)?;
         }
@@ -859,7 +867,10 @@ fn exec_update_flow_run_status(
                      error_message = COALESCE(?5, error_message),
                      started_at = COALESCE(started_at, ?6),
                      finished_at = COALESCE(?7, finished_at)
-                 WHERE id = ?8",
+                 WHERE id = ?8
+                   AND (status = ?1
+                        OR status NOT IN ('succeeded', 'failed', 'cancelled', 'rejected_capacity', 'interrupted')
+                        OR (status = 'failed' AND ?1 = 'waiting_approval'))",
                 params![
                     enum_to_str(status)?,
                     output_json.map(to_json_str).transpose()?,
@@ -873,7 +884,21 @@ fn exec_update_flow_run_status(
             )
             .map_err(sql_err)?;
         if rows == 0 {
-            return Err(StoreError::not_found(format!("flow run '{id}'")));
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM flow_runs WHERE id = ?1",
+                    params![id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_err)?;
+            return match current {
+                Some(current) => Err(StoreError::conflict(format!(
+                    "flow run '{id}' is already terminal with status '{current}'; refusing transition to '{}'",
+                    enum_to_str(status)?
+                ))),
+                None => Err(StoreError::not_found(format!("flow run '{id}'"))),
+            };
         }
         if status == FlowRunStatus::Cancelled {
             let cancel_reason =
@@ -1755,12 +1780,8 @@ fn decode_cursor(raw: &str) -> Result<PageCursor, StoreError> {
         .map_err(|err| StoreError::invalid_input(format!("malformed pagination cursor: {err}")))
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "used directly as map_err(sql_err) callback"
-)]
 fn sql_err(err: rusqlite::Error) -> StoreError {
-    StoreError::backend(format!("SQLite error: {err}"))
+    StoreError::backend(format!("SQLite error: {err}")).with_source(err)
 }
 
 fn to_json_str<T: Serialize>(value: &T) -> Result<String, StoreError> {

@@ -126,7 +126,10 @@ pub async fn execute_approve(
     let resp = client
         .request(
             Method::POST,
-            &format!("/api/v1/actions/{action_id}/approve"),
+            &format!(
+                "/api/v1/actions/{}/approve",
+                super::encode_path_segment(action_id)
+            ),
             None,
             None,
         )
@@ -171,7 +174,10 @@ pub async fn execute_reject(
     let resp = client
         .request(
             Method::POST,
-            &format!("/api/v1/actions/{action_id}/reject"),
+            &format!(
+                "/api/v1/actions/{}/reject",
+                super::encode_path_segment(action_id)
+            ),
             Some(&body),
             None,
         )
@@ -211,24 +217,15 @@ pub async fn execute_actions(
             limit,
             cursor,
         } => {
-            let mut route = "/api/v1/actions".to_owned();
-            let mut params = Vec::new();
-            if let Some(st) = status {
-                params.push(format!("status={st}"));
-            }
-            if let Some(run_id) = flow_run {
-                params.push(format!("flow_run_id={run_id}"));
-            }
-            if let Some(lim) = limit {
-                params.push(format!("limit={lim}"));
-            }
-            if let Some(cur) = cursor {
-                params.push(format!("cursor={cur}"));
-            }
-            if !params.is_empty() {
-                route.push('?');
-                route.push_str(&params.join("&"));
-            }
+            let route = super::with_query(
+                "/api/v1/actions",
+                &[
+                    ("status", status.clone()),
+                    ("flow_run_id", flow_run.clone()),
+                    ("limit", limit.map(|lim| lim.to_string())),
+                    ("cursor", cursor.clone()),
+                ],
+            );
 
             let resp = client.request(Method::GET, &route, None, None).await?;
             if !resp.status.is_success() {
@@ -268,7 +265,10 @@ pub async fn execute_actions(
             let resp = client
                 .request(
                     Method::POST,
-                    &format!("/api/v1/actions/{action_id}/resubmit"),
+                    &format!(
+                        "/api/v1/actions/{}/resubmit",
+                        super::encode_path_segment(action_id)
+                    ),
                     None,
                     None,
                 )

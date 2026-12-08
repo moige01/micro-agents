@@ -16,7 +16,14 @@ use serde_json::json;
 
 use crate::triggers::{IngestError, IngestOutcome, TriggerIngestor};
 
+/// Cursor scope under which each Cron Trigger stores its last evaluated tick.
 const CRON_CURSOR_SCOPE: &str = "cron";
+
+/// Most catch-up ticks emitted for one trigger in one evaluation window.
+///
+/// Bounds the burst after a long daemon outage (a per-minute schedule down for a day would
+/// otherwise emit 1440 events at once); the watermark advances past the emitted ticks and the
+/// next tick evaluates the remainder.
 const MAX_TICKS_PER_WINDOW: usize = 1000;
 
 /// Error returned while parsing or evaluating a Cron Trigger schedule.
@@ -184,9 +191,13 @@ impl CronRunner {
     /// Evaluates all `cron` triggers in `bundle` as of `now`, initializing missing cursors at
     /// `now` (zero historical backfill) and dispatching every newly due tick.
     ///
+    /// Each trigger is evaluated independently: a failing trigger is logged and does not stop
+    /// the triggers after it from firing.
+    ///
     /// # Errors
     ///
-    /// Returns [`CronError`] if a cron schedule is invalid or persistence/dispatch fails.
+    /// Returns the first [`CronError`] encountered (an invalid schedule, or a persistence or
+    /// dispatch failure) after every trigger has been evaluated.
     pub async fn tick_once(
         &self,
         bundle: &ManifestBundle,
@@ -194,6 +205,7 @@ impl CronRunner {
         now: DateTime<Utc>,
     ) -> Result<Vec<IngestOutcome>, CronError> {
         let mut outcomes = Vec::new();
+        let mut first_error = None;
         for trigger in &bundle.triggers {
             if trigger.connector != "cron" {
                 continue;
@@ -201,47 +213,70 @@ impl CronRunner {
             let Some(schedule) = trigger.schedule.as_deref() else {
                 continue;
             };
-
-            let cursor = self
-                .state
-                .get_cursor(&trigger.name, CRON_CURSOR_SCOPE)
-                .await?;
-            let Some(existing) = cursor else {
-                // Initialize watermark at "now" with zero historical backfill.
-                self.state
-                    .set_cursor(CursorRecord {
-                        trigger_name: trigger.name.clone(),
-                        scope: CRON_CURSOR_SCOPE.to_owned(),
-                        cursor: now.to_rfc3339(),
-                        updated_at: now,
-                    })
-                    .await?;
-                continue;
-            };
-
-            let since = DateTime::parse_from_rfc3339(&existing.cursor)
-                .map_or(now, |dt| dt.with_timezone(&Utc));
-            let ticks = due_ticks(schedule, since, now)?;
-            for tick in &ticks {
-                let event = build_cron_event(trigger, schedule, *tick);
-                let outcome = self
-                    .ingestor
-                    .dispatch_canonical_event(bundle, bundle_digest, event)
-                    .await?;
-                outcomes.push(outcome);
-            }
-            if let Some(&last_tick) = ticks.last() {
-                self.state
-                    .set_cursor(CursorRecord {
-                        trigger_name: trigger.name.clone(),
-                        scope: CRON_CURSOR_SCOPE.to_owned(),
-                        cursor: last_tick.to_rfc3339(),
-                        updated_at: now,
-                    })
-                    .await?;
+            if let Err(err) = self
+                .tick_trigger(bundle, bundle_digest, trigger, schedule, now, &mut outcomes)
+                .await
+            {
+                tracing::warn!(
+                    name: "cron.tick.trigger_failed",
+                    trigger = %trigger.name,
+                    error = %err,
+                    "cron trigger {{trigger}} failed; continuing with remaining triggers"
+                );
+                first_error.get_or_insert(err);
             }
         }
-        Ok(outcomes)
+        first_error.map_or(Ok(outcomes), Err)
+    }
+
+    async fn tick_trigger(
+        &self,
+        bundle: &ManifestBundle,
+        bundle_digest: &BundleDigest,
+        trigger: &TriggerManifest,
+        schedule: &str,
+        now: DateTime<Utc>,
+        outcomes: &mut Vec<IngestOutcome>,
+    ) -> Result<(), CronError> {
+        let cursor = self
+            .state
+            .get_cursor(&trigger.name, CRON_CURSOR_SCOPE)
+            .await?;
+        let Some(existing) = cursor else {
+            // Initialize watermark at "now" with zero historical backfill.
+            self.state
+                .set_cursor(CursorRecord {
+                    trigger_name: trigger.name.clone(),
+                    scope: CRON_CURSOR_SCOPE.to_owned(),
+                    cursor: now.to_rfc3339(),
+                    updated_at: now,
+                })
+                .await?;
+            return Ok(());
+        };
+
+        let since =
+            DateTime::parse_from_rfc3339(&existing.cursor).map_or(now, |dt| dt.with_timezone(&Utc));
+        let ticks = due_ticks(schedule, since, now)?;
+        for tick in &ticks {
+            let event = build_cron_event(trigger, schedule, *tick);
+            let outcome = self
+                .ingestor
+                .dispatch_canonical_event(bundle, bundle_digest, event)
+                .await?;
+            outcomes.push(outcome);
+        }
+        if let Some(&last_tick) = ticks.last() {
+            self.state
+                .set_cursor(CursorRecord {
+                    trigger_name: trigger.name.clone(),
+                    scope: CRON_CURSOR_SCOPE.to_owned(),
+                    cursor: last_tick.to_rfc3339(),
+                    updated_at: now,
+                })
+                .await?;
+        }
+        Ok(())
     }
 
     /// Dispatches all ticks for a named `cron` trigger within `(since, until]` directly without

@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod github;
 pub mod gitlab;
+mod http;
 pub mod normalize;
 pub mod poller;
 pub mod registry;

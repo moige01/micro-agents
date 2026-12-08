@@ -4,6 +4,7 @@ pub mod actions;
 pub mod alerts;
 pub mod audit;
 pub mod auth;
+pub mod bundle_cache;
 pub mod bundles;
 pub mod catalog;
 pub mod dashboard;
@@ -35,7 +36,9 @@ use ma_flow::FlowRunner;
 use ma_flow::cron::CronRunner;
 use ma_flow::triggers::{TriggerIngestor, TriggerIngestorConfig};
 use ma_obs::otlp::{OtlpExporterConfig, OtlpHttpExporter};
-use ma_obs::rollups::{DEFAULT_1M_TTL_DAYS, RollupStoreConfig, SqliteMetricsStore};
+use ma_obs::rollups::{
+    DEFAULT_1H_TTL_DAYS, DEFAULT_1M_TTL_DAYS, RollupStoreConfig, SqliteMetricsStore,
+};
 use ma_obs::service::{ObservabilityService, ObservabilityServiceConfig};
 use ma_proxy::audit::{DEFAULT_AUDIT_TTL_DAYS, SqliteAuditStore};
 use ma_proxy::ssrf::Dialer;
@@ -58,11 +61,27 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ipc::bind_local_ipc;
 use crate::server::auth::{IdempotencyCache, OperatorAuthState};
+use crate::server::bundle_cache::ActiveBundleCache;
 use crate::server::listeners::{
     ReloadHandle, ReloadableCertResolver, build_observability_router, build_operator_http_router,
     build_operator_uds_router, build_webhook_router, spawn_bound_http_listener,
     spawn_http_listener, validate_operator_http_bind,
 };
+
+/// How long the VMM spawn circuit breaker stays open before probing the backend again.
+const SPAWN_BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+/// How often the scheduler looks for queued Invocations; short enough to feel immediate.
+const SCHEDULER_DISPATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Connector polling cadence; conditional `ETag` requests keep this within provider rate limits.
+const CONNECTOR_POLL_INTERVAL: Duration = Duration::from_secs(30);
+/// Live fleet ring-buffer sampling cadence shown on the dashboard.
+const LIVE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// Orphan Sandbox sweep cadence after the startup sweep.
+const ORPHAN_REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// Audit and `1m` rollup shards are weekly, so an hourly retention sweep is ample.
+const TELEMETRY_RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
+/// Due cron ticks are computed from the last cursor, so each schedule fires at most this late.
+const CRON_TICK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Shared application state injected into every Operator API route handler.
 #[derive(Clone)]
@@ -101,6 +120,10 @@ pub struct AppState {
     pub scheduler: SandboxScheduler,
     /// UTC timestamp when the daemon initialized.
     pub started_at: DateTime<Utc>,
+    /// Parsed active manifest bundle, reused until another bundle is activated.
+    pub active_bundle: ActiveBundleCache,
+    /// Whether Flow Runs may use `source: local_path` Workspaces (set only by `micro-agents dev`).
+    pub allow_local_path_workspaces: bool,
 }
 
 impl Debug for AppState {
@@ -109,6 +132,10 @@ impl Debug for AppState {
             .field("runtime_dir", &self.config.runtime_dir)
             .field("backend", &self.backend.name())
             .field("started_at", &self.started_at)
+            .field(
+                "allow_local_path_workspaces",
+                &self.allow_local_path_workspaces,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -130,6 +157,9 @@ pub struct DaemonOptions {
     pub oci_cache: Option<OciImageCache>,
     /// Optional custom [`ResourceProbe`] (defaults to platform `MacosResourceProbe` / `CgroupResourceProbe`).
     pub resource_probe: Option<Arc<dyn ResourceProbe>>,
+    /// Permits `source: local_path` Workspaces, which snapshot host directories into Sandboxes.
+    /// Only `micro-agents dev` sets it; every other daemon refuses such Flow Runs.
+    pub allow_local_path_workspaces: bool,
 }
 
 impl Default for DaemonOptions {
@@ -142,6 +172,7 @@ impl Default for DaemonOptions {
             retry_backoff: None,
             oci_cache: None,
             resource_probe: None,
+            allow_local_path_workspaces: false,
         }
     }
 }
@@ -153,6 +184,10 @@ impl Debug for DaemonOptions {
             .field("has_proxy_dialer", &self.proxy_dialer.is_some())
             .field("allow_insecure_http_git", &self.allow_insecure_http_git)
             .field("has_resource_probe", &self.resource_probe.is_some())
+            .field(
+                "allow_local_path_workspaces",
+                &self.allow_local_path_workspaces,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -477,13 +512,8 @@ pub async fn start_daemon_with_options(
         app_state.scheduler.clone(),
         shutdown.clone(),
     ));
-    let flow_active = Arc::clone(app_state.flow_runner.active_sandboxes());
-    let flow_active_provider: ActiveSandboxProvider = Arc::new(move || {
-        flow_active
-            .iter()
-            .map(|entry| entry.key().clone())
-            .collect()
-    });
+    let flow_active = app_state.flow_runner.active_sandboxes();
+    let flow_active_provider: ActiveSandboxProvider = Arc::new(move || flow_active.ids());
     let reaper = app_state
         .scheduler
         .orphan_reaper_with_active(Arc::clone(&flow_active_provider));
@@ -579,10 +609,14 @@ pub async fn start_daemon_with_options(
 
 /// Opens the configured host [`SecretProvider`] (`env_file` or `encrypted_file`).
 ///
+/// For `encrypted_file`, a fresh master key is generated only when no key source is configured
+/// and `secrets.enc` does not exist yet. A configured key that is missing or malformed is an
+/// error, both here and when the provider later reloads its key.
+///
 /// # Errors
 ///
-/// Returns an error when the provider type is unknown, `env_file` is missing, or an existing
-/// `secrets.enc` file cannot be unlocked with the configured master key.
+/// Returns an error when the provider type is unknown, `env_file` is missing, a configured
+/// master key cannot be read, or an existing `secrets.enc` cannot be unlocked.
 pub fn open_secret_provider(
     config: &RuntimeConfig,
     env_vars: &BTreeMap<String, String>,
@@ -603,7 +637,13 @@ pub fn open_secret_provider(
             let env_snapshot = env_vars.clone();
             let key = match MasterKey::load_from_sources(master_key_file.as_deref(), env_vars) {
                 Ok(k) => k,
-                Err(_) if !secrets_path.exists() => MasterKey::generate(),
+                Err(err) if err.is_not_found() && !secrets_path.exists() => {
+                    tracing::warn!(
+                        path = %secrets_path.display(),
+                        "no master key configured; generating an in-memory key for a new encrypted secrets store, which cannot be reopened after restart unless a master key is configured"
+                    );
+                    MasterKey::generate()
+                }
                 Err(err) => {
                     return Err(err).with_context(|| {
                         format!(
@@ -627,8 +667,8 @@ pub fn open_secret_provider(
                         merged_env.entry(k).or_insert(v);
                     }
                     match MasterKey::load_from_sources(master_key_file.as_deref(), &merged_env) {
-                        Ok(loaded) => Ok(loaded),
-                        Err(_) => Ok(fallback_key.clone()),
+                        Err(err) if err.is_not_found() => Ok(fallback_key.clone()),
+                        loaded => loaded,
                     }
                 }));
             Ok(Arc::new(provider))
@@ -753,8 +793,8 @@ fn build_app_state(
         state: Arc::clone(&state_store) as Arc<dyn StateStore>,
         objects: Arc::clone(&obj_store) as Arc<dyn ObjectStore>,
         preparer: Arc::new(preparer.clone()),
-        breaker_cooldown: Duration::from_secs(30),
-        dispatch_poll_interval: Duration::from_millis(250),
+        breaker_cooldown: SPAWN_BREAKER_COOLDOWN,
+        dispatch_poll_interval: SCHEDULER_DISPATCH_POLL_INTERVAL,
         max_sandboxes_per_flow: None,
     })
     .context("failed starting burst SandboxScheduler")?;
@@ -771,7 +811,8 @@ fn build_app_state(
     .with_secrets(Arc::clone(&secret_provider))
     .with_audit_store(Arc::clone(&audit_store))
     .with_observability(observability.clone())
-    .with_proxy_network(options.proxy_dialer, options.proxy_upstream_tls);
+    .with_proxy_network(options.proxy_dialer, options.proxy_upstream_tls)
+    .with_local_path_workspaces(options.allow_local_path_workspaces);
     if options.oci_cache.is_some() || matches!(backend.name(), "firecracker" | "vz") {
         flow_runner = flow_runner.with_oci_cache(oci_cache.clone());
     }
@@ -817,6 +858,8 @@ fn build_app_state(
         preparer,
         scheduler,
         started_at: Utc::now(),
+        active_bundle: ActiveBundleCache::new(),
+        allow_local_path_workspaces: options.allow_local_path_workspaces,
     };
     Ok((app_state, cron_runner, poller, sqlite_audit))
 }
@@ -828,7 +871,7 @@ fn spawn_poller_task(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        let mut interval = tokio::time::interval(CONNECTOR_POLL_INTERVAL);
         // Skip the immediate first tick on startup unless polling triggers are active.
         interval.tick().await;
         loop {
@@ -877,7 +920,7 @@ fn spawn_live_sampler_task(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut interval = tokio::time::interval(LIVE_SAMPLE_INTERVAL);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -897,7 +940,7 @@ fn spawn_orphan_reaper_task(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(ORPHAN_REAP_INTERVAL);
         // Startup sweep already ran inside `recover_on_startup`; wait one period for the next sweep.
         interval.tick().await;
         loop {
@@ -920,7 +963,7 @@ fn spawn_telemetry_retention_task(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        let mut interval = tokio::time::interval(TELEMETRY_RETENTION_INTERVAL);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -938,6 +981,12 @@ fn spawn_telemetry_retention_task(
                     {
                         tracing::warn!(%err, "1m telemetry rollup shard retention sweep failed");
                     }
+                    if let Err(err) = metrics_store
+                        .expire_1h_rollups_before(now, DEFAULT_1H_TTL_DAYS)
+                        .await
+                    {
+                        tracing::warn!(%err, "1h telemetry rollup retention sweep failed");
+                    }
                 }
             }
         }
@@ -951,7 +1000,7 @@ fn spawn_cron_task(
     shutdown: CancellationToken,
 ) -> tokio::task::JoinHandle<Result<()>> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        let mut interval = tokio::time::interval(CRON_TICK_INTERVAL);
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => break,

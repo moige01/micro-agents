@@ -13,7 +13,7 @@ use hmac::{Hmac, Mac};
 use ma_connectors::{ActionExecutor, ConnectorRegistry, GithubConnector, GitlabConnector};
 use ma_core::config::CredentialProfile;
 use ma_core::domain::{ActionStatus, FailureClass, FlowRunStatus};
-use ma_core::ids::BundleDigest;
+use ma_core::ids::{BundleDigest, FlowRunId};
 use ma_core::manifest::{
     ActionApproval, AgentManifest, CliConfig, CliProfile, ConcurrencyConfig, ConcurrencyConflict,
     EgressPolicy, FlowManifest, FlowStep, FlowTriggerBinding, ManifestBundle, OutputMode,
@@ -471,14 +471,8 @@ async fn single_cross_provider_pr_review_flow_runs_identically_for_github_and_gi
     };
 
     // Wait for background run to finish
-    for _ in 0..50 {
-        let r = store.get_flow_run(&gh_run_id).await.unwrap().unwrap();
-        if r.status.is_terminal() {
-            assert_eq!(r.status, FlowRunStatus::Succeeded);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let status = wait_for_status(store.as_ref(), &gh_run_id, FlowRunStatus::is_terminal).await;
+    assert_eq!(status, FlowRunStatus::Succeeded);
     assert_eq!(vcs_state.lock().unwrap().gh_reviews.len(), 1);
 
     // 3. GitLab MR webhook -> verdict == approve -> parks Flow Run in waiting_approval
@@ -535,17 +529,10 @@ async fn single_cross_provider_pr_review_flow_runs_identically_for_github_and_gi
         other => panic!("expected Accepted, got {other:?}"),
     };
 
-    for _ in 0..50 {
-        let r = store.get_flow_run(&gl_run_1).await.unwrap().unwrap();
-        if r.status == FlowRunStatus::WaitingApproval {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(
-        store.get_flow_run(&gl_run_1).await.unwrap().unwrap().status,
-        FlowRunStatus::WaitingApproval
-    );
+    wait_for_status(store.as_ref(), &gl_run_1, |s| {
+        s == FlowRunStatus::WaitingApproval
+    })
+    .await;
     let gl_actions = store.list_actions_for_run(&gl_run_1).await.unwrap();
     assert_eq!(gl_actions.len(), 1);
     assert_eq!(gl_actions[0].status, ActionStatus::WaitingApproval);
@@ -626,14 +613,8 @@ async fn single_cross_provider_pr_review_flow_runs_identically_for_github_and_gi
     assert!(conflict.is_conflict());
 
     // Wait for superseding run to finish and post GitLab note
-    for _ in 0..50 {
-        let r = store.get_flow_run(&gl_run_2).await.unwrap().unwrap();
-        if r.status.is_terminal() {
-            assert_eq!(r.status, FlowRunStatus::Succeeded);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let status = wait_for_status(store.as_ref(), &gl_run_2, FlowRunStatus::is_terminal).await;
+    assert_eq!(status, FlowRunStatus::Succeeded);
     assert_eq!(vcs_state.lock().unwrap().gl_notes.len(), 1);
 }
 
@@ -713,4 +694,23 @@ async fn action_target_binding_rejects_untrusted_step_output_references_per_adr_
 
     assert_eq!(result.flow_run.status, FlowRunStatus::Failed);
     assert_eq!(result.flow_run.failure_class, Some(FailureClass::Policy));
+}
+
+/// Polls `run_id` until its status satisfies `done`, panicking after a 10 s deadline.
+async fn wait_for_status(
+    store: &dyn StateStore,
+    run_id: &FlowRunId,
+    done: impl Fn(FlowRunStatus) -> bool,
+) -> FlowRunStatus {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = store.get_flow_run(run_id).await.unwrap().unwrap().status;
+            if done(status) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("flow run {run_id:?} never reached the expected status"))
 }

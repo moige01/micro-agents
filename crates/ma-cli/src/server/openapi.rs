@@ -131,6 +131,7 @@ fn spec_list_bundles() {}
     path = "/api/v1/bundles",
     responses(
         (status = 201, description = "Validates and publishes an immutable manifest bundle"),
+        (status = 403, description = "Dev-mode publish over HTTP without the admin role", body = OpenApiProblemDetails),
         (status = 422, description = "Manifest validation failed", body = OpenApiProblemDetails)
     ),
     tag = "bundles"
@@ -168,8 +169,10 @@ fn spec_list_flows() {}
     path = "/api/v1/flows/{name}/runs",
     params(("name" = String, Path, description = "Flow manifest name")),
     responses(
-        (status = 202, description = "Creates and dispatches a Flow Run"),
-        (status = 404, description = "Flow not found", body = OpenApiProblemDetails)
+        (status = 201, description = "Runs the Flow to completion and returns the finished Flow Run"),
+        (status = 403, description = "Flow uses a local_path workspace outside `micro-agents dev`", body = OpenApiProblemDetails),
+        (status = 404, description = "Flow not found", body = OpenApiProblemDetails),
+        (status = 409, description = "Idempotency-Key reused with another payload or still in progress", body = OpenApiProblemDetails)
     ),
     tag = "flow-runs"
 )]

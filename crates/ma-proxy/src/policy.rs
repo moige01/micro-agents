@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobMatcher};
 use http::Method;
 use ma_core::config::{CredentialProfile, EgressCeilingConfig};
 use ma_core::manifest::SecretBinding;
 use ma_secrets::SentinelToken;
 use parking_lot::Mutex;
+use subtle::ConstantTimeEq;
 
 use crate::ProxyError;
 
@@ -151,9 +152,11 @@ pub struct CredentialBinding {
     pub sentinel: SentinelToken,
     /// Logical secret name looked up in `SecretProvider` strictly on authorized hosts.
     pub secret_name: String,
-    /// Authorized destination hosts (exact or glob patterns).
+    /// Authorized destination hosts (exact or glob patterns, optionally `host:port`; port `443`
+    /// when none is given).
     pub allowed_hosts: Vec<String>,
-    /// Optional target HTTP header name.
+    /// Header that carries the token; when set, the token is substituted only when it is that
+    /// header's whole value (`prefix + token`).
     pub header: Option<String>,
     /// Optional header value prefix (for example `"Bearer "`).
     pub prefix: Option<String>,
@@ -200,23 +203,192 @@ pub enum HostDecision {
     },
 }
 
+/// Destination port matched by an allow, credential or L7 rule that names no port.
+///
+/// Egress is HTTPS-first: a rule such as `registry.npmjs.org` permits only TLS on `443`, and any
+/// other port (including plaintext `80`) must be spelled out as `host:port`. Ceiling deny rules
+/// without a port apply to every port.
+pub const DEFAULT_EGRESS_PORT: u16 = 443;
+
+/// Longest DNS name accepted by [`canonical_host`] (RFC 1035 §2.3.4, excluding the root dot).
+const MAX_HOST_NAME_LEN: usize = 253;
+/// Longest single DNS label accepted by [`canonical_host`] (RFC 1035 §2.3.4).
+const MAX_HOST_LABEL_LEN: usize = 63;
+
+/// Returns the canonical form of a destination host, or `None` when it is not a valid host.
+///
+/// IP literals (optionally bracketed IPv6) are returned in their standard textual form. DNS
+/// names are lowercased, lose one trailing root dot, and must consist of 1–63 character
+/// letter-digit-hyphen labels that neither start nor end with `-`. Anything else, such as
+/// whitespace, wildcards, underscores or empty labels, is rejected so that policy matching,
+/// SNI verification and the upstream dial all see the same name.
+///
+/// # Examples
+///
+/// ```
+/// use ma_proxy::policy::canonical_host;
+///
+/// assert_eq!(canonical_host("PasteBin.COM.").as_deref(), Some("pastebin.com"));
+/// assert_eq!(canonical_host("[::1]").as_deref(), Some("::1"));
+/// assert_eq!(canonical_host("a..b"), None);
+/// ```
+#[must_use]
+pub fn canonical_host(raw: &str) -> Option<String> {
+    if let Some(inner) = raw.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .ok()
+            .map(|ip| ip.to_string());
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    let lowered = raw.to_ascii_lowercase();
+    let name = lowered.strip_suffix('.').unwrap_or(&lowered);
+    if name.is_empty() || name.len() > MAX_HOST_NAME_LEN {
+        return None;
+    }
+    let labels_valid = name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= MAX_HOST_LABEL_LEN
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    });
+    labels_valid.then(|| name.to_owned())
+}
+
+/// One compiled host rule: a case-insensitive host glob and the port it is limited to.
+#[derive(Debug, Clone)]
+struct HostRule {
+    host: GlobMatcher,
+    /// `None` matches every port (ceiling deny rules without an explicit port).
+    port: Option<u16>,
+}
+
+/// Ordered set of [`HostRule`]s parsed from `host`, `host:port` or `[v6]:port` patterns.
+#[derive(Debug, Clone, Default)]
+struct HostRules {
+    rules: Vec<HostRule>,
+}
+
+/// Port applied to a rule pattern that names no port.
+#[derive(Debug, Clone, Copy)]
+enum UnportedRule {
+    /// Deny rules: the pattern applies to every port.
+    AnyPort,
+    /// Allow rules: the pattern applies to [`DEFAULT_EGRESS_PORT`] only.
+    DefaultPort,
+}
+
+impl HostRules {
+    fn compile(patterns: &[String], unported: UnportedRule) -> Result<Self, ProxyError> {
+        let mut rules = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            if let Some(rule) = compile_host_rule(pattern, unported)? {
+                rules.push(rule);
+            }
+        }
+        Ok(Self { rules })
+    }
+
+    fn matches(&self, host: &str, port: u16) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.port.is_none_or(|p| p == port) && rule.host.is_match(host))
+    }
+
+    fn matches_host_any_port(&self, host: &str) -> bool {
+        self.rules.iter().any(|rule| rule.host.is_match(host))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+}
+
+fn compile_host_rule(
+    pattern: &str,
+    unported: UnportedRule,
+) -> Result<Option<HostRule>, ProxyError> {
+    let Some((host, port)) = split_rule_pattern(pattern)? else {
+        return Ok(None);
+    };
+    let port = port.or(match unported {
+        UnportedRule::AnyPort => None,
+        UnportedRule::DefaultPort => Some(DEFAULT_EGRESS_PORT),
+    });
+    Ok(Some(HostRule {
+        host: compile_glob(&host)?.compile_matcher(),
+        port,
+    }))
+}
+
+/// Splits an egress rule into its lowercase host glob and optional port.
+///
+/// Returns `Ok(None)` for a blank pattern. A bare IPv6 literal (more than one `:`) has no port;
+/// an IPv6 literal with a port is written `[addr]:port`.
+fn split_rule_pattern(pattern: &str) -> Result<Option<(String, Option<u16>)>, ProxyError> {
+    let trimmed = pattern.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parse_port = |raw: &str| {
+        raw.parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| ProxyError::config(format!("invalid port in egress rule '{pattern}'")))
+    };
+    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest.split_once(']').ok_or_else(|| {
+            ProxyError::config(format!(
+                "unterminated IPv6 literal in egress rule '{pattern}'"
+            ))
+        })?;
+        let port = match after {
+            "" => None,
+            other => Some(parse_port(other.strip_prefix(':').ok_or_else(|| {
+                ProxyError::config(format!("invalid egress rule '{pattern}'"))
+            })?)?),
+        };
+        (host.to_owned(), port)
+    } else if trimmed.matches(':').count() == 1 {
+        let (host, raw_port) = trimmed
+            .split_once(':')
+            .expect("pattern with exactly one ':' must split");
+        (host.to_owned(), Some(parse_port(raw_port)?))
+    } else {
+        (trimmed, None)
+    };
+    let host = host.strip_suffix('.').map(str::to_owned).unwrap_or(host);
+    if host.is_empty() {
+        return Err(ProxyError::config(format!(
+            "egress rule '{pattern}' names no host"
+        )));
+    }
+    Ok(Some((host, port)))
+}
+
 #[derive(Debug, Clone)]
 struct CompiledCredential {
     binding: CredentialBinding,
-    host_matcher: GlobSet,
+    host_rules: HostRules,
 }
 
 #[derive(Debug, Clone)]
 struct CompiledL7Rule {
-    matcher: GlobMatcher,
+    rules: HostRules,
     profile: L7Profile,
 }
 
 /// Effective default-deny Egress Policy compiled for a single Sandbox Invocation.
 #[derive(Debug, Clone)]
 pub struct EffectiveEgressPolicy {
-    deny_set: GlobSet,
-    plain_allow_set: GlobSet,
+    deny_set: HostRules,
+    plain_allow_set: HostRules,
     credentials: Vec<CompiledCredential>,
     l7_rules: Vec<CompiledL7Rule>,
     exfiltration_mode: ExfiltrationMode,
@@ -257,17 +429,20 @@ impl EffectiveEgressPolicy {
         self.has_any_permitted_target
     }
 
-    /// Evaluates `host` against global ceiling denies, MITM rules, and plain allowlist rules.
+    /// Evaluates `host:port` against global ceiling denies, MITM rules, and plain allowlist rules.
+    ///
+    /// The host is first passed through [`canonical_host`]; a host that is not canonicalizable
+    /// is denied with `invalid_host`. A host matched by some rule only on another port is denied
+    /// with `port_not_allowed`.
     #[must_use]
-    pub fn evaluate_host(&self, host: &str) -> HostDecision {
-        let normalized = host.trim().to_ascii_lowercase();
-        if normalized.is_empty() {
+    pub fn evaluate_host(&self, host: &str, port: u16) -> HostDecision {
+        let Some(normalized) = canonical_host(host) else {
             return HostDecision::Deny {
-                reason: "empty_host",
+                reason: "invalid_host",
             };
-        }
+        };
 
-        if self.deny_set.is_match(&normalized) {
+        if self.deny_set.matches(&normalized, port) {
             return HostDecision::Deny {
                 reason: "ceiling_deny_domain",
             };
@@ -276,13 +451,13 @@ impl EffectiveEgressPolicy {
         let matched_l7 = self
             .l7_rules
             .iter()
-            .find(|rule| rule.matcher.is_match(&normalized))
+            .find(|rule| rule.rules.matches(&normalized, port))
             .map(|rule| rule.profile.clone());
 
         let matched_cred = self
             .credentials
             .iter()
-            .any(|cred| cred.host_matcher.is_match(&normalized));
+            .any(|cred| cred.host_rules.matches(&normalized, port));
 
         if matched_cred || matched_l7.is_some() {
             return HostDecision::SelectiveMitm {
@@ -290,8 +465,23 @@ impl EffectiveEgressPolicy {
             };
         }
 
-        if self.plain_allow_set.is_match(&normalized) {
+        if self.plain_allow_set.matches(&normalized, port) {
             return HostDecision::BlindTunnel;
+        }
+
+        let host_known_on_other_port = self.plain_allow_set.matches_host_any_port(&normalized)
+            || self
+                .credentials
+                .iter()
+                .any(|cred| cred.host_rules.matches_host_any_port(&normalized))
+            || self
+                .l7_rules
+                .iter()
+                .any(|rule| rule.rules.matches_host_any_port(&normalized));
+        if host_known_on_other_port {
+            return HostDecision::Deny {
+                reason: "port_not_allowed",
+            };
         }
 
         HostDecision::Deny {
@@ -328,21 +518,28 @@ impl EffectiveEgressPolicy {
     pub fn find_credential_by_sentinel(&self, token: &str) -> Option<&CredentialBinding> {
         self.credentials
             .iter()
-            .find(|cred| cred.binding.sentinel.expose_str() == token)
+            .find(|cred| sentinel_eq(&cred.binding.sentinel, token))
             .map(|cred| &cred.binding)
     }
 
-    /// Checks whether `host` is authorized to receive the secret bound to `binding`.
+    /// Checks whether `host:port` is authorized to receive the secret bound to `binding`.
     #[must_use]
-    pub fn is_host_authorized_for_binding(&self, binding: &CredentialBinding, host: &str) -> bool {
-        let normalized = host.trim().to_ascii_lowercase();
-        if self.deny_set.is_match(&normalized) {
+    pub fn is_host_authorized_for_binding(
+        &self,
+        binding: &CredentialBinding,
+        host: &str,
+        port: u16,
+    ) -> bool {
+        let Some(normalized) = canonical_host(host) else {
+            return false;
+        };
+        if self.deny_set.matches(&normalized, port) {
             return false;
         }
         self.credentials
             .iter()
-            .find(|cred| cred.binding.sentinel == binding.sentinel)
-            .is_some_and(|cred| cred.host_matcher.is_match(&normalized))
+            .find(|cred| sentinel_eq(&cred.binding.sentinel, binding.sentinel.expose_str()))
+            .is_some_and(|cred| cred.host_rules.matches(&normalized, port))
     }
 
     /// Lists all configured [`CredentialBinding`] entries for secret redaction registration.
@@ -353,7 +550,9 @@ impl EffectiveEgressPolicy {
 }
 
 impl EffectiveEgressPolicyBuilder {
-    /// Adds manifest-declared allowed domain patterns.
+    /// Adds manifest-declared allowed domain patterns (`host`, `host:port` or `[v6]:port`).
+    ///
+    /// A pattern without a port allows [`DEFAULT_EGRESS_PORT`] only.
     #[must_use]
     pub fn allow_domains<I, S>(mut self, domains: I) -> Self
     where
@@ -413,43 +612,36 @@ impl EffectiveEgressPolicyBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`ProxyError`] if any glob pattern or `sentinel_exfiltration_mode` is invalid.
+    /// Returns [`ProxyError`] if any glob pattern, rule port or `sentinel_exfiltration_mode` is
+    /// invalid.
     pub fn build(self) -> Result<EffectiveEgressPolicy, ProxyError> {
         let exfiltration_mode = ExfiltrationMode::parse(&self.ceiling.sentinel_exfiltration_mode)?;
-        let deny_set = build_glob_set(&self.ceiling.deny_domains)?;
-        let plain_allow_set = build_glob_set(&self.allow_domains)?;
+        let deny_set = HostRules::compile(&self.ceiling.deny_domains, UnportedRule::AnyPort)?;
+        let plain_allow_set = HostRules::compile(&self.allow_domains, UnportedRule::DefaultPort)?;
 
         let mut credentials = Vec::with_capacity(self.credentials.len());
         let mut any_cred_host = false;
         for binding in self.credentials {
-            let host_matcher = build_glob_set(&binding.allowed_hosts)?;
-            if binding
-                .allowed_hosts
-                .iter()
-                .any(|h| !h.trim().is_empty() && !deny_set.is_match(h.trim().to_ascii_lowercase()))
-            {
-                any_cred_host = true;
-            }
+            let host_rules = HostRules::compile(&binding.allowed_hosts, UnportedRule::DefaultPort)?;
+            any_cred_host |= any_rule_escapes_deny(&binding.allowed_hosts, &deny_set)?;
             credentials.push(CompiledCredential {
                 binding,
-                host_matcher,
+                host_rules,
             });
         }
 
         let mut l7_rules = Vec::with_capacity(self.l7_profiles.len());
         let mut any_l7_host = false;
         for (pattern, profile) in self.l7_profiles {
-            let matcher = compile_glob(&pattern)?.compile_matcher();
-            if !pattern.trim().is_empty() && !deny_set.is_match(&pattern) {
-                any_l7_host = true;
+            let patterns = [pattern];
+            let rules = HostRules::compile(&patterns, UnportedRule::DefaultPort)?;
+            any_l7_host |= any_rule_escapes_deny(&patterns, &deny_set)?;
+            if !rules.is_empty() {
+                l7_rules.push(CompiledL7Rule { rules, profile });
             }
-            l7_rules.push(CompiledL7Rule { matcher, profile });
         }
 
-        let any_plain_host = self
-            .allow_domains
-            .iter()
-            .any(|h| !h.trim().is_empty() && !deny_set.is_match(h.trim().to_ascii_lowercase()));
+        let any_plain_host = any_rule_escapes_deny(&self.allow_domains, &deny_set)?;
 
         let has_any_permitted_target = any_plain_host || any_cred_host || any_l7_host;
 
@@ -477,20 +669,32 @@ fn compile_glob(pattern: &str) -> Result<globset::Glob, ProxyError> {
         })
 }
 
-fn build_glob_set(patterns: &[String]) -> Result<GlobSet, ProxyError> {
-    let mut builder = GlobSetBuilder::new();
+/// Returns `true` when some pattern names a host and port that the ceiling deny set leaves open.
+fn any_rule_escapes_deny(patterns: &[String], deny_set: &HostRules) -> Result<bool, ProxyError> {
     for pattern in patterns {
-        if !pattern.trim().is_empty() {
-            builder.add(compile_glob(pattern)?);
+        if let Some((host, port)) = split_rule_pattern(pattern)?
+            && !deny_set.matches(&host, port.unwrap_or(DEFAULT_EGRESS_PORT))
+        {
+            return Ok(true);
         }
     }
-    builder
-        .build()
-        .map_err(|err| ProxyError::config(format!("failed compiling domain glob set: {err}")))
+    Ok(false)
+}
+
+/// Compares a Sentinel Token with a candidate string in constant time for equal lengths.
+fn sentinel_eq(sentinel: &SentinelToken, candidate: &str) -> bool {
+    sentinel
+        .expose_str()
+        .as_bytes()
+        .ct_eq(candidate.as_bytes())
+        .into()
 }
 
 /// Compiled per-Invocation Egress Policy paired with guest Sentinel Token environment bindings.
-#[derive(Debug, Clone)]
+///
+/// Its [`Debug`] output lists the guest environment variable names only, never the Sentinel
+/// Token values.
+#[derive(Clone)]
 pub struct InvocationEgressPlan {
     /// Compiled effective default-deny Egress Policy.
     pub policy: EffectiveEgressPolicy,
@@ -498,6 +702,21 @@ pub struct InvocationEgressPlan {
     pub sentinel_env: Vec<(String, String)>,
     /// Logical secret names bound to this Invocation (for host-side log redaction).
     pub bound_secret_names: Vec<String>,
+}
+
+impl std::fmt::Debug for InvocationEgressPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sentinel_env_names: Vec<&str> = self
+            .sentinel_env
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        f.debug_struct("InvocationEgressPlan")
+            .field("policy", &self.policy)
+            .field("sentinel_env", &sentinel_env_names)
+            .field("bound_secret_names", &self.bound_secret_names)
+            .finish()
+    }
 }
 
 /// Compiles an [`InvocationEgressPlan`] from an Agent's declared `secrets` / `egress.allow`,

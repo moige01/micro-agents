@@ -231,12 +231,11 @@ pub fn parse_workspace_prep_spec(value: &Value) -> Result<WorkspacePrepRequest, 
         }
         "local_path" => {
             let path = PathBuf::from(required_str(obj, "path")?);
-            let flow_run_id = match obj.get("flow_run_id").and_then(Value::as_str) {
-                Some(raw) => FlowRunId::from_str(raw).map_err(|err| {
-                    WorkspaceError::invalid_input(format!("invalid flow_run_id '{raw}': {err}"))
-                })?,
-                None => FlowRunId::new(),
-            };
+            // The id keys ephemeral snapshot cleanup, so a missing one would leak the snapshot.
+            let raw_run_id = required_str(obj, "flow_run_id")?;
+            let flow_run_id = FlowRunId::from_str(&raw_run_id).map_err(|err| {
+                WorkspaceError::invalid_input(format!("invalid flow_run_id '{raw_run_id}': {err}"))
+            })?;
             Ok(WorkspacePrepRequest::LocalPath(LocalWorkspaceRequest {
                 path,
                 mode,
@@ -277,4 +276,34 @@ fn parse_workspace_mode(raw: Option<&str>) -> Result<WorkspaceMode, WorkspaceErr
 
 fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn local_path_specs_require_the_owning_flow_run_id() {
+        let err = parse_workspace_prep_spec(&json!({
+            "source": "local_path",
+            "path": "/srv/repo",
+            "mode": "read_only"
+        }))
+        .unwrap_err();
+        assert!(err.is_invalid_input(), "{err}");
+
+        let run = FlowRunId::new();
+        let parsed = parse_workspace_prep_spec(&json!({
+            "source": "local_path",
+            "path": "/srv/repo",
+            "flow_run_id": run.as_str()
+        }))
+        .unwrap();
+        let WorkspacePrepRequest::LocalPath(local) = parsed else {
+            panic!("expected a local_path request");
+        };
+        assert_eq!(local.flow_run_id, run);
+    }
 }

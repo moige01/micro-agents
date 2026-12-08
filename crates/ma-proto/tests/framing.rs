@@ -95,6 +95,14 @@ fn rejects_zero_length_and_eof_frames() {
     let err =
         read_frame_limited::<_, GuestControlMsg>(&mut empty, MAX_CONTROL_FRAME_LEN).unwrap_err();
     assert!(err.is_eof());
+
+    let mut zero_len = Cursor::new(0u32.to_be_bytes().to_vec());
+    let err =
+        read_frame_limited::<_, GuestControlMsg>(&mut zero_len, MAX_CONTROL_FRAME_LEN).unwrap_err();
+    assert!(
+        err.to_string().contains("greater than zero"),
+        "unexpected error for a zero-length frame: {err}"
+    );
 }
 
 #[test]

@@ -24,8 +24,16 @@ use crate::proxy::LoopbackProxyForwarder;
 use crate::runtime::{ChildExit, ExecRequest, GuestRuntime};
 use crate::transport::{HostStream, HostTransport};
 
+/// Read size for one CLI stdout/stderr chunk; each chunk becomes one Port 5004 `LogFrame`,
+/// kept well below `MAX_LOG_FRAME_LEN` after JSON framing overhead.
 const LOG_CHUNK_BYTES: usize = 16 * 1024;
+/// Default wait between CLI exit checks while servicing `Cancel`/`Shutdown`: short enough that
+/// a cancel grace is honoured within a few tens of milliseconds without busy-looping PID 1.
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Unprivileged agent identity used until `Prepare` names one; matches the identity the host
+/// sends by default (`ma-flow`, `ma-scheduler`, `ma-consult`).
 const DEFAULT_AGENT_UID: u32 = 1000;
+/// Unprivileged agent group used until `Prepare` names one; see [`DEFAULT_AGENT_UID`].
 const DEFAULT_AGENT_GID: u32 = 1000;
 
 /// Explicit lifecycle phase of the PID 1 Guest Supervisor state machine.
@@ -62,7 +70,7 @@ impl Default for SupervisorConfig {
     fn default() -> Self {
         Self {
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
-            poll_interval: Duration::from_millis(20),
+            poll_interval: DEFAULT_POLL_INTERVAL,
         }
     }
 }
@@ -284,6 +292,13 @@ impl GuestSupervisor {
         agent_gid: u32,
         ctrl_writer: &mut Box<dyn HostStream>,
     ) -> Result<(), SupervisorError> {
+        if agent_uid == 0 || agent_gid == 0 {
+            let err = SupervisorError::security_violation(format!(
+                "agent must run unprivileged; refusing agent_uid={agent_uid} agent_gid={agent_gid}"
+            ));
+            send_error(ctrl_writer, err.error_code(), err.to_string())?;
+            return Err(err);
+        }
         self.agent_uid = agent_uid;
         self.agent_gid = agent_gid;
 
@@ -381,20 +396,27 @@ impl GuestSupervisor {
                         ));
                     }
                     validate_relative_wire_path(&path)?;
-                    if let Some(expected) = expected_entries.get(path.as_str())
-                        && (expected.size_bytes != size_bytes || expected.sha256 != sha256)
+                    let Some(expected) = expected_entries.get(path.as_str()) else {
+                        return Err(SupervisorError::security_violation(format!(
+                            "staged file '{path}' is not listed in StageManifest"
+                        )));
+                    };
+                    if expected.size_bytes != size_bytes
+                        || expected.sha256 != sha256
+                        || expected.read_only != read_only
                     {
                         return Err(SupervisorError::security_violation(format!(
                             "staged file '{path}' metadata does not match StageManifest"
                         )));
                     }
-                    let cap = usize::try_from(size_bytes).unwrap_or(0).min(1024 * 1024);
+                    let writer = self.runtime.create_staged_file(&path)?;
                     active = Some(ActiveStageFile {
                         path,
                         expected_size: size_bytes,
                         expected_sha256: sha256,
                         read_only,
-                        data: Vec::with_capacity(cap),
+                        written: 0,
+                        writer,
                         hasher: Sha256::new(),
                     });
                 }
@@ -404,7 +426,7 @@ impl GuestSupervisor {
                             "received Chunk without active StageFileStart",
                         ));
                     };
-                    let new_len = (file.data.len() as u64).saturating_add(data.len() as u64);
+                    let new_len = file.written.saturating_add(data.len() as u64);
                     if new_len > file.expected_size {
                         return Err(SupervisorError::security_violation(format!(
                             "staged file '{}' exceeded declared size {}",
@@ -412,22 +434,23 @@ impl GuestSupervisor {
                         )));
                     }
                     file.hasher.update(&data);
-                    file.data.extend_from_slice(&data);
+                    file.writer.write_all(&data)?;
+                    file.written = new_len;
                 }
                 TransferMsg::FileEnd { sha256 } => {
-                    let Some(file) = active.take() else {
+                    let Some(mut file) = active.take() else {
                         return Err(SupervisorError::invalid_state(
                             "received FileEnd without active StageFileStart",
                         ));
                     };
-                    if file.data.len() as u64 != file.expected_size {
+                    if file.written != file.expected_size {
                         return Err(SupervisorError::security_violation(format!(
                             "staged file '{}' truncated: expected {} bytes, got {}",
-                            file.path,
-                            file.expected_size,
-                            file.data.len()
+                            file.path, file.expected_size, file.written
                         )));
                     }
+                    file.writer.flush()?;
+                    drop(file.writer);
                     let actual_sha = hex::encode(file.hasher.finalize());
                     if actual_sha != file.expected_sha256 || actual_sha != sha256 {
                         return Err(SupervisorError::security_violation(format!(
@@ -435,9 +458,8 @@ impl GuestSupervisor {
                             file.path, file.expected_sha256
                         )));
                     }
-                    self.runtime.write_staged_file(
+                    self.runtime.commit_staged_file(
                         &file.path,
-                        &file.data,
                         file.read_only,
                         self.agent_uid,
                         self.agent_gid,
@@ -526,6 +548,8 @@ impl GuestSupervisor {
         });
 
         let mut last_heartbeat = Instant::now();
+        let mut cancel_requested = false;
+        // `None` after a cancel whose grace lies beyond what `Instant` can represent.
         let mut kill_deadline: Option<Instant> = None;
         let mut kill_sent = false;
         let mut shutdown_requested = false;
@@ -555,9 +579,10 @@ impl GuestSupervisor {
 
             match ctrl_rx.recv_timeout(self.config.poll_interval) {
                 Ok(Ok(HostControlMsg::Cancel { grace_ms })) => {
-                    if kill_deadline.is_none() {
+                    if !cancel_requested {
+                        cancel_requested = true;
                         let _ = child.signal_group_term();
-                        kill_deadline = Some(Instant::now() + Duration::from_millis(grace_ms));
+                        kill_deadline = Instant::now().checked_add(Duration::from_millis(grace_ms));
                     }
                 }
                 Ok(Ok(HostControlMsg::Shutdown)) | Err(RecvTimeoutError::Disconnected) => {
@@ -659,7 +684,8 @@ struct ActiveStageFile {
     expected_size: u64,
     expected_sha256: String,
     read_only: bool,
-    data: Vec<u8>,
+    written: u64,
+    writer: Box<dyn Write + Send>,
     hasher: Sha256,
 }
 

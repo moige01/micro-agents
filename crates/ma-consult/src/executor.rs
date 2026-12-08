@@ -25,7 +25,7 @@ use ma_obs::logs::{LogIngestOptions, LogSpoolConfig, ingest_port_5004_stream};
 use ma_obs::service::ObservabilityService;
 use ma_proto::{
     ConsultArtifactDescriptor, GuestControlMsg, HostControlMsg, LogFrame, LogStreamKind,
-    MAX_CHUNK_LEN, MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONTROL,
+    MAX_CONTROL_FRAME_LEN, MAX_LOG_FRAME_LEN, MAX_TRANSFER_FRAME_LEN, PORT_CONTROL,
     PORT_EGRESS_PROXY, PORT_LOGS, PORT_TRANSFER, PROTOCOL_VERSION, StageFileEntry, StageManifest,
     TransferMsg, WorkspaceMode, read_frame_limited_async, validate_relative_wire_path,
     write_frame_limited_async,
@@ -33,22 +33,32 @@ use ma_proto::{
 use ma_proxy::policy::build_invocation_egress_plan;
 use ma_proxy::proxy::{CredentialProxy, CredentialProxyConfig};
 use ma_proxy::ssrf::{Dialer, ProductionSsrfDialer};
+use ma_workspace::transfer::{
+    DEFAULT_HARVEST_DEADLINE, HarvestDirective, HarvestLimits, HarvestOptions, HarvestedArtifact,
+    SAFE_CBOR_CHUNK_LEN, host_harvest_stream,
+};
 use ma_workspace::workspace::WorkspaceLease;
 use rustls::ClientConfig;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncRead;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::mcp_config::build_mcp_runtime_config;
 use crate::policy::{AuthorizedTarget, ConsultMode, EffectiveConsultationPolicy};
 
-const DEFAULT_AGENT_UID: u32 = 1000;
-const DEFAULT_AGENT_GID: u32 = 1000;
-const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
-const MAX_HARVEST_ARTIFACT_FILES: u32 = 100;
-const MAX_HARVEST_ARTIFACT_BYTES: u64 = 100 * 1024 * 1024;
-const MAX_SINGLE_ARTIFACT_BYTES: u64 = 50 * 1024 * 1024;
-const DEFAULT_HARVEST_DEADLINE_MS: u64 = 15_000;
+/// Guest UID the callee CLI runs as: the unprivileged `agent` user baked into agent images.
+const AGENT_UID: u32 = 1000;
+/// Guest GID of the unprivileged `agent` user, matching [`AGENT_UID`].
+const AGENT_GID: u32 = 1000;
+/// Most callee stdout bytes kept when no observability service ingests Port `5004`. Large enough
+/// for a `stdout_json` result while bounding host memory against a callee that floods stdout.
+const MAX_STDOUT_TAIL_BYTES: usize = 4 * 1024 * 1024;
+/// Longest wait for any single guest reply or port connection outside the exec phase, after which
+/// the callee sandbox is treated as hung.
+const GUEST_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Validated caller attachment staged into the callee's read-only `/run/inputs/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +99,9 @@ pub struct CalleeLaunchRequest {
     /// Optional raw host RO Workspace block path when no [`WorkspaceLease`] is attached.
     pub workspace_block_path: Option<PathBuf>,
     /// Effective nested Consultation policy computed for this callee.
+    ///
+    /// [`SandboxCalleeExecutor`] serves no Port `5003` listener for callee sandboxes, so it stages
+    /// no consult tooling and ignores this policy.
     pub nested_policy: EffectiveConsultationPolicy,
     /// Cancellation token triggered by stream EOF, explicit `Cancel`, or parent retry/cancel.
     pub cancel: CancellationToken,
@@ -241,6 +254,13 @@ impl SandboxCalleeExecutor {
         self
     }
 
+    async fn persist_invocation(&self, inv: InvocationRecord) {
+        let id = inv.id.clone();
+        if let Err(err) = self.state.upsert_invocation(inv).await {
+            warn!(invocation_id = %id, error = %err, "failed persisting callee invocation record");
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates callee sandbox spawn, optional Port 5002 CredentialProxy, protocol drive, teardown, and metrics"
@@ -250,6 +270,7 @@ impl SandboxCalleeExecutor {
         req: &CalleeLaunchRequest,
         attempt: u32,
         rendered_prompt: &str,
+        deadline: tokio::time::Instant,
     ) -> AttemptOutcome {
         let now = Utc::now();
         let sandbox_id = SandboxId::new();
@@ -366,7 +387,7 @@ impl SandboxCalleeExecutor {
         inv.phase_timings.queue_wait_ms = Some(0);
         inv.phase_timings.image_prep_ms = Some(0);
         inv.phase_timings.workspace_prep_ms = Some(0);
-        let _ = self.state.upsert_invocation(inv.clone()).await;
+        self.persist_invocation(inv.clone()).await;
 
         let boot_start = Instant::now();
         let spec = SandboxSpec {
@@ -393,7 +414,7 @@ impl SandboxCalleeExecutor {
                 inv.failure_code = Some(FailureCode::VmmCrashed);
                 inv.error_message = Some(err.to_string());
                 inv.finished_at = Some(Utc::now());
-                let _ = self.state.upsert_invocation(inv).await;
+                self.persist_invocation(inv).await;
                 return AttemptOutcome::Failed {
                     code: "callee_infra_failed".to_owned(),
                     message: format!("failed spawning callee sandbox: {err}"),
@@ -438,6 +459,7 @@ impl SandboxCalleeExecutor {
                 sentinel_env,
                 raw_secrets_to_redact,
                 boot_start,
+                deadline,
                 &mut inv,
             )
             .await;
@@ -448,17 +470,22 @@ impl SandboxCalleeExecutor {
         }
         if let Some(proxy) = &proxy_opt
             && proxy.egress_enabled()
+            && let Err(err) = proxy.archive_audit_artifact(self.objects.as_ref()).await
         {
-            let _ = proxy.archive_audit_artifact(self.objects.as_ref()).await;
+            warn!(invocation_id = %req.invocation_id, error = %err, "failed archiving callee egress audit");
         }
 
         let teardown_start = Instant::now();
-        let _ = handle.stop(self.config.teardown_grace).await;
-        let _ = handle.destroy().await;
+        if let Err(err) = handle.stop(self.config.teardown_grace).await {
+            warn!(invocation_id = %req.invocation_id, error = %err, "failed stopping callee sandbox");
+        }
+        if let Err(err) = handle.destroy().await {
+            warn!(invocation_id = %req.invocation_id, error = %err, "failed destroying callee sandbox");
+        }
         let _ = fs::remove_dir_all(&sandbox_dir);
         inv.phase_timings.teardown_ms = Some(elapsed_ms(teardown_start));
         inv.finished_at = Some(Utc::now());
-        let _ = self.state.upsert_invocation(inv.clone()).await;
+        self.persist_invocation(inv.clone()).await;
 
         if let Some(obs) = &self.observability {
             record_callee_observability(obs, &inv);
@@ -483,14 +510,14 @@ impl SandboxCalleeExecutor {
         sentinel_env: Vec<(String, String)>,
         raw_secrets_to_redact: Vec<String>,
         boot_start: Instant,
+        deadline: tokio::time::Instant,
         inv: &mut InvocationRecord,
     ) -> AttemptOutcome {
+        let boot_until = (tokio::time::Instant::now() + self.config.boot_timeout).min(deadline);
         let mut ctrl =
-            match tokio::time::timeout(self.config.boot_timeout, handle.accept_port(PORT_CONTROL))
-                .await
-            {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(err)) => {
+            match wait_for_guest(&req.cancel, boot_until, handle.accept_port(PORT_CONTROL)).await {
+                GuestWait::Done(Ok(stream)) => stream,
+                GuestWait::Done(Err(err)) => {
                     return mark_failed(
                         inv,
                         FailureClass::Infra,
@@ -501,30 +528,24 @@ impl SandboxCalleeExecutor {
                         true,
                     );
                 }
-                Err(_) => {
-                    return mark_failed(
-                        inv,
-                        FailureClass::Infra,
-                        FailureCode::BootTimeout,
-                        "callee_boot_timeout",
-                        "callee sandbox timed out waiting for Port 5001".to_owned(),
-                        true,
-                        true,
-                    );
+                GuestWait::TimedOut => {
+                    return mark_guest_timeout(inv, req, "Port 5001", GuestPhase::Boot, deadline);
                 }
+                GuestWait::Cancelled => return mark_cancelled(inv),
             };
 
         // 1. Ready
-        match tokio::time::timeout(
-            self.config.boot_timeout,
+        match wait_for_guest(
+            &req.cancel,
+            boot_until,
             read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN),
         )
         .await
         {
-            Ok(Ok(GuestControlMsg::Ready {
+            GuestWait::Done(Ok(GuestControlMsg::Ready {
                 protocol_version, ..
             })) if protocol_version == PROTOCOL_VERSION => {}
-            Ok(Ok(other)) => {
+            GuestWait::Done(Ok(other)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -535,7 +556,7 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
-            Ok(Err(err)) => {
+            GuestWait::Done(Err(err)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -546,17 +567,10 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
-            Err(_) => {
-                return mark_failed(
-                    inv,
-                    FailureClass::Infra,
-                    FailureCode::BootTimeout,
-                    "callee_boot_timeout",
-                    "callee sandbox timed out waiting for Ready".to_owned(),
-                    true,
-                    true,
-                );
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(inv, req, "Ready", GuestPhase::Boot, deadline);
             }
+            GuestWait::Cancelled => return mark_cancelled(inv),
         }
 
         // 2. Prepare
@@ -564,8 +578,8 @@ impl SandboxCalleeExecutor {
             workspace_mode,
             egress_enabled,
             proxy_ca_pem,
-            agent_uid: DEFAULT_AGENT_UID,
-            agent_gid: DEFAULT_AGENT_GID,
+            agent_uid: AGENT_UID,
+            agent_gid: AGENT_GID,
         };
         if let Err(err) =
             write_frame_limited_async(&mut ctrl, &prepare, MAX_CONTROL_FRAME_LEN).await
@@ -580,10 +594,15 @@ impl SandboxCalleeExecutor {
                 true,
             );
         }
-        match read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN).await
+        match wait_for_guest(
+            &req.cancel,
+            setup_reply_until(deadline),
+            read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN),
+        )
+        .await
         {
-            Ok(GuestControlMsg::Prepared { .. }) => {}
-            Ok(other) => {
+            GuestWait::Done(Ok(GuestControlMsg::Prepared { .. })) => {}
+            GuestWait::Done(Ok(other)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -594,7 +613,7 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
-            Err(err) => {
+            GuestWait::Done(Err(err)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -605,10 +624,17 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(inv, req, "Prepared", GuestPhase::Boot, deadline);
+            }
+            GuestWait::Cancelled => return mark_cancelled(inv),
         }
 
+        // No Port 5003 listener serves callee sandboxes, so callees get no consult tooling.
+        let callee_policy = EffectiveConsultationPolicy::empty();
+
         // 3. Stage (/run/input.json, /run/prompt.md, /run/inputs/*, /run/runtime/*)
-        let staged_files = build_staged_files(req, rendered_prompt);
+        let staged_files = build_staged_files(req, rendered_prompt, &callee_policy);
         let stage_manifest = StageManifest {
             files: staged_files
                 .iter()
@@ -639,36 +665,42 @@ impl SandboxCalleeExecutor {
                 true,
             );
         }
-        match handle.accept_port(PORT_TRANSFER).await {
-            Ok(mut transfer) => {
-                if let Err(err) = stream_stage_files(&mut transfer, &staged_files).await {
-                    return mark_failed(
-                        inv,
-                        FailureClass::Infra,
-                        FailureCode::VmmCrashed,
-                        "callee_infra_failed",
-                        format!("Port 5005 stage transfer failed: {err}"),
-                        true,
-                        true,
-                    );
-                }
-            }
-            Err(err) => {
+        let stage_transfer = async {
+            let mut transfer = handle
+                .accept_port(PORT_TRANSFER)
+                .await
+                .map_err(|err| format!("Port 5005 stage accept failed: {err}"))?;
+            stream_stage_files(&mut transfer, &staged_files)
+                .await
+                .map_err(|err| format!("Port 5005 stage transfer failed: {err}"))
+        };
+        match wait_for_guest(&req.cancel, setup_reply_until(deadline), stage_transfer).await {
+            GuestWait::Done(Ok(())) => {}
+            GuestWait::Done(Err(message)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
                     FailureCode::VmmCrashed,
                     "callee_infra_failed",
-                    format!("Port 5005 stage accept failed: {err}"),
+                    message,
                     true,
                     true,
                 );
             }
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(inv, req, "Port 5005 stage", GuestPhase::Boot, deadline);
+            }
+            GuestWait::Cancelled => return mark_cancelled(inv),
         }
-        match read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN).await
+        match wait_for_guest(
+            &req.cancel,
+            setup_reply_until(deadline),
+            read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN),
+        )
+        .await
         {
-            Ok(GuestControlMsg::Staged) => {}
-            Ok(other) => {
+            GuestWait::Done(Ok(GuestControlMsg::Staged)) => {}
+            GuestWait::Done(Ok(other)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -679,7 +711,7 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
-            Err(err) => {
+            GuestWait::Done(Err(err)) => {
                 return mark_failed(
                     inv,
                     FailureClass::Infra,
@@ -690,13 +722,17 @@ impl SandboxCalleeExecutor {
                     true,
                 );
             }
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(inv, req, "Staged", GuestPhase::Boot, deadline);
+            }
+            GuestWait::Cancelled => return mark_cancelled(inv),
         }
 
         inv.phase_timings.boot_ms = Some(elapsed_ms(boot_start));
 
         // 4. Exec + Port 5004 log capture
         let (command, args, mut env, workdir) =
-            build_callee_command(&req.target.callee, &req.nested_policy);
+            build_callee_command(&req.target.callee, &callee_policy);
         env.extend(sentinel_env);
         let exec_start = Instant::now();
         if let Err(err) = write_frame_limited_async(
@@ -722,93 +758,46 @@ impl SandboxCalleeExecutor {
             );
         }
 
-        let log_task = match handle.accept_port(PORT_LOGS).await {
-            Ok(log_stream) => {
-                if let Some(obs) = self.observability.clone() {
-                    let flow_run_id = req.flow_run_id.clone();
-                    let inv_id = req.invocation_id.clone();
-                    let objects = Arc::clone(&self.objects);
-                    let cli_profile = req.target.callee.cli.profile;
-                    Some(tokio::spawn(async move {
-                        match ingest_port_5004_stream(
-                            log_stream,
-                            &flow_run_id,
-                            &inv_id,
-                            obs.log_bus(),
-                            objects.as_ref(),
-                            LogIngestOptions {
-                                cli_profile,
-                                extra_secrets: raw_secrets_to_redact,
-                                spool: LogSpoolConfig::default(),
-                            },
-                        )
-                        .await
-                        {
-                            Ok(res) => {
-                                if let Some(val) = res.stdout_parsed.stdout_json {
-                                    serde_json::to_string(&val).unwrap_or(res.log_tail)
-                                } else {
-                                    res.log_tail
-                                }
-                            }
-                            Err(_) => String::new(),
-                        }
-                    }))
-                } else {
-                    Some(tokio::spawn(collect_stdout_logs(log_stream)))
-                }
+        let log_task = match wait_for_guest(
+            &req.cancel,
+            setup_reply_until(deadline),
+            handle.accept_port(PORT_LOGS),
+        )
+        .await
+        {
+            GuestWait::Done(Ok(log_stream)) => {
+                Some(self.spawn_log_capture(req, log_stream, raw_secrets_to_redact))
             }
-            Err(_) => None,
+            GuestWait::Done(Err(_)) => None,
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(inv, req, "Port 5004", GuestPhase::Boot, deadline);
+            }
+            GuestWait::Cancelled => return mark_cancelled(inv),
         };
 
-        let deadline = tokio::time::Instant::now() + req.timeout;
+        let cancel_grace_ms =
+            u64::try_from(self.config.teardown_grace.as_millis()).unwrap_or(u64::MAX);
         let exit_outcome = loop {
             tokio::select! {
                 () = req.cancel.cancelled() => {
                     let _ = write_frame_limited_async(
                         &mut ctrl,
-                        &HostControlMsg::Cancel {
-                            grace_ms: u64::try_from(self.config.teardown_grace.as_millis()).unwrap_or(5_000),
-                        },
+                        &HostControlMsg::Cancel { grace_ms: cancel_grace_ms },
                         MAX_CONTROL_FRAME_LEN,
                     ).await;
                     inv.phase_timings.exec_ms = Some(elapsed_ms(exec_start));
-                    inv.status = InvocationStatus::Cancelled;
-                    inv.failure_class = Some(FailureClass::Cancelled);
-                    inv.failure_code = Some(FailureCode::UserCancelled);
-                    inv.error_message = Some("consultation cancelled".to_owned());
-                    if let Some(task) = log_task {
-                        let _ = task.await;
-                    }
-                    return AttemptOutcome::Cancelled;
+                    finish_log_task(log_task, self.config.teardown_grace).await;
+                    return mark_cancelled(inv);
                 }
                 () = tokio::time::sleep_until(deadline) => {
                     let _ = write_frame_limited_async(
                         &mut ctrl,
-                        &HostControlMsg::Cancel {
-                            grace_ms: u64::try_from(self.config.teardown_grace.as_millis()).unwrap_or(5_000),
-                        },
+                        &HostControlMsg::Cancel { grace_ms: cancel_grace_ms },
                         MAX_CONTROL_FRAME_LEN,
                     ).await;
                     inv.phase_timings.exec_ms = Some(elapsed_ms(exec_start));
-                    inv.status = InvocationStatus::TimedOut;
-                    inv.failure_class = Some(FailureClass::Resource);
-                    inv.failure_code = Some(FailureCode::ExecutionTimeout);
-                    inv.error_message = Some(format!(
-                        "callee '{}' exceeded timeout {:?}",
-                        req.target.callee.name, req.timeout
-                    ));
-                    if let Some(task) = log_task {
-                        let _ = task.await;
-                    }
-                    return AttemptOutcome::Failed {
-                        code: "callee_timed_out".to_owned(),
-                        message: inv.error_message.clone().unwrap_or_default(),
-                        retryable: true,
-                        infra_fault: false,
-                        failure_class: FailureClass::Resource,
-                        failure_code: FailureCode::ExecutionTimeout,
-                    };
+                    finish_log_task(log_task, self.config.teardown_grace).await;
+                    return mark_timed_out(inv, req);
                 }
                 frame = read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN) => {
                     match frame {
@@ -857,10 +846,7 @@ impl SandboxCalleeExecutor {
         };
 
         inv.phase_timings.exec_ms = Some(elapsed_ms(exec_start));
-        let raw_stdout = match log_task {
-            Some(task) => task.await.unwrap_or_default(),
-            None => String::new(),
-        };
+        let raw_stdout = finish_log_task(log_task, self.config.teardown_grace).await;
 
         let (exit_code, signal) = match exit_outcome {
             Ok(pair) => pair,
@@ -890,13 +876,15 @@ impl SandboxCalleeExecutor {
 
         // 5. Harvest over Port 5005
         let harvest_start = Instant::now();
-        let include_output = req.target.callee.cli.output_mode == OutputMode::File;
+        let output_mode = req.target.callee.cli.output_mode;
+        let include_output = output_mode == OutputMode::File;
         if let Err(err) = write_frame_limited_async(
             &mut ctrl,
             &HostControlMsg::Harvest {
                 include_output,
                 partial: false,
-                deadline_ms: DEFAULT_HARVEST_DEADLINE_MS,
+                deadline_ms: u64::try_from(DEFAULT_HARVEST_DEADLINE.as_millis())
+                    .unwrap_or(u64::MAX),
             },
             MAX_CONTROL_FRAME_LEN,
         )
@@ -913,25 +901,77 @@ impl SandboxCalleeExecutor {
             );
         }
 
-        let harvested = match handle.accept_port(PORT_TRANSFER).await {
-            Ok(mut stream) => receive_harvest_files(&mut stream, include_output).await,
-            Err(err) => Err(format!("Port 5005 harvest accept failed: {err}")),
+        let harvest_opts = HarvestOptions {
+            flow_run_id: &req.flow_run_id,
+            invocation_id: &req.invocation_id,
+            directive: HarvestDirective::Full {
+                include_output,
+                deadline: DEFAULT_HARVEST_DEADLINE,
+            },
+            output_schema: include_output.then_some(&req.target.callee.output_schema),
+            limits: HarvestLimits::default(),
         };
-        let _ =
-            read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN).await;
+        let harvested = match wait_for_guest(
+            &req.cancel,
+            tokio::time::Instant::now() + GUEST_REPLY_TIMEOUT,
+            handle.accept_port(PORT_TRANSFER),
+        )
+        .await
+        {
+            GuestWait::Done(Ok(mut stream)) => {
+                host_harvest_stream(&mut stream, self.objects.as_ref(), &harvest_opts).await
+            }
+            GuestWait::Done(Err(err)) => {
+                return mark_failed(
+                    inv,
+                    FailureClass::Infra,
+                    FailureCode::VmmCrashed,
+                    "callee_infra_failed",
+                    format!("Port 5005 harvest accept failed: {err}"),
+                    true,
+                    true,
+                );
+            }
+            GuestWait::TimedOut => {
+                return mark_guest_timeout(
+                    inv,
+                    req,
+                    "Port 5005 harvest",
+                    GuestPhase::Harvest,
+                    deadline,
+                );
+            }
+            GuestWait::Cancelled => return mark_cancelled(inv),
+        };
+        let _ = tokio::time::timeout(
+            GUEST_REPLY_TIMEOUT,
+            read_frame_limited_async::<_, GuestControlMsg>(&mut ctrl, MAX_CONTROL_FRAME_LEN),
+        )
+        .await;
         let _ =
             write_frame_limited_async(&mut ctrl, &HostControlMsg::Shutdown, MAX_CONTROL_FRAME_LEN)
                 .await;
 
-        let (raw_output_file, harvested_artifacts) = match harvested {
-            Ok(res) => res,
-            Err(msg) => {
+        let harvest = match harvested {
+            Ok(result) => result,
+            Err(err) if err.is_invalid_output() => {
+                return mark_failed(
+                    inv,
+                    FailureClass::Agent,
+                    FailureCode::InvalidOutput,
+                    "callee_invalid_output",
+                    format!("callee /run/output.json was rejected: {err}"),
+                    false,
+                    false,
+                );
+            }
+            Err(err) => {
                 return mark_failed(
                     inv,
                     FailureClass::Resource,
                     FailureCode::ArtifactQuotaExceeded,
                     "callee_harvest_failed",
-                    msg,
+                    format!("callee harvest failed: {err}"),
                     false,
                     false,
                 );
@@ -939,9 +979,9 @@ impl SandboxCalleeExecutor {
         };
 
         // Extract, scrub, and validate output JSON
-        let mut output_json = match req.target.callee.cli.output_mode {
+        let mut output_json = match output_mode {
             OutputMode::File => {
-                let Some(bytes) = raw_output_file else {
+                let Some(value) = harvest.output_json else {
                     return mark_failed(
                         inv,
                         FailureClass::Agent,
@@ -952,20 +992,7 @@ impl SandboxCalleeExecutor {
                         false,
                     );
                 };
-                match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        return mark_failed(
-                            inv,
-                            FailureClass::Agent,
-                            FailureCode::InvalidOutput,
-                            "callee_invalid_output",
-                            format!("callee /run/output.json is invalid JSON: {err}"),
-                            false,
-                            false,
-                        );
-                    }
-                }
+                value
             }
             OutputMode::StdoutJson => {
                 let scrubbed_stdout = scrub_sentinel_tokens(&raw_stdout);
@@ -999,57 +1026,35 @@ impl SandboxCalleeExecutor {
             );
         }
 
-        // Persist output.json and harvested artifacts in ObjectStore + StateStore
-        if let Ok(output_bytes) = serde_json::to_vec(&output_json)
-            && let Ok(key) = ObjectKey::parse(format!(
-                "runs/{}/{}/output.json",
-                req.flow_run_id, req.invocation_id
-            ))
+        // The harvest already stored a file-mode output.json; stdout_json output is stored here.
+        if output_mode == OutputMode::StdoutJson
+            && let Err(message) = self.store_stdout_output(req, &output_json).await
         {
-            let _ = self.objects.put(&key, Bytes::from(output_bytes)).await;
+            return mark_failed(
+                inv,
+                FailureClass::Infra,
+                FailureCode::InternalError,
+                "callee_infra_failed",
+                message,
+                true,
+                true,
+            );
         }
 
-        let mut descriptors = Vec::with_capacity(harvested_artifacts.len());
-        for (rel_path, bytes) in harvested_artifacts {
-            let logical_name = rel_path
-                .strip_prefix("artifacts/")
-                .unwrap_or(&rel_path)
-                .to_owned();
-            let Ok(object_key) = ObjectKey::parse(format!(
-                "runs/{}/{}/{rel_path}",
-                req.flow_run_id, req.invocation_id
-            )) else {
-                continue;
-            };
-            let Ok(meta) = self.objects.put(&object_key, Bytes::from(bytes)).await else {
-                continue;
-            };
-            let content_type = mime_guess::from_path(&logical_name)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_owned();
-            let artifact_id = ArtifactId::new();
-            let record = ArtifactRecord {
-                id: artifact_id.clone(),
-                flow_run_id: req.flow_run_id.clone(),
-                invocation_id: req.invocation_id.clone(),
-                path: rel_path,
-                object_key,
-                content_type: content_type.clone(),
-                size_bytes: meta.size_bytes,
-                sha256: meta.sha256.clone(),
-                created_at: Utc::now(),
-            };
-            if self.state.record_artifact(record).await.is_ok() {
-                descriptors.push(ConsultArtifactDescriptor {
-                    artifact_id: artifact_id.as_str().to_owned(),
-                    name: logical_name,
-                    content_type,
-                    size_bytes: meta.size_bytes,
-                    sha256: meta.sha256,
-                });
+        let descriptors = match self.record_artifacts(req, harvest.artifacts).await {
+            Ok(descriptors) => descriptors,
+            Err(message) => {
+                return mark_failed(
+                    inv,
+                    FailureClass::Infra,
+                    FailureCode::InternalError,
+                    "callee_infra_failed",
+                    message,
+                    true,
+                    true,
+                );
             }
-        }
+        };
 
         inv.phase_timings.harvest_ms = Some(elapsed_ms(harvest_start));
         inv.status = InvocationStatus::Succeeded;
@@ -1060,6 +1065,104 @@ impl SandboxCalleeExecutor {
             artifacts: descriptors,
         }
     }
+
+    fn spawn_log_capture(
+        &self,
+        req: &CalleeLaunchRequest,
+        log_stream: Box<dyn AsyncStream>,
+        raw_secrets_to_redact: Vec<String>,
+    ) -> JoinHandle<String> {
+        let Some(obs) = self.observability.clone() else {
+            return tokio::spawn(collect_stdout_logs(log_stream, MAX_STDOUT_TAIL_BYTES));
+        };
+        let flow_run_id = req.flow_run_id.clone();
+        let inv_id = req.invocation_id.clone();
+        let objects = Arc::clone(&self.objects);
+        let cli_profile = req.target.callee.cli.profile;
+        tokio::spawn(async move {
+            match ingest_port_5004_stream(
+                log_stream,
+                &flow_run_id,
+                &inv_id,
+                obs.log_bus(),
+                objects.as_ref(),
+                LogIngestOptions {
+                    cli_profile,
+                    extra_secrets: raw_secrets_to_redact,
+                    spool: LogSpoolConfig::default(),
+                },
+            )
+            .await
+            {
+                Ok(res) => {
+                    if let Some(val) = res.stdout_parsed.stdout_json {
+                        serde_json::to_string(&val).unwrap_or(res.log_tail)
+                    } else {
+                        res.log_tail
+                    }
+                }
+                Err(_) => String::new(),
+            }
+        })
+    }
+
+    async fn store_stdout_output(
+        &self,
+        req: &CalleeLaunchRequest,
+        output_json: &Value,
+    ) -> Result<(), String> {
+        let bytes = serde_json::to_vec(output_json)
+            .map_err(|err| format!("failed serializing callee output.json: {err}"))?;
+        let key = ObjectKey::parse(format!(
+            "runs/{}/{}/output.json",
+            req.flow_run_id, req.invocation_id
+        ))
+        .map_err(|err| format!("invalid callee output.json key: {err}"))?;
+        self.objects
+            .put(&key, Bytes::from(bytes))
+            .await
+            .map(|_meta| ())
+            .map_err(|err| format!("failed persisting callee output.json: {err}"))
+    }
+
+    async fn record_artifacts(
+        &self,
+        req: &CalleeLaunchRequest,
+        artifacts: Vec<HarvestedArtifact>,
+    ) -> Result<Vec<ConsultArtifactDescriptor>, String> {
+        let mut descriptors = Vec::with_capacity(artifacts.len());
+        for artifact in artifacts {
+            let name = artifact
+                .rel_path
+                .strip_prefix("artifacts/")
+                .unwrap_or(&artifact.rel_path)
+                .to_owned();
+            let artifact_id = ArtifactId::new();
+            let record = ArtifactRecord {
+                id: artifact_id.clone(),
+                flow_run_id: req.flow_run_id.clone(),
+                invocation_id: req.invocation_id.clone(),
+                path: artifact.rel_path,
+                object_key: artifact.meta.key,
+                content_type: artifact.content_type.clone(),
+                size_bytes: artifact.meta.size_bytes,
+                sha256: artifact.meta.sha256.clone(),
+                created_at: Utc::now(),
+            };
+            self.state
+                .record_artifact(record)
+                .await
+                .map_err(|err| format!("failed recording callee artifact '{name}': {err}"))?;
+            descriptors.push(ConsultArtifactDescriptor {
+                artifact_id: artifact_id.as_str().to_owned(),
+                name,
+                content_type: artifact.content_type,
+                size_bytes: artifact.meta.size_bytes,
+                sha256: artifact.meta.sha256,
+            });
+        }
+        Ok(descriptors)
+    }
 }
 
 #[async_trait]
@@ -1069,33 +1172,7 @@ impl CalleeExecutor for SandboxCalleeExecutor {
             match render_prompt(&req.target.callee.prompt_template, &req.input_json) {
                 Ok(rendered) => rendered,
                 Err(err) => {
-                    let now = Utc::now();
-                    let _ = self
-                        .state
-                        .upsert_invocation(InvocationRecord {
-                            id: req.invocation_id.clone(),
-                            flow_run_id: req.flow_run_id.clone(),
-                            parent_invocation_id: Some(req.parent_invocation_id.clone()),
-                            step_id: req.target.binding_name.clone(),
-                            agent_name: req.target.callee.name.clone(),
-                            agent_version: req.target.callee.version.clone(),
-                            sandbox_id: None,
-                            attempt: 1,
-                            status: InvocationStatus::Failed,
-                            input_json: req.input_json.clone(),
-                            output_json: None,
-                            exit_code: None,
-                            signal: None,
-                            failure_class: Some(FailureClass::Infra),
-                            failure_code: Some(FailureCode::InternalError),
-                            error_message: Some(err.clone()),
-                            phase_timings: PhaseTimings::default(),
-                            diagnostic_bundle_key: None,
-                            llm_usage: None,
-                            created_at: now,
-                            started_at: Some(now),
-                            finished_at: Some(now),
-                        })
+                    self.persist_invocation(prompt_failure_record(&req, &err))
                         .await;
                     return CalleeOutcome::Failed {
                         invocation_id: req.invocation_id,
@@ -1108,6 +1185,8 @@ impl CalleeExecutor for SandboxCalleeExecutor {
                 }
             };
 
+        // One deadline bounds every attempt, so retries never stretch the consultation timeout.
+        let deadline = tokio::time::Instant::now() + req.timeout;
         let mut infra_retries_used: u32 = 0;
         let mut binding_retries_used: u32 = 0;
         let mut attempt: u32 = 1;
@@ -1120,7 +1199,7 @@ impl CalleeExecutor for SandboxCalleeExecutor {
             }
 
             match self
-                .run_single_attempt(&req, attempt, &rendered_prompt)
+                .run_single_attempt(&req, attempt, &rendered_prompt, deadline)
                 .await
             {
                 AttemptOutcome::Succeeded {
@@ -1146,12 +1225,16 @@ impl CalleeExecutor for SandboxCalleeExecutor {
                     failure_class,
                     failure_code,
                 } => {
-                    if infra_fault && infra_retries_used < self.config.max_infra_retries {
+                    let time_left = tokio::time::Instant::now() < deadline;
+                    if time_left
+                        && infra_fault
+                        && infra_retries_used < self.config.max_infra_retries
+                    {
                         infra_retries_used += 1;
                         attempt += 1;
                         continue;
                     }
-                    if !infra_fault && binding_retries_used < req.target.retries {
+                    if time_left && !infra_fault && binding_retries_used < req.target.retries {
                         binding_retries_used += 1;
                         attempt += 1;
                         continue;
@@ -1218,6 +1301,34 @@ fn initial_running_record(
     }
 }
 
+fn prompt_failure_record(req: &CalleeLaunchRequest, err: &str) -> InvocationRecord {
+    let now = Utc::now();
+    InvocationRecord {
+        id: req.invocation_id.clone(),
+        flow_run_id: req.flow_run_id.clone(),
+        parent_invocation_id: Some(req.parent_invocation_id.clone()),
+        step_id: req.target.binding_name.clone(),
+        agent_name: req.target.callee.name.clone(),
+        agent_version: req.target.callee.version.clone(),
+        sandbox_id: None,
+        attempt: 1,
+        status: InvocationStatus::Failed,
+        input_json: req.input_json.clone(),
+        output_json: None,
+        exit_code: None,
+        signal: None,
+        failure_class: Some(FailureClass::Infra),
+        failure_code: Some(FailureCode::InternalError),
+        error_message: Some(err.to_owned()),
+        phase_timings: PhaseTimings::default(),
+        diagnostic_bundle_key: None,
+        llm_usage: None,
+        created_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+    }
+}
+
 fn mark_failed(
     inv: &mut InvocationRecord,
     failure_class: FailureClass,
@@ -1241,7 +1352,117 @@ fn mark_failed(
     }
 }
 
-fn build_staged_files(req: &CalleeLaunchRequest, rendered_prompt: &str) -> Vec<(String, Vec<u8>)> {
+fn mark_cancelled(inv: &mut InvocationRecord) -> AttemptOutcome {
+    inv.status = InvocationStatus::Cancelled;
+    inv.failure_class = Some(FailureClass::Cancelled);
+    inv.failure_code = Some(FailureCode::UserCancelled);
+    inv.error_message = Some("consultation cancelled".to_owned());
+    AttemptOutcome::Cancelled
+}
+
+fn mark_timed_out(inv: &mut InvocationRecord, req: &CalleeLaunchRequest) -> AttemptOutcome {
+    let message = format!(
+        "callee '{}' exceeded timeout {:?}",
+        req.target.callee.name, req.timeout
+    );
+    inv.status = InvocationStatus::TimedOut;
+    inv.failure_class = Some(FailureClass::Resource);
+    inv.failure_code = Some(FailureCode::ExecutionTimeout);
+    inv.error_message = Some(message.clone());
+    AttemptOutcome::Failed {
+        code: "callee_timed_out".to_owned(),
+        message,
+        retryable: true,
+        infra_fault: false,
+        failure_class: FailureClass::Resource,
+        failure_code: FailureCode::ExecutionTimeout,
+    }
+}
+
+/// Lifecycle phase a guest stopped answering in, which decides how the timeout is reported.
+#[derive(Debug, Clone, Copy)]
+enum GuestPhase {
+    /// Boot, prepare, stage and exec start, all bounded by the consultation deadline.
+    Boot,
+    /// Harvest after a clean exit, bounded only by its own reply timeout.
+    Harvest,
+}
+
+fn mark_guest_timeout(
+    inv: &mut InvocationRecord,
+    req: &CalleeLaunchRequest,
+    step: &str,
+    phase: GuestPhase,
+    deadline: tokio::time::Instant,
+) -> AttemptOutcome {
+    let message = format!("callee sandbox timed out waiting for {step}");
+    match phase {
+        GuestPhase::Boot if tokio::time::Instant::now() >= deadline => mark_timed_out(inv, req),
+        GuestPhase::Boot => mark_failed(
+            inv,
+            FailureClass::Infra,
+            FailureCode::BootTimeout,
+            "callee_boot_timeout",
+            message,
+            true,
+            true,
+        ),
+        GuestPhase::Harvest => mark_failed(
+            inv,
+            FailureClass::Infra,
+            FailureCode::VmmCrashed,
+            "callee_infra_failed",
+            message,
+            true,
+            true,
+        ),
+    }
+}
+
+/// Result of waiting on a guest step that can also be cancelled or time out.
+enum GuestWait<T> {
+    Done(T),
+    TimedOut,
+    Cancelled,
+}
+
+async fn wait_for_guest<T>(
+    cancel: &CancellationToken,
+    until: tokio::time::Instant,
+    step: impl Future<Output = T>,
+) -> GuestWait<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => GuestWait::Cancelled,
+        () = tokio::time::sleep_until(until) => GuestWait::TimedOut,
+        value = step => GuestWait::Done(value),
+    }
+}
+
+/// Deadline for one guest reply before exec, never past the consultation `deadline`.
+fn setup_reply_until(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    (tokio::time::Instant::now() + GUEST_REPLY_TIMEOUT).min(deadline)
+}
+
+/// Waits up to `grace` for the log task's captured stdout, aborting a task that is still running.
+async fn finish_log_task(task: Option<JoinHandle<String>>, grace: Duration) -> String {
+    let Some(mut task) = task else {
+        return String::new();
+    };
+    match tokio::time::timeout(grace, &mut task).await {
+        Ok(joined) => joined.unwrap_or_default(),
+        Err(_elapsed) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
+fn build_staged_files(
+    req: &CalleeLaunchRequest,
+    rendered_prompt: &str,
+    callee_policy: &EffectiveConsultationPolicy,
+) -> Vec<(String, Vec<u8>)> {
     let mut files = Vec::new();
     let input_bytes = serde_json::to_vec_pretty(&req.input_json).unwrap_or_else(|_| b"{}".to_vec());
     files.push(("input.json".to_owned(), input_bytes));
@@ -1257,9 +1478,7 @@ fn build_staged_files(req: &CalleeLaunchRequest, rendered_prompt: &str) -> Vec<(
         files.push(("runtime/output-schema.json".to_owned(), schema_bytes));
     }
 
-    if let Some(mcp_cfg) =
-        build_mcp_runtime_config(req.target.callee.cli.profile, &req.nested_policy)
-    {
+    if let Some(mcp_cfg) = build_mcp_runtime_config(req.target.callee.cli.profile, callee_policy) {
         files.push((mcp_cfg.relative_path, mcp_cfg.content_json.into_bytes()));
     }
 
@@ -1387,7 +1606,7 @@ async fn stream_stage_files(
         .await
         .map_err(|err| err.to_string())?;
 
-        for chunk in bytes.chunks(MAX_CHUNK_LEN) {
+        for chunk in bytes.chunks(SAFE_CBOR_CHUNK_LEN) {
             write_frame_limited_async(
                 &mut *stream,
                 &TransferMsg::Chunk {
@@ -1423,103 +1642,22 @@ async fn stream_stage_files(
     .map_err(|err| err.to_string())
 }
 
-type HarvestedFiles = (Option<Vec<u8>>, Vec<(String, Vec<u8>)>);
-
-async fn receive_harvest_files(
-    stream: &mut Box<dyn AsyncStream>,
-    include_output: bool,
-) -> Result<HarvestedFiles, String> {
-    let mut output_json: Option<Vec<u8>> = None;
-    let mut artifacts: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut current_path: Option<String> = None;
-    let mut current_buf: Vec<u8> = Vec::new();
-    let mut artifact_count: u32 = 0;
-    let mut artifact_total_bytes: u64 = 0;
-
-    loop {
-        let msg: TransferMsg = read_frame_limited_async(&mut *stream, MAX_TRANSFER_FRAME_LEN)
-            .await
-            .map_err(|err| format!("Port 5005 harvest read error: {err}"))?;
-        match msg {
-            TransferMsg::HarvestFileStart { path, size_bytes } => {
-                validate_relative_wire_path(&path).map_err(|err| err.to_string())?;
-                if path == "output.json" {
-                    if !include_output {
-                        return Err("unexpected output.json in stdout_json mode".to_owned());
-                    }
-                    if size_bytes > MAX_OUTPUT_BYTES {
-                        return Err("harvested output.json exceeded 1 MiB ceiling".to_owned());
-                    }
-                } else {
-                    artifact_count = artifact_count.saturating_add(1);
-                    if artifact_count > MAX_HARVEST_ARTIFACT_FILES {
-                        return Err("harvested artifact file count exceeded limit".to_owned());
-                    }
-                    if size_bytes > MAX_SINGLE_ARTIFACT_BYTES {
-                        return Err("harvested artifact exceeded 50 MiB ceiling".to_owned());
-                    }
-                }
-                current_path = Some(path);
-                current_buf.clear();
-            }
-            TransferMsg::Chunk { data } => {
-                let Some(path) = current_path.as_deref() else {
-                    return Err("received Chunk without HarvestFileStart".to_owned());
-                };
-                if path == "output.json" {
-                    if (current_buf.len() as u64).saturating_add(data.len() as u64)
-                        > MAX_OUTPUT_BYTES
-                    {
-                        return Err("harvested output.json exceeded 1 MiB ceiling".to_owned());
-                    }
-                } else {
-                    artifact_total_bytes = artifact_total_bytes.saturating_add(data.len() as u64);
-                    if artifact_total_bytes > MAX_HARVEST_ARTIFACT_BYTES
-                        || (current_buf.len() as u64).saturating_add(data.len() as u64)
-                            > MAX_SINGLE_ARTIFACT_BYTES
-                    {
-                        return Err("harvested artifacts exceeded quota".to_owned());
-                    }
-                }
-                current_buf.extend_from_slice(&data);
-            }
-            TransferMsg::FileEnd { sha256 } => {
-                let Some(path) = current_path.take() else {
-                    return Err("received FileEnd without HarvestFileStart".to_owned());
-                };
-                let actual = sha256_hex(&current_buf);
-                if actual != sha256 {
-                    return Err(format!(
-                        "SHA-256 mismatch on harvested '{path}': expected {sha256}, got {actual}"
-                    ));
-                }
-                let bytes = std::mem::take(&mut current_buf);
-                if path == "output.json" {
-                    output_json = Some(bytes);
-                } else {
-                    artifacts.push((path, bytes));
-                }
-            }
-            TransferMsg::TransferDone { .. } => return Ok((output_json, artifacts)),
-            TransferMsg::HarvestError { path, message } => {
-                return Err(format!("guest harvest error ({path:?}): {message}"));
-            }
-            TransferMsg::StageFileStart { .. } => {
-                return Err("unexpected StageFileStart during harvest".to_owned());
-            }
-        }
-    }
-}
-
-async fn collect_stdout_logs(mut stream: Box<dyn AsyncStream>) -> String {
+/// Collects the newest `max_bytes` of stdout from a Port `5004` log stream until it closes.
+async fn collect_stdout_logs<R: AsyncRead + Unpin>(mut stream: R, max_bytes: usize) -> String {
     let mut stdout = Vec::new();
     while let Ok(frame) =
         read_frame_limited_async::<_, LogFrame>(&mut stream, MAX_LOG_FRAME_LEN).await
     {
         if frame.stream == LogStreamKind::Stdout {
             stdout.extend_from_slice(&frame.data);
+            // Trim in batches so a long stream is not shifted on every frame.
+            if stdout.len() > max_bytes.saturating_mul(2) {
+                stdout.drain(..stdout.len() - max_bytes);
+            }
         }
     }
+    let excess = stdout.len().saturating_sub(max_bytes);
+    stdout.drain(..excess);
     String::from_utf8_lossy(&stdout).into_owned()
 }
 
@@ -1664,4 +1802,33 @@ pub fn inputs_relative_path(raw: &str) -> String {
 #[must_use]
 pub fn is_existing_file(path: &Path) -> bool {
     path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdout_collection_keeps_only_the_newest_bytes() {
+        let (mut guest, host) = tokio::io::duplex(64 * 1024);
+        let writer = tokio::spawn(async move {
+            for (seq, letter) in (b'a'..=b'j').enumerate() {
+                let frame = LogFrame {
+                    stream: LogStreamKind::Stdout,
+                    seq: seq as u64,
+                    ts_ms: 0,
+                    data: vec![letter; 100],
+                };
+                write_frame_limited_async(&mut guest, &frame, MAX_LOG_FRAME_LEN)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let stdout = collect_stdout_logs(host, 250).await;
+        writer.await.unwrap();
+
+        let expected = format!("{}{}{}", "h".repeat(50), "i".repeat(100), "j".repeat(100));
+        assert_eq!(stdout, expected);
+    }
 }

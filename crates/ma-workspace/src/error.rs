@@ -154,6 +154,16 @@ impl WorkspaceError {
         matches!(*self.kind, ErrorKind::OciDigestMismatch { .. })
     }
 
+    /// Returns the `(expected, actual)` digests of an OCI digest mismatch.
+    pub(crate) fn digest_mismatch_parts(&self) -> Option<(&str, &str)> {
+        match &*self.kind {
+            ErrorKind::OciDigestMismatch { expected, actual } => {
+                Some((expected.as_str(), actual.as_str()))
+            }
+            _ => None,
+        }
+    }
+
     /// Returns `true` when an OCI image preparation error occurred.
     #[must_use]
     pub fn is_oci(&self) -> bool {

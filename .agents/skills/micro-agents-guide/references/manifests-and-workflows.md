@@ -40,6 +40,8 @@ micro-agents validate --export-schemas ./schemas
 - `micro-agents publish <dir>` validates the directory, computes the deterministic **BundleDigest** (`sha256:...`), stores it immutably under `<object_store>/manifests/bundles/<sha256>/`, and atomically updates `manifests/active.json`.
 - Each **Flow Run** is pinned to the active **BundleDigest** at creation time, so publishing never mutates in-flight runs.
 - `micro-agents bundles list` lists published digests; `micro-agents bundles activate sha256:<hex>` switches or rolls back instantly.
+- Loading a bundle re-hashes `bundle.json` and refuses it with a "failed integrity check" error if its content no longer matches the digest it is stored under (for example, a hand-edited file in the Object Store). Republish the directory instead of editing stored bundles.
+- With a `runtime.toml` available, validation also rejects credential profiles not defined under `[credentials.*]` in every reference (step and consultation `secrets`, `workspace.credential`, Action `credential` and `credential_by_connector`), and `secrets` slots the target Micro Agent does not declare (`unknown_secret_slot`).
 
 ---
 
@@ -68,6 +70,13 @@ events:                             # Accepted canonical event types
 2. **`gitlab`**: push verifies `X-Gitlab-Token` (`static_token`) in constant time; poll uses `gitlab_token`; normalizes Merge Requests to the same `vcs.pr.*` schema as GitHub for multi-provider **Flows**.
 3. **`http`**: generic webhook on `POST /webhooks/v1/{trigger}` (`hmac_secret` or `static_token`) or local ingestion via `POST /api/v1/triggers/{name}/events` / `micro-agents trigger`.
 4. **`cron`**: UTC cron schedule emitting deterministic events over `(since, until]` with SQLite cursors so ticks are not missed across restarts.
+
+GitHub and GitLab polling and Actions share these rules:
+
+- Requests time out after `10s` to connect and `60s` overall, and HTTP redirects are never followed, so a token is never replayed to another host.
+- Each poll follows `Link: rel="next"` pages on the same origin, up to 10 pages of 100 PRs/MRs. When the listing is complete, PRs/MRs that are no longer open are dropped from the cursor. Duplicate-review detection scans up to 20 pages of reviews/notes.
+- A failing repository is logged and skipped; the other repositories in the trigger are still polled. Only an authentication failure (`401`) aborts the whole poll.
+- `Retry-After` and rate-limit reset headers are honored for at most one hour.
 
 ### Canonical `TriggerEvent`, Deduplication & DLQ
 
@@ -100,7 +109,10 @@ Exposed as `event` in CEL expressions:
 ```
 
 - **Ingress guards**: `1 MiB` body cap and 5-minute anti-replay window for timestamped webhooks.
-- **Transactional deduplication**: SQLite `BEGIN IMMEDIATE` deduplicates by `provider_delivery_id` and semantic `idempotency_key`, allowing `push_or_poll` simultaneously without duplicate runs.
+- **Generic `http` HMAC signing**: without a timestamp header (`x-micro-agents-timestamp` / `x-webhook-timestamp`) the signature covers the raw body; with one it must cover `<timestamp>.<body>` (a body-only signature is then rejected), so the replay window is authenticated.
+- **Transactional deduplication**: SQLite `BEGIN IMMEDIATE` deduplicates by `provider_delivery_id` and semantic `idempotency_key`, allowing `push_or_poll` simultaneously without duplicate runs. For HMAC-signed `http` webhooks the `idempotency_key` comes only from signed data: the body's `idempotency_key` or `delivery_id`, else a hash of the signed payload. Unsigned `x-idempotency-key` and delivery-id headers cannot mint a new key for a replayed body; they are honored only for static-token triggers.
+- **Cron triggers**: `schedule` is validated at publish time (`invalid_cron_schedule`). Each cron trigger is evaluated independently, so one failing trigger does not stop the others from firing.
+- **Manifest bounds**: agent `timeout` must be between `0` (exclusive) and 7 days (`invalid_timeout`); step `retries.max` is at most 100 (`invalid_retries`).
 - **Dead Letter Queue (DLQ)**: authenticated payloads failing normalization become `DeadLetterRecord` (`dlq_...`) entries inspected/replayed with `micro-agents dlq list` and `micro-agents dlq replay <id> [--payload ...]`.
 
 ---
@@ -136,7 +148,7 @@ env:                                    # Optional static env vars
   LOG_LEVEL: "info"
 
 egress:
-  allow: []                             # Extra glob domains. Empty = Credential Profile hosts only
+  allow: []                             # Extra glob domains, port 443 unless written host:port. Empty = Credential Profile hosts only
 
 consults:                               # Targets this agent knows how to consult
   - agent: "sheriff@^1.0"
@@ -286,14 +298,18 @@ steps:
 
 Evaluated **before** `scheduler.max_queue_depth`:
 
-- `cancel_in_progress`: immediately cancels active runs **and** runs paused in `waiting_approval` for the same group (cascading to **Sandboxes** and pending **Actions**; late approvals return `409 Conflict`).
+- `cancel_in_progress`: immediately cancels active runs **and** runs paused in `waiting_approval` for the same group (cascading to **Sandboxes** and pending **Actions**; late approvals return `409 Conflict`). A group is scoped to its **Flow**: runs of other Flows that evaluate to the same key are not cancelled.
+- A Flow Run that reached a terminal status (`succeeded`, `failed`, `cancelled`, `rejected_capacity`, `interrupted`) keeps it; a later status write (for example a cancel racing completion) is rejected with a conflict. The one exception is `failed` → `waiting_approval` when an Action is resubmitted.
 - `queue`: queues the new run behind the active one in that group.
 - `allow`: permits parallel runs in the same group.
 
 ### Host-Prepared Workspaces
 
 - **`source: git`**: host clones/updates a bare mirror in `<runtime_dir>/workspaces/mirrors/<repo_hash>.git` with safe flags (`core.hooksPath=/dev/null`, `protocol.ext.allow=never`), strips hooks/credentials, deepens to the merge-base of `base_sha..head_sha`, and builds an immutable refcounted RO `ext4` snapshot in `workspaces/snapshots/<key>.ext4`. Mounted at `/dev/vdc` (`/workspace`) so agents can run `git diff $MICRO_AGENTS_BASE_SHA...HEAD` with zero VCS network access.
-- **`source: local_path`**: packages a local directory into an ephemeral snapshot (ideal for `micro-agents dev`) cleaned up when the **Flow Run** completes.
+  - `base_sha` and `head_sha` must be full commit IDs: exactly 40 (SHA-1) or 64 (SHA-256) lowercase hex characters. Abbreviated or uppercase SHAs fail `workspace_prep_failed`.
+  - The credential header is scoped to the clone URL's host (`http.<scheme>://<host>/.extraHeader`), and the LFS endpoint is pinned to `<clone_url>/info/lfs`, so a repository's `.lfsconfig` cannot redirect the token to another server.
+  - Every git process is killed once `workspace_prep_timeout` elapses.
+- **`source: local_path`**: packages a local directory into an ephemeral snapshot cleaned up when the **Flow Run** completes. It is a `micro-agents dev` capability only: strict validation (`micro-agents publish` without `--dev`) rejects it with `local_path_workspace_not_allowed`, and any other daemon refuses such **Flow Runs** (`403` over the API, `workspace_prep_failed` for triggered runs) before anything is staged. The prepared workspace spec must carry the owning `flow_run_id`; a spec without it is rejected so the snapshot is never left uncleaned.
 
 ### Host-Only Actions & Approval Gates
 
@@ -329,6 +345,15 @@ Allowed only when ALL hold:
 - **`inherit_workspace: read_only_base`**: consulted agent mounts the **same RO `ext4` `/dev/vdc` block** zero-copy via reference counting.
 - **Non-fatal errors**: child failures/timeouts return structured JSON (`{ status: "error", code, retryable, invocation_id }`) so the parent degrades gracefully.
 
+### Limits & Timeouts
+
+- **Order of checks**: the host authorizes the target, mode, cycle, depth, input schema and budget **before** it reads any `--attach` payload, so an unauthorized call costs no upload. Attachment file names must be unique within one call (`invalid_attachment` otherwise).
+- **Idle streams**: each port `5003` request frame and each attachment frame must arrive within `30s`. At most `16` port `5003` streams are served at once per caller **Sandbox**; further connections wait.
+- **One deadline**: a consultation's timeout covers all its attempts. Flow-binding `retries` and transparent infra retries only start while time remains.
+- **Callee harvest**: only `/run/output.json` and `/run/artifacts/*` are accepted, each path once, within a `15s` harvest deadline and the `/run/` quotas; anything else fails `callee_harvest_failed` and nothing from that harvest is kept.
+- **Unresponsive callees**: every guest reply before exec (port accepts, `Prepared`, `Staged`) must arrive within `30s` and the consultation deadline, and caller cancellation stops the callee at any step.
+- **No nested consultations yet**: callee **Sandboxes** get no `/run/runtime/mcp-config.json`, because no port `5003` listener serves them.
+
 ### Using `ma-consult` Inside a Sandbox
 
 The **Runtime** mounts `/opt/micro-agents/bin/ma-consult` (RO) and, when at least one consultation target is authorized, generates `/run/runtime/mcp-config.json` exposing `consult_<agent>` (sync) and `dispatch_<agent>` (async) MCP tools. Direct CLI inside the **Sandbox**:
@@ -341,3 +366,5 @@ ma-consult async <agent> --input @input.json [--attach <file>] [--idempotency-ke
 ma-consult cancel <inv_id>
 ma-consult fetch <inv_id> <artifact_name> [--out-dir <dir>]
 ```
+
+`ma-consult` gives up on a port `5003` read or write after `2h` of silence from the host. `ma-consult mcp` answers `initialize` with the client's `protocolVersion` when it is one of `2024-11-05`, `2025-03-26` or `2025-06-18`, and with `2024-11-05` otherwise.

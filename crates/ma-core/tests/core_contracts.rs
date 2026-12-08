@@ -460,12 +460,12 @@ fn rejects_unknown_fields_and_invalid_manifest_rules() {
     // 2. Invalid semver constraint
     let mut b = reference_bundle();
     b.flows[0].steps[0].agent = Some("code-reviewer@^9.0".to_owned());
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "unresolved_agent_ref");
 
     // 3. Cyclic DAG
     let mut b = reference_bundle();
     b.flows[0].steps[0].depends_on = vec!["post-review".to_owned()];
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "cyclic_flow_dag");
 
     // 4. Static consultation cycle
     let mut b = reference_bundle();
@@ -473,33 +473,33 @@ fn rejects_unknown_fields_and_invalid_manifest_rules() {
         agent: "code-reviewer@^1.0".to_owned(),
         modes: vec!["sync".to_owned()],
     }];
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "cyclic_consultation_graph");
 
     // 5. Invalid CEL expression
     let mut b = reference_bundle();
     b.flows[0].triggers[0].filter = Some("event.data..invalid(".to_owned());
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "invalid_cel");
 
     // 6. Invalid MiniJinja template
     let mut b = reference_bundle();
     b.agents[0].prompt_template = "{% if input.repo %} unclosed".to_owned();
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "invalid_prompt_template");
 
     // 7. Invalid JSON Schema
     let mut b = reference_bundle();
     b.agents[0].output_schema = serde_json::json!({ "type": 12345 });
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "invalid_json_schema");
 
     // 8. Unpinned OCI tag rejected in Strict, allowed in Dev
     let mut b = reference_bundle();
     b.agents[0].image = "ghcr.io/acme/micro-agents-claude:latest".to_owned();
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "unpinned_oci_image");
     assert!(validate_bundle(&b, ValidationMode::Dev, None).is_valid());
 
     // 9. Incomplete credential_by_connector coverage
     let mut b = reference_bundle();
     b.flows[0].steps[1].credential_by_connector.remove("gitlab");
-    assert!(!validate_bundle(&b, ValidationMode::Strict, None).is_valid());
+    assert_issue(&b, "incomplete_credential_by_connector");
 }
 
 #[test]
@@ -560,4 +560,61 @@ secret = "viewer_token"
         cfg.listeners.operator.session_ttl,
         Some(std::time::Duration::from_secs(8 * 3600))
     );
+}
+
+/// Asserts that strict validation of `bundle` reports an issue with `code`.
+fn assert_issue(bundle: &ManifestBundle, code: &str) {
+    let report = validate_bundle(bundle, ValidationMode::Strict, None);
+    assert!(
+        report.issues.iter().any(|issue| issue.code == code),
+        "expected validation issue `{code}`, got {:?}",
+        report.issues
+    );
+}
+
+fn issue_codes(bundle: &ManifestBundle) -> Vec<String> {
+    validate_bundle(bundle, ValidationMode::Strict, None)
+        .issues
+        .into_iter()
+        .map(|i| i.code)
+        .collect()
+}
+
+#[test]
+fn rejects_cron_triggers_with_missing_or_unparseable_schedules() {
+    let cron_yaml = r#"
+schema_version: v1
+name: nightly
+connector: cron
+mode: poll
+schedule: "*/5 * * * *"
+"#;
+    let mut b = reference_bundle();
+    b.triggers
+        .push(serde_yaml::from_str::<TriggerManifest>(cron_yaml).unwrap());
+    assert!(!issue_codes(&b).contains(&"invalid_cron_schedule".to_owned()));
+
+    b.triggers.last_mut().unwrap().schedule = Some("every tuesday".to_owned());
+    assert!(issue_codes(&b).contains(&"invalid_cron_schedule".to_owned()));
+
+    b.triggers.last_mut().unwrap().schedule = None;
+    assert!(issue_codes(&b).contains(&"invalid_cron_schedule".to_owned()));
+}
+
+#[test]
+fn rejects_agent_timeouts_and_step_retries_beyond_their_limits() {
+    let mut b = reference_bundle();
+    b.agents[0].timeout = std::time::Duration::from_secs(u64::MAX / 2);
+    assert!(issue_codes(&b).contains(&"invalid_timeout".to_owned()));
+
+    let mut b = reference_bundle();
+    b.agents[0].timeout = std::time::Duration::ZERO;
+    assert!(issue_codes(&b).contains(&"invalid_timeout".to_owned()));
+
+    let mut b = reference_bundle();
+    b.flows[0].steps[0].retries = Some(ma_core::manifest::RetryPolicy {
+        max: u32::MAX,
+        backoff: ma_core::manifest::BackoffKind::Exponential,
+    });
+    assert!(issue_codes(&b).contains(&"invalid_retries".to_owned()));
 }

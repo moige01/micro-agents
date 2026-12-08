@@ -10,8 +10,13 @@ use crate::client::{
 use crate::error::ClientError;
 use crate::transport::VsockStreamFactory;
 
-/// Default MCP protocol version advertised during `initialize`.
+/// MCP protocol version answered during `initialize` when the client requests none or one this
+/// server does not support.
 pub const DEFAULT_MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// MCP protocol versions this server speaks; the tool listing and calling it uses are the same in
+/// each, so a client requesting any of them gets that version back.
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
 /// Runs the JSON-RPC 2.0 MCP `stdio` loop reading newline-delimited requests from `reader` and
 /// writing newline-delimited responses to `writer`.
@@ -76,6 +81,7 @@ fn handle_initialize(id: &Value, params: &Value) -> Value {
     let protocol_version = params
         .get("protocolVersion")
         .and_then(Value::as_str)
+        .filter(|requested| SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(requested))
         .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
 
     jsonrpc_result(
@@ -297,4 +303,34 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<(), Client
     writeln!(writer, "{serialized}")?;
     writer.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn negotiated(requested: &str) -> Value {
+        let resp = handle_initialize(&json!(1), &json!({ "protocolVersion": requested }));
+        resp["result"]["protocolVersion"].clone()
+    }
+
+    #[test]
+    fn initialize_echoes_supported_protocol_versions() {
+        for version in SUPPORTED_MCP_PROTOCOL_VERSIONS {
+            assert_eq!(negotiated(version), json!(version));
+        }
+    }
+
+    #[test]
+    fn initialize_answers_unknown_protocol_versions_with_the_default() {
+        assert_eq!(
+            negotiated("1999-01-01"),
+            json!(DEFAULT_MCP_PROTOCOL_VERSION)
+        );
+        let resp = handle_initialize(&json!(1), &json!({}));
+        assert_eq!(
+            resp["result"]["protocolVersion"],
+            json!(DEFAULT_MCP_PROTOCOL_VERSION)
+        );
+    }
 }

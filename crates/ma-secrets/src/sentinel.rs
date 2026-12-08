@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ma_core::traits::SecretError;
 use rand::RngCore;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 /// Canonical prefix identifying every Micro Agents Sentinel Token.
@@ -19,7 +20,7 @@ const SENTINEL_RANDOM_BYTES: usize = 32;
 const MIN_SUFFIX_LEN: usize = 16;
 
 /// Opaque per-Invocation Sentinel Token with zeroize-on-drop and redacted [`Debug`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SentinelToken(Zeroizing<String>);
 
 impl SentinelToken {
@@ -69,6 +70,14 @@ impl SentinelToken {
         &self.0
     }
 }
+
+impl PartialEq for SentinelToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl Eq for SentinelToken {}
 
 impl Hash for SentinelToken {
     fn hash<H: Hasher>(&self, state: &mut H) {

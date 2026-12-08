@@ -39,6 +39,11 @@ fn blocks_all_required_ssrf_ip_ranges_and_allows_public_ips() {
         "::ffff:169.254.169.254",
         "::ffff:10.0.0.1",
         "::ffff:8.8.8.8",
+        "64:ff9b:1::a00:1",
+        "2002:a00:1::1",
+        "2001:0:4136:e378::1",
+        "::a00:1",
+        "fec0::1",
     ];
     for ip_str in blocked {
         let ip: IpAddr = ip_str.parse().expect("valid IP literal");

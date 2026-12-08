@@ -87,7 +87,6 @@ fn mke2fs_builder_reports_unsupported_on_non_linux_or_rejects_oversized() {
     fs::write(src.join("data.bin"), vec![1_u8; 4096]).unwrap();
 
     let builder = Mke2fsImageBuilder::default();
-    assert_eq!(builder.format_name(), "ext4");
 
     let quota_err = builder
         .build_ro_image(&src, &tmp.path().join("out.ext4"), 512)

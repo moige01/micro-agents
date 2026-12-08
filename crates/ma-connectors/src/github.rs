@@ -16,11 +16,19 @@ use ma_core::traits::{
 };
 use serde_json::{Value, json};
 
-use crate::normalize::{
-    CanonicalPrEvent, PollCursor, RepoPollState, ReviewParams, ReviewTarget, build_review_body,
-    format_review_marker, get_header, is_glob_pattern, is_repo_allowed, parse_rate_limit_backoff,
-    parse_review_params, parse_review_target, verify_hmac_sha256,
+use crate::http::{
+    GITHUB_API_VERSION, LIST_PAGE_SIZE, MAX_LIST_PAGES, MAX_POLL_PAGES, POLL_PAGE_SIZE, USER_AGENT,
+    http_client, next_page_url,
 };
+use crate::normalize::{
+    CanonicalPrEvent, PollCursor, RepoErrors, RepoPollState, ReviewParams, ReviewTarget,
+    build_review_body, format_review_marker, get_header, is_glob_pattern, is_repo_allowed,
+    parse_rate_limit_backoff, parse_review_params, parse_review_target, prune_seen_shas,
+    verify_hmac_sha256,
+};
+
+/// One page of a GitHub JSON array listing and the same-origin `rel="next"` URL, if any.
+type JsonPage = (Vec<Value>, Option<String>);
 
 /// Default GitHub REST API base URL.
 pub const DEFAULT_GITHUB_API_BASE_URL: &str = "https://api.github.com";
@@ -57,7 +65,7 @@ impl GithubConnector {
     pub fn new() -> Self {
         Self {
             api_base_url: DEFAULT_GITHUB_API_BASE_URL.to_owned(),
-            http: reqwest::Client::new(),
+            http: http_client(),
             clock: Arc::new(Utc::now),
         }
     }
@@ -164,15 +172,15 @@ impl GithubConnector {
         }
 
         let url = format!(
-            "{}/repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page=50",
+            "{}/repos/{repo}/pulls?state=open&sort=updated&direction=desc&per_page={POLL_PAGE_SIZE}",
             self.api_base_url
         );
         let mut req = self
             .http
             .get(&url)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "micro-agents")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+            .header("User-Agent", USER_AGENT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -224,11 +232,15 @@ impl GithubConnector {
         }
 
         let new_etag = header_str(resp.headers(), "etag");
-        let prs: Vec<Value> = resp.json().await.map_err(|err| {
+        let next = next_page_url(resp.headers(), &self.api_base_url);
+        let mut prs: Vec<Value> = resp.json().await.map_err(|err| {
             ConnectorError::backend(format!(
                 "failed decoding GitHub pulls JSON for '{repo}': {err}"
             ))
         })?;
+        let listing_complete = self
+            .fetch_remaining_pages(&mut prs, next, token, "pulls")
+            .await?;
 
         let Some(state) = existing else {
             // Fresh cursor initializes at "now" with ZERO historical backfill.
@@ -244,8 +256,74 @@ impl GithubConnector {
             ));
         };
 
-        let (next_state, events) = diff_github_polled_prs(trigger, repo, state, new_etag, prs);
+        let listed = prs
+            .iter()
+            .filter_map(|pr| pr.get("number").and_then(Value::as_u64))
+            .collect();
+        let (mut next_state, events) = diff_github_polled_prs(trigger, repo, state, new_etag, prs);
+        prune_seen_shas(&mut next_state.seen_shas, &listed, listing_complete);
         Ok((Some(next_state), events))
+    }
+
+    /// Appends the pages after the first to `items`, following `next` links.
+    ///
+    /// Returns `false` when [`MAX_POLL_PAGES`] cut the listing short.
+    async fn fetch_remaining_pages(
+        &self,
+        items: &mut Vec<Value>,
+        mut next: Option<String>,
+        token: Option<&str>,
+        what: &str,
+    ) -> Result<bool, ConnectorError> {
+        let mut pages = 1;
+        while let Some(page_url) = next {
+            if pages == MAX_POLL_PAGES {
+                return Ok(false);
+            }
+            let (page, page_next) = self.get_json_page(&page_url, token, what).await?;
+            items.extend(page);
+            next = page_next;
+            pages += 1;
+        }
+        Ok(true)
+    }
+
+    /// Fetches one page of a JSON array listing at `url`, which must be on the API origin.
+    async fn get_json_page(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        what: &str,
+    ) -> Result<JsonPage, ConnectorError> {
+        let mut req = self
+            .http
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", USER_AGENT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION);
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await.map_err(|err| {
+            ConnectorError::backend(format!("GitHub list {what} request '{url}' failed: {err}"))
+        })?;
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(ConnectorError::unauthorized(format!(
+                "GitHub list {what} authentication failed (HTTP 401)"
+            )));
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ConnectorError::backend(format!(
+                "GitHub list {what} '{url}' returned HTTP {status}: {body}"
+            )));
+        }
+        let next = next_page_url(resp.headers(), &self.api_base_url);
+        let items: Vec<Value> = resp.json().await.map_err(|err| {
+            ConnectorError::backend(format!("failed decoding GitHub {what} JSON: {err}"))
+        })?;
+        Ok((items, next))
     }
 
     async fn post_github_review(
@@ -386,46 +464,28 @@ impl GithubConnector {
         token: Option<&str>,
         marker: &str,
     ) -> Result<Option<Value>, ConnectorError> {
-        let list_url = format!("{reviews_url}?per_page=100");
-        let mut req = self
-            .http
-            .get(&list_url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "micro-agents")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-
-        let resp = req.send().await.map_err(|err| {
-            ConnectorError::backend(format!(
-                "GitHub list reviews request '{list_url}' failed: {err}"
-            ))
-        })?;
-        let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED {
-            return Err(ConnectorError::unauthorized(
-                "GitHub list reviews authentication failed (HTTP 401)",
-            ));
-        }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ConnectorError::backend(format!(
-                "GitHub list reviews '{list_url}' returned HTTP {status}: {body}"
-            )));
-        }
-
-        let reviews: Vec<Value> = resp.json().await.map_err(|err| {
-            ConnectorError::backend(format!("failed decoding GitHub reviews JSON: {err}"))
-        })?;
-        for review in reviews {
-            if review
-                .get("body")
-                .and_then(Value::as_str)
-                .is_some_and(|b| b.contains(marker))
-            {
+        let mut next = Some(format!("{reviews_url}?per_page={LIST_PAGE_SIZE}"));
+        let mut pages = 0;
+        while let Some(page_url) = next {
+            if pages == MAX_LIST_PAGES {
+                tracing::warn!(
+                    url = %reviews_url,
+                    pages,
+                    "stopped scanning GitHub reviews for the idempotency marker at the page limit"
+                );
+                break;
+            }
+            let (reviews, page_next) = self.get_json_page(&page_url, token, "reviews").await?;
+            if let Some(review) = reviews.into_iter().find(|review| {
+                review
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .is_some_and(|b| b.contains(marker))
+            }) {
                 return Ok(Some(review.get("id").cloned().unwrap_or(Value::Null)));
             }
+            next = page_next;
+            pages += 1;
         }
         Ok(None)
     }
@@ -440,8 +500,8 @@ impl GithubConnector {
             .http
             .post(reviews_url)
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "micro-agents")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("User-Agent", USER_AGENT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
             .json(payload);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
@@ -539,17 +599,22 @@ impl Connector for GithubConnector {
         let mut poll_cursor = PollCursor::parse(cursor)?;
         let mut emitted = Vec::new();
         let token = extract_token(creds);
+        let mut outcome = RepoErrors::default();
 
         for repo in trigger.repos.iter().filter(|r| !is_glob_pattern(r)) {
             let existing = poll_cursor.repos.get(repo).cloned();
-            let (next_state, events) = self
+            let polled = self
                 .poll_single_repo(trigger, repo, existing, token, now)
-                .await?;
+                .await;
+            let Some((next_state, events)) = outcome.absorb("github", repo, polled)? else {
+                continue;
+            };
             if let Some(state) = next_state {
                 poll_cursor.repos.insert(repo.clone(), state);
             }
             emitted.extend(events);
         }
+        outcome.finish()?;
 
         Ok(PollBatch {
             events: emitted,

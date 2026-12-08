@@ -3,13 +3,14 @@
 use std::fmt::{self, Debug, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use chrono::Utc;
-use http::header::HeaderValue;
+use http::header::{HeaderName, HeaderValue};
+use http::uri::Authority;
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming};
@@ -33,7 +34,8 @@ use crate::ProxyError;
 use crate::audit::InvocationAuditLog;
 use crate::ca::{SandboxCa, ensure_rustls_crypto_provider};
 use crate::policy::{
-    EffectiveEgressPolicy, ExfiltrationMode, HostDecision, L7Profile, QuotaTracker,
+    CredentialBinding, EffectiveEgressPolicy, ExfiltrationMode, HostDecision, L7Profile,
+    OwnedConnectionPermit, QuotaTracker, canonical_host,
 };
 use crate::sni;
 use crate::sse::{LlmTokenUsage, LlmUsageAccumulator, LlmUsageStreamObserver};
@@ -41,6 +43,19 @@ use crate::ssrf::Dialer;
 
 /// Copy chunk buffer size for blind `CONNECT` tunnels (16 KiB).
 const TUNNEL_COPY_BUF_BYTES: usize = 16 * 1024;
+
+/// Default port of `https` requests carried inside a Selective-MITM tunnel.
+const HTTPS_DEFAULT_PORT: u16 = 443;
+/// Default port of plaintext `http` requests.
+const HTTP_DEFAULT_PORT: u16 = 80;
+
+/// Longest a connection with a request in flight may stay silent, and the longest the proxy
+/// waits for upstream response headers.
+///
+/// Non-streaming LLM completions and large git packs can take minutes before the first
+/// response byte, so the shorter `EgressQuotas::idle_timeout` applies only while no request is
+/// outstanding.
+const IN_FLIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Reason recorded when the Credential Proxy triggers immediate Sandbox termination.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,11 +298,12 @@ impl CredentialProxy {
         }
 
         let inner = Arc::clone(&self.inner);
-        let activity = Arc::new(Notify::new());
+        let activity = Arc::new(Activity::default());
         let io = TokioIo::new(ActivityTrackingIo {
             inner: stream,
             activity: Arc::clone(&activity),
         });
+        let svc_activity = Arc::clone(&activity);
         let conn = server_http1::Builder::new()
             .preserve_header_case(true)
             .title_case_headers(true)
@@ -295,8 +311,11 @@ impl CredentialProxy {
                 io,
                 service_fn(move |req| {
                     let inner = Arc::clone(&inner);
+                    let activity = Arc::clone(&svc_activity);
                     async move {
-                        Ok::<_, std::convert::Infallible>(handle_proxy_request(inner, req).await)
+                        Ok::<_, std::convert::Infallible>(
+                            handle_proxy_request(inner, req, activity).await,
+                        )
                     }
                 }),
             )
@@ -429,6 +448,7 @@ impl ProxyInner {
 async fn handle_proxy_request(
     inner: Arc<ProxyInner>,
     req: Request<Incoming>,
+    activity: Arc<Activity>,
 ) -> Response<ProxyBody> {
     if inner.termination_token.is_cancelled() {
         return text_response(StatusCode::FORBIDDEN, "sandbox terminated");
@@ -437,7 +457,82 @@ async fn handle_proxy_request(
     if req.method() == Method::CONNECT {
         handle_connect(inner, req).await
     } else {
-        handle_plaintext_http(inner, req).await
+        handle_plaintext_http(inner, req, activity).await
+    }
+}
+
+/// Counts one request against the per-minute quota, returning the `429` denial when exceeded.
+async fn enforce_rate_limit(
+    inner: &ProxyInner,
+    host: &str,
+    port: u16,
+    method: &str,
+) -> Option<Response<ProxyBody>> {
+    if inner.quotas.record_request().is_ok() {
+        return None;
+    }
+    Some(
+        deny_and_audit(
+            inner,
+            host,
+            port,
+            method,
+            "quota_rate_exceeded",
+            StatusCode::TOO_MANY_REQUESTS,
+            "egress rate quota exceeded",
+        )
+        .await,
+    )
+}
+
+/// Destination of one proxied HTTP request, as authorized by policy.
+struct RequestTarget<'a> {
+    host: &'a str,
+    port: u16,
+    /// Port implied by the request scheme (`443` inside MITM tunnels, `80` for plaintext).
+    default_port: u16,
+    method: &'a str,
+}
+
+impl RequestTarget<'_> {
+    /// Returns the `Host` header value naming this destination.
+    fn authority(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.to_owned()
+        };
+        if self.port == self.default_port {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+
+    /// Returns `true` when the request URI or `Host` header names any other host or port.
+    ///
+    /// More than one `Host` header, or one that does not parse as an authority, also counts,
+    /// so the upstream can never route the request somewhere policy did not evaluate.
+    fn is_contradicted_by(&self, req: &Request<Incoming>) -> bool {
+        let same = |auth: &Authority| {
+            canonical_host(auth.host()).as_deref() == Some(self.host)
+                && auth.port_u16().unwrap_or(self.default_port) == self.port
+        };
+        if req.uri().authority().is_some_and(|auth| !same(auth)) {
+            return true;
+        }
+        let mut hosts = req.headers().get_all(http::header::HOST).iter();
+        let first = hosts.next();
+        if hosts.next().is_some() {
+            return true;
+        }
+        first.is_some_and(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|raw| raw.parse::<Authority>().ok())
+                .is_none_or(|auth| !same(&auth))
+        })
     }
 }
 
@@ -498,8 +593,20 @@ async fn check_sentinels_or_deny(
     method: &str,
     is_tls: bool,
 ) -> Option<Response<ProxyBody>> {
-    match inspect_and_substitute_sentinels(inner, req, host, is_tls).await {
+    match inspect_and_substitute_sentinels(inner, req, host, port, is_tls).await {
         SentinelCheck::Ok => None,
+        SentinelCheck::Misplaced => Some(
+            deny_and_audit(
+                inner,
+                host,
+                port,
+                method,
+                "sentinel_misplaced",
+                StatusCode::FORBIDDEN,
+                "sentinel token is only substituted in its bound header",
+            )
+            .await,
+        ),
         SentinelCheck::Exfiltration => {
             inner
                 .trigger_sentinel_exfiltration(host, port, Some(method))
@@ -541,6 +648,9 @@ async fn check_sentinels_or_deny(
 
 async fn handle_connect(inner: Arc<ProxyInner>, req: Request<Incoming>) -> Response<ProxyBody> {
     let Some((host, port)) = extract_connect_authority(req.uri()) else {
+        if let Some(resp) = enforce_rate_limit(&inner, "", 0, "CONNECT").await {
+            return resp;
+        }
         return deny_and_audit(
             &inner,
             "",
@@ -553,20 +663,34 @@ async fn handle_connect(inner: Arc<ProxyInner>, req: Request<Incoming>) -> Respo
         .await;
     };
 
-    let Ok(permit) = inner.quotas.try_acquire_owned_connection() else {
-        return deny_and_audit(
-            &inner,
-            &host,
-            port,
-            "CONNECT",
-            "quota_connections_exceeded",
-            StatusCode::TOO_MANY_REQUESTS,
-            "egress connection quota exceeded",
-        )
-        .await;
+    let decision = inner.policy.evaluate_host(&host, port);
+    // Selective-MITM tunnels are rate-limited per decrypted request instead, so a single
+    // request over a fresh tunnel counts once.
+    if !matches!(decision, HostDecision::SelectiveMitm { .. })
+        && let Some(resp) = enforce_rate_limit(&inner, &host, port, "CONNECT").await
+    {
+        return resp;
+    }
+
+    let permit = if matches!(decision, HostDecision::Deny { .. }) {
+        None
+    } else {
+        let Ok(permit) = inner.quotas.try_acquire_owned_connection() else {
+            return deny_and_audit(
+                &inner,
+                &host,
+                port,
+                "CONNECT",
+                "quota_connections_exceeded",
+                StatusCode::TOO_MANY_REQUESTS,
+                "egress connection quota exceeded",
+            )
+            .await;
+        };
+        Some(permit)
     };
 
-    match inner.policy.evaluate_host(&host) {
+    match decision {
         HostDecision::Deny { reason } => {
             deny_and_audit(
                 &inner,
@@ -580,18 +704,6 @@ async fn handle_connect(inner: Arc<ProxyInner>, req: Request<Incoming>) -> Respo
             .await
         }
         HostDecision::BlindTunnel => {
-            if inner.quotas.record_request().is_err() {
-                return deny_and_audit(
-                    &inner,
-                    &host,
-                    port,
-                    "CONNECT",
-                    "quota_rate_exceeded",
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "egress rate quota exceeded",
-                )
-                .await;
-            }
             let upstream = match dial_with_audit(&inner, &host, port, "CONNECT").await {
                 Ok(stream) => stream,
                 Err(resp) => return resp,
@@ -695,7 +807,7 @@ where
         return None;
     };
 
-    if !sni_host.eq_ignore_ascii_case(host) {
+    if canonical_host(&sni_host).as_deref() != Some(host) {
         inner
             .record_audit(
                 host,
@@ -755,9 +867,9 @@ async fn run_blind_tunnel<C>(
     let (sent, received, quota_hit) = copy_bidirectional_with_quota(
         client,
         upstream,
-        Arc::clone(&inner.quotas),
+        &inner.quotas,
         idle,
-        inner.termination_token.clone(),
+        &inner.termination_token,
     )
     .await;
 
@@ -799,59 +911,22 @@ async fn run_selective_mitm<C>(
 ) where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(ref ca) = inner.ca else {
+    let Some(tls_stream) = accept_guest_tls(&inner, client, &host, port).await else {
         return;
     };
-    let Ok(server_cfg) = ca.server_config_for_host(&host) else {
-        inner
-            .record_audit(
-                &host,
-                port,
-                Some("CONNECT"),
-                "deny",
-                Some("mitm_cert_mint_failed"),
-                0,
-                0,
-            )
-            .await;
-        return;
-    };
-
     let idle = inner.quotas.idle_timeout();
-    let tls_stream = match tokio::time::timeout(idle, TlsAcceptor::from(server_cfg).accept(client))
-        .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            tracing::debug!(host = %host, error = %err, "guest TLS handshake to MITM proxy failed");
-            return;
-        }
-        Err(_) => {
-            inner
-                .record_audit(
-                    &host,
-                    port,
-                    Some("CONNECT"),
-                    "deny",
-                    Some("idle_timeout"),
-                    0,
-                    0,
-                )
-                .await;
-            return;
-        }
-    };
 
     let first_upstream = Arc::new(Mutex::new(Some(pre_dialed)));
     let inner_svc = Arc::clone(&inner);
     let host_svc = host.clone();
     let l7_svc = l7_profile.clone();
 
-    let activity = Arc::new(Notify::new());
+    let activity = Arc::new(Activity::default());
     let tracked_tls = ActivityTrackingIo {
         inner: tls_stream,
         activity: Arc::clone(&activity),
     };
+    let svc_activity = Arc::clone(&activity);
 
     let conn = server_http1::Builder::new()
         .preserve_header_case(true)
@@ -862,10 +937,16 @@ async fn run_selective_mitm<C>(
                 let first_upstream = Arc::clone(&first_upstream);
                 let host = host_svc.clone();
                 let l7 = l7_svc.clone();
+                let in_flight = svc_activity.begin_request();
                 async move {
+                    let tunnel = MitmTunnel {
+                        host: &host,
+                        port,
+                        l7_profile: &l7,
+                        first_upstream,
+                    };
                     Ok::<_, std::convert::Infallible>(
-                        handle_mitm_http_request(inner, req, &host, port, &l7, first_upstream)
-                            .await,
+                        handle_mitm_http_request(inner, req, &tunnel, in_flight).await,
                     )
                 }
             }),
@@ -891,27 +972,147 @@ async fn run_selective_mitm<C>(
     }
 }
 
+/// Terminates the guest's TLS with a leaf minted by the Sandbox CA, auditing every failure.
+async fn accept_guest_tls<C>(
+    inner: &ProxyInner,
+    client: C,
+    host: &str,
+    port: u16,
+) -> Option<tokio_rustls::server::TlsStream<C>>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let ca = inner.ca.as_ref()?;
+    let reason = match ca.server_config_for_host(host) {
+        Err(_) => "mitm_cert_mint_failed",
+        Ok(server_cfg) => {
+            let accept = TlsAcceptor::from(server_cfg).accept(client);
+            match tokio::time::timeout(inner.quotas.idle_timeout(), accept).await {
+                Ok(Ok(stream)) => return Some(stream),
+                Ok(Err(err)) => {
+                    tracing::debug!(host = %host, error = %err, "guest TLS handshake to MITM proxy failed");
+                    "guest_tls_handshake_failed"
+                }
+                Err(_) => "idle_timeout",
+            }
+        }
+    };
+    inner
+        .record_audit(host, port, Some("CONNECT"), "deny", Some(reason), 0, 0)
+        .await;
+    None
+}
+
+/// Opens the upstream TLS session for a MITM request, denying and auditing every failure.
+async fn connect_upstream_tls(
+    inner: &ProxyInner,
+    target: &RequestTarget<'_>,
+    tcp_stream: Box<dyn AsyncStream>,
+) -> Result<tokio_rustls::client::TlsStream<Box<dyn AsyncStream>>, Response<ProxyBody>> {
+    let (reason, status, body) = match ServerName::try_from(target.host.to_owned()) {
+        Err(_) => (
+            "invalid_server_name",
+            StatusCode::BAD_REQUEST,
+            "invalid upstream server name",
+        ),
+        Ok(server_name) => {
+            let connect = TlsConnector::from(Arc::clone(&inner.upstream_tls))
+                .connect(server_name, tcp_stream);
+            match tokio::time::timeout(inner.quotas.idle_timeout(), connect).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(err)) => {
+                    tracing::debug!(host = %target.host, error = %err, "upstream TLS handshake failed");
+                    (
+                        "upstream_tls_failed",
+                        StatusCode::BAD_GATEWAY,
+                        "upstream TLS handshake failed",
+                    )
+                }
+                Err(_) => (
+                    "idle_timeout",
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream TLS handshake timed out",
+                ),
+            }
+        }
+    };
+    Err(deny_and_audit(
+        inner,
+        target.host,
+        target.port,
+        target.method,
+        reason,
+        status,
+        body,
+    )
+    .await)
+}
+
+/// Applies `l7_profile` to the request line, returning the `403` denial when it is violated.
+async fn check_l7_or_deny(
+    inner: &ProxyInner,
+    l7_profile: &L7Profile,
+    req: &Request<Incoming>,
+    target: &RequestTarget<'_>,
+) -> Option<Response<ProxyBody>> {
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let reason = l7_profile
+        .check_request(req.method(), path_and_query)
+        .err()?;
+    Some(
+        deny_and_audit(
+            inner,
+            target.host,
+            target.port,
+            target.method,
+            reason,
+            StatusCode::FORBIDDEN,
+            "request denied by L7 profile",
+        )
+        .await,
+    )
+}
+
+/// Per-tunnel state shared by every decrypted request of one Selective-MITM connection.
+struct MitmTunnel<'a> {
+    host: &'a str,
+    port: u16,
+    l7_profile: &'a L7Profile,
+    first_upstream: Arc<Mutex<Option<Box<dyn AsyncStream>>>>,
+}
+
 async fn handle_mitm_http_request(
     inner: Arc<ProxyInner>,
     mut req: Request<Incoming>,
-    host: &str,
-    port: u16,
-    l7_profile: &L7Profile,
-    first_upstream: Arc<Mutex<Option<Box<dyn AsyncStream>>>>,
+    tunnel: &MitmTunnel<'_>,
+    in_flight: InFlightGuard,
 ) -> Response<ProxyBody> {
     let method_str = req.method().as_str().to_owned();
+    let (host, port) = (tunnel.host, tunnel.port);
+    let target = RequestTarget {
+        host,
+        port,
+        default_port: HTTPS_DEFAULT_PORT,
+        method: &method_str,
+    };
     if inner.termination_token.is_cancelled() {
         return text_response(StatusCode::FORBIDDEN, "sandbox terminated");
     }
-    if inner.quotas.record_request().is_err() {
+    if let Some(resp) = enforce_rate_limit(&inner, host, port, &method_str).await {
+        return resp;
+    }
+    if target.is_contradicted_by(&req) {
         return deny_and_audit(
             &inner,
             host,
             port,
             &method_str,
-            "quota_rate_exceeded",
-            StatusCode::TOO_MANY_REQUESTS,
-            "egress rate quota exceeded",
+            "host_header_mismatch",
+            StatusCode::FORBIDDEN,
+            "request host does not match the CONNECT authority",
         )
         .await;
     }
@@ -922,24 +1123,11 @@ async fn handle_mitm_http_request(
         return resp;
     }
 
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
-    if let Err(reason) = l7_profile.check_request(req.method(), path_and_query) {
-        return deny_and_audit(
-            &inner,
-            host,
-            port,
-            &method_str,
-            reason,
-            StatusCode::FORBIDDEN,
-            "request denied by L7 profile",
-        )
-        .await;
+    if let Some(resp) = check_l7_or_deny(&inner, tunnel.l7_profile, &req, &target).await {
+        return resp;
     }
 
-    let pre_dialed_opt = first_upstream.lock().take();
+    let pre_dialed_opt = tunnel.first_upstream.lock().take();
     let tcp_stream = match pre_dialed_opt {
         Some(existing) => existing,
         None => match dial_with_audit(&inner, host, port, &method_str).await {
@@ -947,55 +1135,33 @@ async fn handle_mitm_http_request(
             Err(resp) => return resp,
         },
     };
-
-    let Ok(server_name) = ServerName::try_from(host.to_owned()) else {
-        return text_response(StatusCode::BAD_REQUEST, "invalid upstream server name");
+    let upstream_tls = match connect_upstream_tls(&inner, &target, tcp_stream).await {
+        Ok(stream) => stream,
+        Err(resp) => return resp,
     };
-    let tls_connector = TlsConnector::from(Arc::clone(&inner.upstream_tls));
-    let idle = inner.quotas.idle_timeout();
-    let upstream_tls =
-        match tokio::time::timeout(idle, tls_connector.connect(server_name, tcp_stream)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                tracing::debug!(host = %host, error = %err, "upstream TLS handshake failed");
-                return deny_and_audit(
-                    &inner,
-                    host,
-                    port,
-                    &method_str,
-                    "upstream_tls_failed",
-                    StatusCode::BAD_GATEWAY,
-                    "upstream TLS handshake failed",
-                )
-                .await;
-            }
-            Err(_) => {
-                return deny_and_audit(
-                    &inner,
-                    host,
-                    port,
-                    &method_str,
-                    "idle_timeout",
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "upstream TLS handshake timed out",
-                )
-                .await;
-            }
-        };
 
-    forward_http_over_stream(inner, req, upstream_tls, host, port, &method_str).await
+    let hold = RequestHold {
+        _permit: None,
+        _in_flight: in_flight,
+    };
+    forward_http_over_stream(inner, req, upstream_tls, &target, hold).await
 }
 
 async fn handle_plaintext_http(
     inner: Arc<ProxyInner>,
     mut req: Request<Incoming>,
+    activity: Arc<Activity>,
 ) -> Response<ProxyBody> {
+    let in_flight = activity.begin_request();
     let method_str = req.method().as_str().to_owned();
     let Some((host, port)) = extract_http_host_port(&req) else {
+        if let Some(resp) = enforce_rate_limit(&inner, "", HTTP_DEFAULT_PORT, &method_str).await {
+            return resp;
+        }
         return deny_and_audit(
             &inner,
             "",
-            80,
+            HTTP_DEFAULT_PORT,
             &method_str,
             "missing_host",
             StatusCode::BAD_REQUEST,
@@ -1003,6 +1169,28 @@ async fn handle_plaintext_http(
         )
         .await;
     };
+    if let Some(resp) = enforce_rate_limit(&inner, &host, port, &method_str).await {
+        return resp;
+    }
+
+    let target = RequestTarget {
+        host: &host,
+        port,
+        default_port: HTTP_DEFAULT_PORT,
+        method: &method_str,
+    };
+    if target.is_contradicted_by(&req) {
+        return deny_and_audit(
+            &inner,
+            &host,
+            port,
+            &method_str,
+            "host_header_mismatch",
+            StatusCode::FORBIDDEN,
+            "request URI and Host header name different destinations",
+        )
+        .await;
+    }
 
     if let Some(resp) =
         check_sentinels_or_deny(&inner, &mut req, &host, port, &method_str, false).await
@@ -1023,33 +1211,7 @@ async fn handle_plaintext_http(
         .await;
     }
 
-    let Ok(_permit) = inner.quotas.try_acquire_owned_connection() else {
-        return deny_and_audit(
-            &inner,
-            &host,
-            port,
-            &method_str,
-            "quota_connections_exceeded",
-            StatusCode::TOO_MANY_REQUESTS,
-            "egress connection quota exceeded",
-        )
-        .await;
-    };
-
-    if inner.quotas.record_request().is_err() {
-        return deny_and_audit(
-            &inner,
-            &host,
-            port,
-            &method_str,
-            "quota_rate_exceeded",
-            StatusCode::TOO_MANY_REQUESTS,
-            "egress rate quota exceeded",
-        )
-        .await;
-    }
-
-    let l7_profile = match inner.policy.evaluate_host(&host) {
+    let l7_profile = match inner.policy.evaluate_host(&host, port) {
         HostDecision::Deny { reason } => {
             return deny_and_audit(
                 &inner,
@@ -1066,21 +1228,21 @@ async fn handle_plaintext_http(
         HostDecision::SelectiveMitm { l7_profile } => l7_profile,
     };
 
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
-    if let Err(reason) = l7_profile.check_request(req.method(), path_and_query) {
+    let Ok(permit) = inner.quotas.try_acquire_owned_connection() else {
         return deny_and_audit(
             &inner,
             &host,
             port,
             &method_str,
-            reason,
-            StatusCode::FORBIDDEN,
-            "request denied by L7 profile",
+            "quota_connections_exceeded",
+            StatusCode::TOO_MANY_REQUESTS,
+            "egress connection quota exceeded",
         )
         .await;
+    };
+
+    if let Some(resp) = check_l7_or_deny(&inner, &l7_profile, &req, &target).await {
+        return resp;
     }
 
     let upstream = match dial_with_audit(&inner, &host, port, &method_str).await {
@@ -1088,30 +1250,45 @@ async fn handle_plaintext_http(
         Err(resp) => return resp,
     };
 
-    if let Ok(origin_uri) = path_and_query.parse::<Uri>() {
-        *req.uri_mut() = origin_uri;
-    }
+    let hold = RequestHold {
+        _permit: Some(permit),
+        _in_flight: in_flight,
+    };
+    forward_http_over_stream(inner, req, upstream, &target, hold).await
+}
 
-    forward_http_over_stream(inner, req, upstream, &host, port, &method_str).await
+/// Resources a proxied request keeps until its response body is finished or dropped.
+struct RequestHold {
+    _permit: Option<OwnedConnectionPermit>,
+    _in_flight: InFlightGuard,
 }
 
 async fn forward_http_over_stream<S>(
     inner: Arc<ProxyInner>,
     req: Request<Incoming>,
     upstream_stream: S,
-    host: &str,
-    port: u16,
-    method_str: &str,
+    target: &RequestTarget<'_>,
+    hold: RequestHold,
 ) -> Response<ProxyBody>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (host, port, method_str) = (target.host, target.port, target.method);
     let (mut sender, conn) =
         match hyper::client::conn::http1::handshake(TokioIo::new(upstream_stream)).await {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::debug!(host = %host, error = %err, "upstream HTTP handshake failed");
-                return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP handshake failed");
+                return deny_and_audit(
+                    &inner,
+                    host,
+                    port,
+                    method_str,
+                    "upstream_handshake_failed",
+                    StatusCode::BAD_GATEWAY,
+                    "upstream HTTP handshake failed",
+                )
+                .await;
             }
         };
 
@@ -1125,10 +1302,16 @@ where
     let (mut parts, body) = req.into_parts();
     parts.headers.remove("proxy-connection");
     parts.headers.remove("proxy-authorization");
-    if !parts.headers.contains_key(http::header::HOST)
-        && let Ok(val) = HeaderValue::from_str(host)
-    {
-        parts.headers.insert(http::header::HOST, val);
+    if let Ok(host_value) = HeaderValue::from_str(&target.authority()) {
+        parts.headers.insert(http::header::HOST, host_value);
+    }
+    let origin_form = parts
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str)
+        .parse::<Uri>();
+    if let Ok(origin_uri) = origin_form {
+        parts.uri = origin_uri;
     }
 
     let counting_body = CountingRequestBody {
@@ -1138,8 +1321,8 @@ where
     };
     let out_req = Request::from_parts(parts, counting_body);
 
-    let idle = inner.quotas.idle_timeout();
-    let resp = match tokio::time::timeout(idle, sender.send_request(out_req)).await {
+    let response_timeout = inner.quotas.idle_timeout().max(IN_FLIGHT_IDLE_TIMEOUT);
+    let resp = match tokio::time::timeout(response_timeout, sender.send_request(out_req)).await {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => {
             tracing::debug!(host = %host, error = %err, "upstream HTTP request failed");
@@ -1163,7 +1346,7 @@ where
                     port,
                     Some(method_str),
                     "deny",
-                    Some("idle_timeout"),
+                    Some("upstream_response_timeout"),
                     bytes_sent.load(Ordering::Acquire),
                     0,
                 )
@@ -1176,17 +1359,14 @@ where
     let observed = ObservedBody {
         inner: resp_body,
         observer: LlmUsageStreamObserver::new(Arc::clone(&inner.llm_usage)),
-        quotas: Arc::clone(&inner.quotas),
-        audit_log: Arc::clone(&inner.audit_log),
-        flow_run_id: inner.flow_run_id.clone(),
-        invocation_id: inner.invocation_id.clone(),
+        proxy: Arc::clone(&inner),
         host: host.to_owned(),
         port,
         method: method_str.to_owned(),
         bytes_sent,
         bytes_received: 0,
         quota_exceeded: false,
-        finalized: false,
+        hold: Some(hold),
     };
 
     Response::from_parts(resp_parts, ProxyBody::Stream(Box::new(observed)))
@@ -1196,37 +1376,57 @@ enum SentinelCheck {
     Ok,
     Exfiltration,
     PlaintextDenied,
+    Misplaced,
     SecretLookupFailed(String),
 }
 
+/// Verifies every `ma_sec_*` token in `req` and substitutes the bound secrets in place.
+///
+/// Every token must be bound to a credential authorized for `host:port` (otherwise
+/// [`SentinelCheck::Exfiltration`]). A token is substituted only in request headers: a binding
+/// with a header name accepts the token solely as that header's whole value, `prefix + token`;
+/// a binding without one accepts it in any header. A token anywhere else, including the URI or
+/// a non-UTF-8 header value, is [`SentinelCheck::Misplaced`]. Substituted values are marked
+/// sensitive so they are never indexed by HPACK or logged by hyper.
 async fn inspect_and_substitute_sentinels(
     inner: &ProxyInner,
     req: &mut Request<Incoming>,
     host: &str,
+    port: u16,
     is_tls: bool,
 ) -> SentinelCheck {
-    // Collect all ma_sec_* tokens appearing in headers and URI
     let mut found_tokens: Vec<String> = Vec::new();
     collect_sentinels_from_str(req.uri().to_string().as_str(), &mut found_tokens);
+    let token_in_uri = !found_tokens.is_empty();
     collect_sentinels_from_headers(req.headers(), &mut found_tokens);
 
     if found_tokens.is_empty() {
         return SentinelCheck::Ok;
     }
 
-    // Verify EVERY token is authorized for `host` before resolving any secret
-    let mut replacements: Vec<(String, String)> = Vec::with_capacity(found_tokens.len());
-    for token in found_tokens {
-        let Some(binding) = inner.policy.find_credential_by_sentinel(&token) else {
+    // Verify EVERY token is authorized for `host:port` before resolving any secret.
+    let mut bindings: Vec<&CredentialBinding> = Vec::with_capacity(found_tokens.len());
+    for token in &found_tokens {
+        let Some(binding) = inner.policy.find_credential_by_sentinel(token) else {
             return SentinelCheck::Exfiltration;
         };
-        if !inner.policy.is_host_authorized_for_binding(binding, host) {
+        if !inner
+            .policy
+            .is_host_authorized_for_binding(binding, host, port)
+        {
             return SentinelCheck::Exfiltration;
         }
-        if !is_tls && !inner.policy.allow_plaintext_sentinel() {
-            return SentinelCheck::PlaintextDenied;
-        }
+        bindings.push(binding);
+    }
+    if !is_tls && !inner.policy.allow_plaintext_sentinel() {
+        return SentinelCheck::PlaintextDenied;
+    }
+    if token_in_uri || !sentinels_correctly_placed(inner, req.headers()) {
+        return SentinelCheck::Misplaced;
+    }
 
+    let mut replacements: Vec<(String, String)> = Vec::with_capacity(found_tokens.len());
+    for (token, binding) in found_tokens.into_iter().zip(bindings) {
         let secret_bytes = match inner.secrets.get_secret(&binding.secret_name).await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
@@ -1249,50 +1449,40 @@ async fn inspect_and_substitute_sentinels(
         replacements.push((token, secret_str.to_owned()));
     }
 
-    // Perform in-place substitution in URI if needed
-    let uri_str = req.uri().to_string();
-    let mut new_uri_str = uri_str.clone();
-    for (token, secret) in &replacements {
-        if new_uri_str.contains(token.as_str()) {
-            new_uri_str = new_uri_str.replace(token.as_str(), secret);
-        }
-    }
-    if new_uri_str != uri_str
-        && let Ok(parsed) = new_uri_str.parse::<Uri>()
-    {
-        *req.uri_mut() = parsed;
-    }
-
-    // Perform in-place substitution in HTTP headers
     let headers = req.headers_mut();
-    let keys: Vec<http::header::HeaderName> = headers.keys().cloned().collect();
+    let keys: Vec<HeaderName> = headers.keys().cloned().collect();
     for key in keys {
         let values: Vec<HeaderValue> = headers.get_all(&key).iter().cloned().collect();
         let mut modified = false;
         let mut new_values = Vec::with_capacity(values.len());
         for val in values {
-            if let Ok(s) = val.to_str() {
-                let mut replaced = s.to_owned();
-                for (token, secret) in &replacements {
-                    if replaced.contains(token.as_str()) {
-                        replaced = replaced.replace(token.as_str(), secret);
-                        modified = true;
-                    }
-                }
-                if modified {
-                    match HeaderValue::from_str(&replaced) {
-                        Ok(hv) => new_values.push(hv),
-                        Err(err) => {
-                            return SentinelCheck::SecretLookupFailed(format!(
-                                "substituted secret produced invalid HTTP header value: {err}"
-                            ));
-                        }
-                    }
-                } else {
-                    new_values.push(val);
-                }
-            } else {
+            let Ok(text) = val.to_str() else {
                 new_values.push(val);
+                continue;
+            };
+            let mut replaced = text.to_owned();
+            let mut value_modified = false;
+            for (token, secret) in &replacements {
+                if replaced.contains(token.as_str()) {
+                    replaced = replaced.replace(token.as_str(), secret);
+                    value_modified = true;
+                }
+            }
+            if !value_modified {
+                new_values.push(val);
+                continue;
+            }
+            modified = true;
+            match HeaderValue::from_str(&replaced) {
+                Ok(mut hv) => {
+                    hv.set_sensitive(true);
+                    new_values.push(hv);
+                }
+                Err(err) => {
+                    return SentinelCheck::SecretLookupFailed(format!(
+                        "substituted secret produced invalid HTTP header value: {err}"
+                    ));
+                }
             }
         }
         if modified {
@@ -1306,11 +1496,36 @@ async fn inspect_and_substitute_sentinels(
     SentinelCheck::Ok
 }
 
+/// Returns `true` when every Sentinel Token in `headers` sits where its binding allows.
+fn sentinels_correctly_placed(inner: &ProxyInner, headers: &HeaderMap) -> bool {
+    headers.iter().all(|(name, value)| {
+        let lossy = String::from_utf8_lossy(value.as_bytes());
+        let tokens = find_sentinel_tokens(&lossy);
+        if tokens.is_empty() {
+            return true;
+        }
+        let Ok(text) = value.to_str() else {
+            return false;
+        };
+        tokens.into_iter().all(|token| {
+            inner
+                .policy
+                .find_credential_by_sentinel(token)
+                .is_some_and(|binding| match binding.header.as_deref() {
+                    Some(bound) => {
+                        name.as_str().eq_ignore_ascii_case(bound)
+                            && text.strip_prefix(binding.prefix.as_deref().unwrap_or_default())
+                                == Some(token)
+                    }
+                    None => true,
+                })
+        })
+    })
+}
+
 fn collect_sentinels_from_headers(headers: &HeaderMap, out: &mut Vec<String>) {
     for val in headers.values() {
-        if let Ok(s) = val.to_str() {
-            collect_sentinels_from_str(s, out);
-        }
+        collect_sentinels_from_str(&String::from_utf8_lossy(val.as_bytes()), out);
     }
 }
 
@@ -1324,30 +1539,25 @@ fn collect_sentinels_from_str(text: &str, out: &mut Vec<String>) {
 
 fn extract_connect_authority(uri: &Uri) -> Option<(String, u16)> {
     let auth = uri.authority()?;
-    let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-    if host.is_empty() {
-        return None;
-    }
-    let port = auth.port_u16().unwrap_or(443);
-    Some((host.to_ascii_lowercase(), port))
+    let host = canonical_host(auth.host())?;
+    let port = auth.port_u16().unwrap_or(HTTPS_DEFAULT_PORT);
+    Some((host, port))
 }
 
 fn extract_http_host_port(req: &Request<Incoming>) -> Option<(String, u16)> {
-    if let Some(auth) = req.uri().authority() {
-        let host = auth.host().trim_start_matches('[').trim_end_matches(']');
-        if !host.is_empty() {
-            let port = auth.port_u16().unwrap_or(80);
-            return Some((host.to_ascii_lowercase(), port));
-        }
-    }
-    let host_hdr = req.headers().get(http::header::HOST)?.to_str().ok()?;
-    let trimmed = host_hdr.trim();
-    if let Some((h, p)) = trimmed.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>()
-    {
-        return Some((h.to_ascii_lowercase(), port));
-    }
-    Some((trimmed.to_ascii_lowercase(), 80))
+    let auth = match req.uri().authority() {
+        Some(auth) => auth.clone(),
+        None => req
+            .headers()
+            .get(http::header::HOST)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<Authority>()
+            .ok()?,
+    };
+    let host = canonical_host(auth.host())?;
+    Some((host, auth.port_u16().unwrap_or(HTTP_DEFAULT_PORT)))
 }
 
 fn default_upstream_tls_config() -> Arc<ClientConfig> {
@@ -1370,11 +1580,50 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<ProxyBody> 
         .expect("static text response must build")
 }
 
+/// Activity shared by one proxied connection: a wake-up on every transferred byte and the
+/// number of requests still awaiting or streaming their response.
+#[derive(Default)]
+struct Activity {
+    notify: Notify,
+    in_flight: AtomicUsize,
+}
+
+impl Activity {
+    fn touch(&self) {
+        self.notify.notify_one();
+    }
+
+    /// Marks one request as in flight until the returned guard is dropped.
+    fn begin_request(self: &Arc<Self>) -> InFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        InFlightGuard(Arc::clone(self))
+    }
+
+    fn idle_limit(&self, idle: Duration) -> Duration {
+        if self.in_flight.load(Ordering::Acquire) > 0 {
+            idle.max(IN_FLIGHT_IDLE_TIMEOUT)
+        } else {
+            idle
+        }
+    }
+}
+
+/// Keeps a connection's idle limit at [`IN_FLIGHT_IDLE_TIMEOUT`] while a request is outstanding.
+struct InFlightGuard(Arc<Activity>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.0.touch();
+    }
+}
+
 /// Async stream wrapper notifying `activity` whenever bytes are read or written so idle
 /// HTTP/1.1 keep-alive connections can be reaped cleanly after `EgressQuotas::idle_timeout`.
 struct ActivityTrackingIo<S> {
     inner: S,
-    activity: Arc<Notify>,
+    activity: Arc<Activity>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackingIo<S> {
@@ -1386,7 +1635,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackingIo<S> {
         let before = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.activity.notify_one();
+            self.activity.touch();
         }
         res
     }
@@ -1402,7 +1651,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingIo<S> {
         if let Poll::Ready(Ok(n)) = res
             && n > 0
         {
-            self.activity.notify_one();
+            self.activity.touch();
         }
         res
     }
@@ -1416,25 +1665,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingIo<S> {
     }
 }
 
-async fn wait_for_idle(activity: &Notify, idle: Duration) {
-    let sleep = tokio::time::sleep(idle);
-    tokio::pin!(sleep);
+/// Resolves once `activity` has seen no traffic for its current idle limit.
+async fn wait_for_idle(activity: &Activity, idle: Duration) {
+    let mut last_activity = tokio::time::Instant::now();
     loop {
+        let deadline = last_activity + activity.idle_limit(idle);
         tokio::select! {
-            () = activity.notified() => {
-                sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+            () = activity.notify.notified() => {
+                last_activity = tokio::time::Instant::now();
             }
-            () = &mut sleep => break,
+            () = tokio::time::sleep_until(deadline) => {
+                if last_activity.elapsed() >= activity.idle_limit(idle) {
+                    break;
+                }
+            }
         }
     }
 }
 
+/// Copies both directions of a blind tunnel until EOF, quota, termination or shared idleness.
+///
+/// The tunnel is idle only when neither direction moved a byte for `idle`, so a long download
+/// with a silent client stays open. Returns `(sent, received, quota_hit)`.
 async fn copy_bidirectional_with_quota<A, B>(
     a: A,
     b: B,
-    quotas: Arc<QuotaTracker>,
+    quotas: &QuotaTracker,
     idle: Duration,
-    term: CancellationToken,
+    term: &CancellationToken,
 ) -> (u64, u64, bool)
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -1442,45 +1700,49 @@ where
 {
     let (mut ar, mut aw) = tokio::io::split(a);
     let (mut br, mut bw) = tokio::io::split(b);
+    let activity = Activity::default();
+    let sent = AtomicU64::new(0);
+    let received = AtomicU64::new(0);
 
-    let q1 = Arc::clone(&quotas);
-    let t1 = term.clone();
-    let a_to_b = async move { copy_one_way(&mut ar, &mut bw, &q1, idle, &t1).await };
+    let a_to_b = copy_one_way(&mut ar, &mut bw, quotas, &activity, &sent, idle);
+    let b_to_a = copy_one_way(&mut br, &mut aw, quotas, &activity, &received, idle);
 
-    let q2 = quotas;
-    let t2 = term;
-    let b_to_a = async move { copy_one_way(&mut br, &mut aw, &q2, idle, &t2).await };
-
-    let ((sent, q_hit_1), (recv, q_hit_2)) = tokio::join!(a_to_b, b_to_a);
-    (sent, recv, q_hit_1 || q_hit_2)
+    let quota_hit = tokio::select! {
+        (q1, q2) = async { tokio::join!(a_to_b, b_to_a) } => q1 || q2,
+        () = wait_for_idle(&activity, idle) => false,
+        () = term.cancelled() => false,
+    };
+    (
+        sent.load(Ordering::Acquire),
+        received.load(Ordering::Acquire),
+        quota_hit,
+    )
 }
 
+/// Copies `reader` into `writer`, adding to `total`; returns `true` when the byte quota ran out.
 async fn copy_one_way<R, W>(
     reader: &mut R,
     writer: &mut W,
     quotas: &QuotaTracker,
+    activity: &Activity,
+    total: &AtomicU64,
     idle: Duration,
-    term: &CancellationToken,
-) -> (u64, bool)
+) -> bool
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0_u8; TUNNEL_COPY_BUF_BYTES];
-    let mut total = 0_u64;
     loop {
-        let read_res = tokio::select! {
-            () = term.cancelled() => return (total, false),
-            res = tokio::time::timeout(idle, reader.read(&mut buf)) => res,
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
         };
-        let n = match read_res {
-            Ok(Ok(0) | Err(_)) | Err(_) => break,
-            Ok(Ok(n)) => n,
-        };
-        total = total.saturating_add(n as u64);
+        activity.touch();
+        total.fetch_add(n as u64, Ordering::AcqRel);
         if quotas.record_bytes(n as u64).is_err() {
             let _ = writer.shutdown().await;
-            return (total, true);
+            return true;
         }
         if tokio::time::timeout(idle, writer.write_all(&buf[..n]))
             .await
@@ -1488,9 +1750,10 @@ where
         {
             break;
         }
+        activity.touch();
     }
     let _ = writer.shutdown().await;
-    (total, false)
+    false
 }
 
 /// Request body wrapper enforcing byte quotas while streaming zero-buffer upstream.
@@ -1530,51 +1793,55 @@ impl Body for CountingRequestBody {
 
 /// Zero-buffer streaming response body wrapping upstream `Incoming`, passively feeding chunks
 /// into [`LlmUsageStreamObserver`] and emitting the final [`AuditEntry`] on completion.
+///
+/// It holds the request's [`RequestHold`] (connection permit and in-flight marker) until the
+/// body ends or is dropped, and records the final entry through the proxy so the live
+/// [`ProxyCounters`] include every MITM and plaintext request.
 struct ObservedBody {
     inner: Incoming,
     observer: LlmUsageStreamObserver,
-    quotas: Arc<QuotaTracker>,
-    audit_log: Arc<InvocationAuditLog>,
-    flow_run_id: FlowRunId,
-    invocation_id: InvocationId,
+    proxy: Arc<ProxyInner>,
     host: String,
     port: u16,
     method: String,
     bytes_sent: Arc<AtomicU64>,
     bytes_received: u64,
     quota_exceeded: bool,
-    finalized: bool,
+    hold: Option<RequestHold>,
 }
 
 impl ObservedBody {
     fn finalize_once(&mut self) {
-        if self.finalized {
+        let Some(hold) = self.hold.take() else {
             return;
-        }
-        self.finalized = true;
+        };
+        drop(hold);
         self.observer.finish();
 
-        let entry = AuditEntry {
-            timestamp: Utc::now(),
-            flow_run_id: self.flow_run_id.clone(),
-            invocation_id: self.invocation_id.clone(),
-            host: self.host.clone(),
-            port: self.port,
-            method: Some(self.method.clone()),
-            decision: if self.quota_exceeded {
-                "deny".to_owned()
-            } else {
-                "allow".to_owned()
-            },
-            reason: self
-                .quota_exceeded
-                .then(|| "quota_bytes_exceeded".to_owned()),
-            bytes_sent: self.bytes_sent.load(Ordering::Acquire),
-            bytes_received: self.bytes_received,
-        };
-        let audit_log = Arc::clone(&self.audit_log);
+        let proxy = Arc::clone(&self.proxy);
+        let host = std::mem::take(&mut self.host);
+        let method = std::mem::take(&mut self.method);
+        let port = self.port;
+        let quota_exceeded = self.quota_exceeded;
+        let bytes_sent = self.bytes_sent.load(Ordering::Acquire);
+        let bytes_received = self.bytes_received;
         tokio::spawn(async move {
-            audit_log.record(entry).await;
+            let (decision, reason) = if quota_exceeded {
+                ("deny", Some("quota_bytes_exceeded"))
+            } else {
+                ("allow", None)
+            };
+            proxy
+                .record_audit(
+                    &host,
+                    port,
+                    Some(&method),
+                    decision,
+                    reason,
+                    bytes_sent,
+                    bytes_received,
+                )
+                .await;
         });
     }
 }
@@ -1607,7 +1874,7 @@ impl Body for ObservedBody {
                 if let Some(data) = frame.data_ref() {
                     let len = data.len() as u64;
                     self.bytes_received = self.bytes_received.saturating_add(len);
-                    if self.quotas.record_bytes(len).is_err() {
+                    if self.proxy.quotas.record_bytes(len).is_err() {
                         self.quota_exceeded = true;
                         self.finalize_once();
                         return Poll::Ready(Some(Err(std::io::Error::other(

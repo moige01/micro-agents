@@ -32,48 +32,50 @@ struct MockPollState {
     rate_limit_once_retry_after: Option<u64>,
 }
 
-async fn spawn_mock_github_poll_server(state: Arc<Mutex<MockPollState>>) -> String {
-    async fn list_pulls(
-        State(state): State<Arc<Mutex<MockPollState>>>,
-        headers: HeaderMap,
-    ) -> Response {
-        let mut guard = state.lock().unwrap();
-        guard.request_count += 1;
-        let inm = headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        guard.seen_if_none_match.push(inm.clone());
+/// ETag-aware list endpoint shared by the GitHub and GitLab poll mocks.
+async fn list_with_etag(
+    State(state): State<Arc<Mutex<MockPollState>>>,
+    headers: HeaderMap,
+) -> Response {
+    let mut guard = state.lock().unwrap();
+    guard.request_count += 1;
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    guard.seen_if_none_match.push(inm.clone());
 
-        if let Some(retry_after) = guard.rate_limit_once_retry_after.take() {
-            let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-            resp.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string()).unwrap(),
-            );
-            return resp;
-        }
-
-        if inm.as_deref() == Some(guard.etag.as_str()) {
-            let mut resp = StatusCode::NOT_MODIFIED.into_response();
-            resp.headers_mut()
-                .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
-            return resp;
-        }
-
-        let body = serde_json::to_vec(&guard.payload).unwrap();
-        let mut resp = (StatusCode::OK, body).into_response();
+    if let Some(retry_after) = guard.rate_limit_once_retry_after.take() {
+        let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
         resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after.to_string()).unwrap(),
         );
-        resp.headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
-        resp
+        return resp;
     }
 
+    if inm.as_deref() == Some(guard.etag.as_str()) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        resp.headers_mut()
+            .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
+        return resp;
+    }
+
+    let body = serde_json::to_vec(&guard.payload).unwrap();
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp.headers_mut()
+        .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
+    resp
+}
+
+/// Serves `list_with_etag` on `route` and returns the server's base URL.
+async fn spawn_mock_poll_server(route: &str, state: Arc<Mutex<MockPollState>>) -> String {
     let app = Router::new()
-        .route("/repos/{owner}/{repo}/pulls", get(list_pulls))
+        .route(route, get(list_with_etag))
         .with_state(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -83,55 +85,12 @@ async fn spawn_mock_github_poll_server(state: Arc<Mutex<MockPollState>>) -> Stri
     format!("http://{addr}")
 }
 
+async fn spawn_mock_github_poll_server(state: Arc<Mutex<MockPollState>>) -> String {
+    spawn_mock_poll_server("/repos/{owner}/{repo}/pulls", state).await
+}
+
 async fn spawn_mock_gitlab_poll_server(state: Arc<Mutex<MockPollState>>) -> String {
-    async fn list_mrs(
-        State(state): State<Arc<Mutex<MockPollState>>>,
-        headers: HeaderMap,
-    ) -> Response {
-        let mut guard = state.lock().unwrap();
-        guard.request_count += 1;
-        let inm = headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            .map(ToOwned::to_owned);
-        guard.seen_if_none_match.push(inm.clone());
-
-        if let Some(retry_after) = guard.rate_limit_once_retry_after.take() {
-            let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
-            resp.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_str(&retry_after.to_string()).unwrap(),
-            );
-            return resp;
-        }
-
-        if inm.as_deref() == Some(guard.etag.as_str()) {
-            let mut resp = StatusCode::NOT_MODIFIED.into_response();
-            resp.headers_mut()
-                .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
-            return resp;
-        }
-
-        let body = serde_json::to_vec(&guard.payload).unwrap();
-        let mut resp = (StatusCode::OK, body).into_response();
-        resp.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        resp.headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&guard.etag).unwrap());
-        resp
-    }
-
-    let app = Router::new()
-        .route("/projects/{project}/merge_requests", get(list_mrs))
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
+    spawn_mock_poll_server("/projects/{project}/merge_requests", state).await
 }
 
 fn set_mock_response(state: &Mutex<MockPollState>, etag: &str, payload: Value) {
@@ -418,11 +377,15 @@ async fn gitlab_etag_poller_zero_backfill_304_and_new_mr_detection() {
     let first = poller.poll_trigger(&trigger, t0).await.unwrap();
     assert_eq!(first.events.len(), 0);
 
-    // Second poll -> 304 Not Modified
+    // Second poll -> sends the stored ETag and gets 304 Not Modified
     let t1 = t0 + Duration::seconds(60);
     *clock_val.lock().unwrap() = t1;
     let second = poller.poll_trigger(&trigger, t1).await.unwrap();
     assert_eq!(second.events.len(), 0);
+    assert_eq!(
+        mock_state.lock().unwrap().seen_if_none_match.last(),
+        Some(&Some("W/\"gl-v1\"".to_owned()))
+    );
 
     // Third poll -> Brand-new MR #4 opened at t2 -> emits vcs.pr.opened
     let t2 = t1 + Duration::seconds(60);

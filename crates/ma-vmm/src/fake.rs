@@ -21,7 +21,7 @@ use ma_proto::{
 };
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, futures::Notified, mpsc};
 
 const DUPLEX_BUF_BYTES: usize = 64 * 1024;
 
@@ -171,8 +171,14 @@ pub struct FakeGuestScenario {
     /// If `true`, ignores `HostControlMsg::Cancel` until killed by `stop()`/`destroy()`.
     pub ignore_cancel_until_kill: bool,
     /// Optional gate held during `Exec` until notified by a test harness.
+    ///
+    /// The fake registers its waiter before signalling [`Self::on_exec_started`], so a harness
+    /// that awaits the start signal and then calls `notify_waiters()` always releases the gate.
     pub hold_gate: Option<Arc<Notify>>,
-    /// Optional signal notified as soon as `Exec` starts running.
+    /// Optional signal notified (via `notify_one`) as soon as `Exec` starts running.
+    ///
+    /// `notify_one` stores a permit when nobody is waiting yet, so a harness that subscribes
+    /// after the start still observes it.
     pub on_exec_started: Option<Arc<Notify>>,
 }
 
@@ -733,8 +739,17 @@ async fn handle_fake_exec(
         }
     }
 
+    // Register the gate waiter before announcing the start, so a release sent right after the
+    // harness observes `on_exec_started` can never be lost.
+    let gate = active_scenario.hold_gate.clone();
+    let gate_wait = gate.as_deref().map(Notify::notified);
+    tokio::pin!(gate_wait);
+    if let Some(waiter) = gate_wait.as_mut().as_pin_mut() {
+        waiter.enable();
+    }
+
     if let Some(started) = &active_scenario.on_exec_started {
-        started.notify_waiters();
+        started.notify_one();
     }
 
     let mut seq: u64 = 1;
@@ -771,7 +786,7 @@ async fn handle_fake_exec(
     }
 
     if !active_scenario.exec_delay.is_zero() || active_scenario.hold_gate.is_some() {
-        let cancelled = wait_during_exec(active_scenario, guest_ctrl).await?;
+        let cancelled = wait_during_exec(active_scenario, gate_wait.as_mut(), guest_ctrl).await?;
         if cancelled {
             return write_frame_limited_async(
                 &mut *guest_ctrl,
@@ -808,6 +823,7 @@ async fn handle_fake_exec(
 
 async fn wait_during_exec(
     scenario: &FakeGuestScenario,
+    gate: Pin<&mut Option<Notified<'_>>>,
     guest_ctrl: &mut tokio::io::DuplexStream,
 ) -> Result<bool, ()> {
     let deadline = if scenario.exec_delay.is_zero() {
@@ -817,10 +833,9 @@ async fn wait_during_exec(
     };
     let mut uptime_ms: u64 = 25;
 
-    let gate = scenario.hold_gate.clone();
     let gate_fut = async move {
-        if let Some(notify) = gate {
-            notify.notified().await;
+        if let Some(waiter) = gate.as_pin_mut() {
+            waiter.await;
         } else {
             std::future::pending::<()>().await;
         }

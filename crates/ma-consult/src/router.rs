@@ -25,9 +25,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use crate::error::ConsultError;
 use crate::executor::{CalleeExecutor, CalleeLaunchRequest, CalleeOutcome, StagedAttachment};
@@ -35,6 +36,12 @@ use crate::policy::{
     AuthorizedTarget, ConsultMode, EffectiveConsultationPolicy, MAX_ATTACH_FILES,
     MAX_ATTACH_SINGLE_FILE_BYTES, MAX_ATTACH_TOTAL_BYTES,
 };
+
+/// Most Port `5003` streams served at once for one caller sandbox; further connections wait in the
+/// vsock backlog. Leaves room for list, fetch and cancel calls beside the in-flight consultations.
+const MAX_CONCURRENT_STREAMS_PER_CALLER: usize = 16;
+/// Longest wait for a caller's request or attachment frame, so an idle stream cannot pin a task.
+const CONSULT_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Host-bound identity and policy context tied strictly to one caller Sandbox's Port `5003` socket.
 #[derive(Debug, Clone)]
@@ -222,14 +229,22 @@ impl ConsultationRouter {
     /// or the sandbox closes Port `5003`.
     ///
     /// When `caller.policy.is_empty()`, every incoming stream is immediately dropped without
-    /// reading any frame.
+    /// reading any frame. At most `16` streams are served concurrently per caller.
     pub async fn accept_loop(
         &self,
         handle: Arc<dyn SandboxHandle>,
         caller: CallerContext,
         stop_accept: CancellationToken,
     ) {
+        let stream_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_STREAMS_PER_CALLER));
         loop {
+            let slot = tokio::select! {
+                () = stop_accept.cancelled() => break,
+                slot = Arc::clone(&stream_slots).acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_closed) => break,
+                },
+            };
             let stream = tokio::select! {
                 () = stop_accept.cancelled() => break,
                 accepted = handle.accept_port(PORT_CONSULT) => match accepted {
@@ -244,6 +259,7 @@ impl ConsultationRouter {
             let router = self.clone();
             let ctx = caller.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 router.handle_stream(ctx, stream).await;
             });
         }
@@ -258,20 +274,27 @@ impl ConsultationRouter {
             return;
         }
 
-        let request: ConsultRequest =
-            match read_frame_limited_async(&mut stream, MAX_CONSULT_FRAME_LEN).await {
-                Ok(req) => req,
-                Err(err) => {
-                    if !err.is_eof() {
-                        let resp = ConsultError::from(err).to_wire_response(None);
-                        let _ =
-                            write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN)
-                                .await;
-                    }
-                    let _ = stream.shutdown().await;
-                    return;
+        let first_frame = tokio::time::timeout(
+            CONSULT_FRAME_TIMEOUT,
+            read_frame_limited_async::<_, ConsultRequest>(&mut stream, MAX_CONSULT_FRAME_LEN),
+        )
+        .await;
+        let request = match first_frame {
+            Ok(Ok(req)) => req,
+            Ok(Err(err)) => {
+                if !err.is_eof() {
+                    let resp = ConsultError::from(err).to_wire_response(None);
+                    let _ =
+                        write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN).await;
                 }
-            };
+                let _ = stream.shutdown().await;
+                return;
+            }
+            Err(_elapsed) => {
+                let _ = stream.shutdown().await;
+                return;
+            }
+        };
 
         match request {
             ConsultRequest::ListTargets => {
@@ -432,7 +455,7 @@ impl ConsultationRouter {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "orchestrates attachment receive, validation, dedup, budget guard, EOF-cancel select, and response write"
+        reason = "orchestrates validation, dedup, budget guard, attachment receive, EOF-cancel select, and response write"
     )]
     async fn handle_invoke_sync(
         &self,
@@ -444,16 +467,8 @@ impl ConsultationRouter {
         timeout_ms: Option<u64>,
         attachment_count: u32,
     ) {
-        let attachments = match read_attachments(&mut stream, attachment_count).await {
-            Ok(list) => list,
-            Err(err) => {
-                let resp = err.to_wire_response(None);
-                let _ = write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN).await;
-                let _ = stream.shutdown().await;
-                return;
-            }
-        };
-
+        // Authorization and budget come before attachments, so an unauthorized or over-budget
+        // caller cannot make the host buffer attachment payloads.
         let validated = match validate_invocation(
             &caller,
             &target_name,
@@ -475,11 +490,22 @@ impl ConsultationRouter {
             .check_or_register_idempotency(&caller.invocation_id, idempotency_key.as_deref())
         {
             IdempotencyLookup::Cached(resp) => {
+                let resp = match read_attachments(&mut stream, attachment_count).await {
+                    Ok(_duplicate) => resp,
+                    Err(err) => err.to_wire_response(None),
+                };
                 let _ = write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN).await;
                 let _ = stream.shutdown().await;
                 return;
             }
             IdempotencyLookup::WaitInFlight(mut rx) => {
+                if let Err(err) = read_attachments(&mut stream, attachment_count).await {
+                    let resp = err.to_wire_response(None);
+                    let _ =
+                        write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
                 let (mut read_half, mut write_half) = tokio::io::split(stream);
                 let mut eof_buf = [0_u8; 1];
                 let wait_fut = async {
@@ -518,6 +544,21 @@ impl ConsultationRouter {
             &validated.call_chain,
         ) {
             Ok(guard) => guard,
+            Err(err) => {
+                self.clear_idempotency_on_abort(
+                    &caller.invocation_id,
+                    idempotency_key.as_deref(),
+                    idem_tx,
+                );
+                let resp = err.to_wire_response(None);
+                let _ = write_frame_limited_async(&mut stream, &resp, MAX_CONSULT_FRAME_LEN).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+        };
+
+        let attachments = match read_attachments(&mut stream, attachment_count).await {
+            Ok(list) => list,
             Err(err) => {
                 self.clear_idempotency_on_abort(
                     &caller.invocation_id,
@@ -570,6 +611,10 @@ impl ConsultationRouter {
         let _ = write_half.shutdown().await;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orders validation, dedup, budget guard and attachment receive before detaching the child"
+    )]
     async fn handle_invoke_async(
         &self,
         caller: &CallerContext,
@@ -579,11 +624,7 @@ impl ConsultationRouter {
         idempotency_key: Option<String>,
         attachment_count: u32,
     ) -> ConsultResponse {
-        let attachments = match read_attachments(stream, attachment_count).await {
-            Ok(list) => list,
-            Err(err) => return err.to_wire_response(None),
-        };
-
+        // Authorization and budget come before attachments, as in `handle_invoke_sync`.
         let validated = match validate_invocation(
             caller,
             target_name,
@@ -598,16 +639,26 @@ impl ConsultationRouter {
         let idem_tx = match self
             .check_or_register_idempotency(&caller.invocation_id, idempotency_key.as_deref())
         {
-            IdempotencyLookup::Cached(resp) => return resp,
-            IdempotencyLookup::WaitInFlight(mut rx) => loop {
-                if let Some(resp) = rx.borrow().clone() {
-                    return resp;
+            IdempotencyLookup::Cached(resp) => {
+                return match read_attachments(stream, attachment_count).await {
+                    Ok(_duplicate) => resp,
+                    Err(err) => err.to_wire_response(None),
+                };
+            }
+            IdempotencyLookup::WaitInFlight(mut rx) => {
+                if let Err(err) = read_attachments(stream, attachment_count).await {
+                    return err.to_wire_response(None);
                 }
-                if rx.changed().await.is_err() {
-                    return ConsultError::backend("in-flight deduplicated call aborted")
-                        .to_wire_response(None);
+                loop {
+                    if let Some(resp) = rx.borrow().clone() {
+                        return resp;
+                    }
+                    if rx.changed().await.is_err() {
+                        return ConsultError::backend("in-flight deduplicated call aborted")
+                            .to_wire_response(None);
+                    }
                 }
-            },
+            }
             IdempotencyLookup::Proceed(tx) => tx,
         };
 
@@ -631,12 +682,27 @@ impl ConsultationRouter {
             }
         };
 
+        let attachments = match read_attachments(stream, attachment_count).await {
+            Ok(list) => list,
+            Err(err) => {
+                self.clear_idempotency_on_abort(
+                    &caller.invocation_id,
+                    idempotency_key.as_deref(),
+                    idem_tx,
+                );
+                return err.to_wire_response(None);
+            }
+        };
+
         // Persist initial queued lineage row before returning AsyncAccepted.
-        let _ = self
+        if let Err(err) = self
             .inner
             .state
             .upsert_invocation(queued_async_record(caller, &child_id, &validated))
-            .await;
+            .await
+        {
+            warn!(invocation_id = %child_id, error = %err, "failed persisting queued async consultation");
+        }
 
         let launch_req = build_launch_request(
             caller,
@@ -1174,6 +1240,22 @@ fn outcome_to_sync_response(outcome: CalleeOutcome) -> ConsultResponse {
     }
 }
 
+async fn read_attachment_frame(
+    stream: &mut Box<dyn AsyncStream>,
+) -> Result<ConsultRequest, ConsultError> {
+    tokio::time::timeout(
+        CONSULT_FRAME_TIMEOUT,
+        read_frame_limited_async(&mut *stream, MAX_CONSULT_FRAME_LEN),
+    )
+    .await
+    .map_err(|_elapsed| {
+        ConsultError::invalid_attachment(format!(
+            "no attachment frame arrived within {CONSULT_FRAME_TIMEOUT:?}"
+        ))
+    })?
+    .map_err(ConsultError::from)
+}
+
 async fn read_attachments(
     stream: &mut Box<dyn AsyncStream>,
     attachment_count: u32,
@@ -1188,11 +1270,11 @@ async fn read_attachments(
     }
 
     let mut attachments = Vec::with_capacity(attachment_count as usize);
+    let mut staged_paths = HashSet::with_capacity(attachment_count as usize);
     let mut total_bytes: u64 = 0;
 
     for _ in 0..attachment_count {
-        let start_frame: ConsultRequest =
-            read_frame_limited_async(&mut *stream, MAX_CONSULT_FRAME_LEN).await?;
+        let start_frame = read_attachment_frame(stream).await?;
         let (raw_path, declared_size) = match start_frame {
             ConsultRequest::AttachStart { path, size_bytes } => (path, size_bytes),
             other => {
@@ -1203,6 +1285,13 @@ async fn read_attachments(
         };
 
         validate_relative_wire_path(&raw_path)?;
+        let staged_rel = crate::executor::inputs_relative_path(&raw_path);
+        validate_relative_wire_path(&staged_rel)?;
+        if !staged_paths.insert(staged_rel.clone()) {
+            return Err(ConsultError::invalid_attachment(format!(
+                "attachment '{raw_path}' is sent more than once"
+            )));
+        }
         if declared_size > MAX_ATTACH_SINGLE_FILE_BYTES {
             return Err(ConsultError::attachment_quota_exceeded(format!(
                 "attachment '{raw_path}' size {declared_size} exceeds 32 MiB ceiling"
@@ -1213,9 +1302,7 @@ async fn read_attachments(
         let mut hasher = Sha256::new();
 
         loop {
-            let next: ConsultRequest =
-                read_frame_limited_async(&mut *stream, MAX_CONSULT_FRAME_LEN).await?;
-            match next {
+            match read_attachment_frame(stream).await? {
                 ConsultRequest::AttachChunk { data } => {
                     if data.len() > MAX_CHUNK_LEN {
                         return Err(ConsultError::invalid_attachment(format!(
@@ -1251,8 +1338,6 @@ async fn read_attachments(
                             "attachment '{raw_path}' SHA-256 mismatch: expected {sha256}, got {actual_sha}"
                         )));
                     }
-                    let staged_rel = crate::executor::inputs_relative_path(&raw_path);
-                    validate_relative_wire_path(&staged_rel)?;
                     attachments.push(StagedAttachment {
                         relative_path: staged_rel,
                         bytes: Bytes::from(buf),

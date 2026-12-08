@@ -496,7 +496,9 @@ async fn consecutive_vmm_boot_faults_trip_spawn_breaker_without_shredding_queue(
         state: Arc::clone(&state) as Arc<dyn StateStore>,
         objects,
         preparer: Arc::new(NoopPreparer),
-        breaker_cooldown: Duration::from_millis(120),
+        // Long enough that the open-breaker assertions below finish well before the half-open
+        // probe, even on a loaded CI host.
+        breaker_cooldown: Duration::from_millis(750),
         dispatch_poll_interval: Duration::from_millis(15),
         max_sandboxes_per_flow: None,
     })
@@ -574,7 +576,7 @@ async fn consecutive_vmm_boot_faults_trip_spawn_breaker_without_shredding_queue(
         output_json: Some(br#"{"recovered":true}"#.to_vec()),
         ..FakeGuestScenario::default()
     });
-    let res3 = tokio::time::timeout(Duration::from_secs(2), h3.wait())
+    let res3 = tokio::time::timeout(Duration::from_secs(5), h3.wait())
         .await
         .unwrap()
         .unwrap();

@@ -57,6 +57,11 @@ pub trait DoctorEnvironment: Send + Sync {
     fn find_binary(&self, name: &str) -> Option<PathBuf>;
     /// Detects a writable delegated `cgroup v2` root directory on Linux.
     fn delegated_cgroup_root(&self) -> Option<PathBuf>;
+    /// Environment variables applied to `runtime.toml` as `MICRO_AGENTS__*` overrides, as the
+    /// daemon applies them; defaults to the process environment.
+    fn config_env_vars(&self) -> BTreeMap<String, String> {
+        std::env::vars().collect()
+    }
 }
 
 /// Real host [`DoctorEnvironment`] backed by `ma_vmm`, `ma_core`, and `which`.
@@ -182,7 +187,8 @@ pub fn run_doctor(
     let is_wsl = env.is_wsl();
     let mut checks = Vec::with_capacity(8);
 
-    let (config, config_check) = check_runtime_config(config_path, runtime_dir_override);
+    let (config, config_check) =
+        check_runtime_config(config_path, runtime_dir_override, &env.config_env_vars());
     checks.push(config_check);
 
     checks.push(check_drvfs(&config.runtime_dir, is_wsl));
@@ -237,6 +243,7 @@ pub fn run_doctor(
 fn check_runtime_config(
     config_path: Option<&Path>,
     runtime_dir_override: Option<&Path>,
+    env_vars: &BTreeMap<String, String>,
 ) -> (RuntimeConfig, DoctorCheck) {
     let default_runtime_dir = runtime_dir_override
         .map_or_else(|| RuntimeConfig::default().runtime_dir, Path::to_path_buf);
@@ -307,7 +314,7 @@ fn check_runtime_config(
         }
     };
 
-    match load_runtime_config(Some(&raw), &BTreeMap::new(), &overrides) {
+    match load_runtime_config(Some(&raw), env_vars, &overrides) {
         Ok(cfg) => (
             cfg,
             DoctorCheck {
@@ -730,5 +737,53 @@ pub fn execute(
             CliError::operational("micro-agents doctor found failing host checks")
                 .with_stdout(formatted),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::{CheckStatus, check_runtime_config};
+
+    #[test]
+    fn config_check_applies_environment_overrides_like_the_daemon() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("runtime.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+                tmp.path().join("from-file").display().to_string()
+            ),
+        )
+        .unwrap();
+        let from_env = tmp.path().join("from-env");
+        let env: BTreeMap<String, String> = [(
+            "MICRO_AGENTS__RUNTIME_DIR".to_owned(),
+            from_env.display().to_string(),
+        )]
+        .into();
+
+        let (config, check) = check_runtime_config(Some(&cfg_path), None, &env);
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.summary);
+        assert_eq!(config.runtime_dir, PathBuf::from(&from_env));
+    }
+
+    #[test]
+    fn config_check_fails_on_an_environment_override_the_daemon_would_reject() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("runtime.toml");
+        fs::write(&cfg_path, "schema_version = \"v1\"\n").unwrap();
+        let env: BTreeMap<String, String> = [(
+            "MICRO_AGENTS__VMM__BOOT_TIMEOUT".to_owned(),
+            "not-a-duration".to_owned(),
+        )]
+        .into();
+
+        let (_, check) = check_runtime_config(Some(&cfg_path), None, &env);
+        assert_eq!(check.status, CheckStatus::Fail, "{}", check.summary);
     }
 }

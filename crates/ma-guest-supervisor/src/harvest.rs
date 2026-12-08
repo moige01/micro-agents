@@ -146,7 +146,8 @@ pub fn validate_harvest_entry(
 
 struct HarvestState<'a, W: Write> {
     writer: &'a mut W,
-    deadline_at: Instant,
+    /// `None` when the requested deadline lies beyond what [`Instant`] can represent.
+    deadline_at: Option<Instant>,
     report: HarvestReport,
     artifact_files: usize,
     artifact_bytes: u64,
@@ -154,7 +155,7 @@ struct HarvestState<'a, W: Write> {
 
 impl<W: Write> HarvestState<'_, W> {
     fn deadline_exceeded(&self) -> bool {
-        Instant::now() >= self.deadline_at
+        self.deadline_at.is_some_and(|at| Instant::now() >= at)
     }
 
     fn emit_error(
@@ -290,7 +291,7 @@ pub fn harvest_run_root<W: Write>(
 ) -> Result<HarvestReport, SupervisorError> {
     let mut state = HarvestState {
         writer,
-        deadline_at: Instant::now() + deadline,
+        deadline_at: Instant::now().checked_add(deadline),
         report: HarvestReport::default(),
         artifact_files: 0,
         artifact_bytes: 0,

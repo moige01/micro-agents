@@ -17,7 +17,7 @@ use ma_core::traits::{SecretError, SecretProvider};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::master_key::MasterKey;
 use crate::permissions::atomic_write_owner_only;
@@ -25,6 +25,10 @@ use crate::permissions::atomic_write_owner_only;
 const ENVELOPE_VERSION: u8 = 1;
 const CIPHER_NAME: &str = "aes-256-gcm";
 const NONCE_LEN: usize = 12;
+
+/// Upper bound on secret name length; names travel in CLI args, API paths and audit records, so
+/// a small fixed cap keeps them readable and bounds per-entry metadata size.
+const MAX_SECRET_NAME_LEN: usize = 128;
 
 #[derive(Clone)]
 struct StoredSecret {
@@ -107,12 +111,12 @@ impl SecretProvider for EnvFileSecretProvider {
 }
 
 fn load_env_file(path: &Path) -> Result<BTreeMap<String, StoredSecret>, SecretError> {
-    let raw = std::fs::read_to_string(path).map_err(|err| {
+    let raw = Zeroizing::new(std::fs::read_to_string(path).map_err(|err| {
         SecretError::backend(format!(
             "failed reading env secret file '{}': {err}",
             path.display()
         ))
-    })?;
+    })?);
     let mtime = std::fs::metadata(path)
         .ok()
         .and_then(|meta| meta.modified().ok())
@@ -177,9 +181,19 @@ struct PlaintextSecretEntry {
     updated_at: DateTime<Utc>,
 }
 
+impl Drop for PlaintextSecretEntry {
+    fn drop(&mut self) {
+        self.value_b64.zeroize();
+    }
+}
+
 /// AES-256-GCM encrypted `secrets.enc` [`SecretProvider`] with `0600` permissions,
 /// live [`SecretProvider::reload`], and atomic master key rotation.
 pub struct EncryptedFileSecretProvider {
+    inner: Arc<EncryptedStore>,
+}
+
+struct EncryptedStore {
     path: PathBuf,
     key: ArcSwap<MasterKey>,
     key_reloader: Option<MasterKeyReloader>,
@@ -205,26 +219,35 @@ impl EncryptedFileSecretProvider {
             BTreeMap::new()
         };
         Ok(Self {
-            path,
-            key: ArcSwap::from_pointee(master_key),
-            key_reloader: None,
-            entries: ArcSwap::from_pointee(initial),
-            write_lock: Mutex::new(()),
+            inner: Arc::new(EncryptedStore {
+                path,
+                key: ArcSwap::from_pointee(master_key),
+                key_reloader: None,
+                entries: ArcSwap::from_pointee(initial),
+                write_lock: Mutex::new(()),
+            }),
         })
     }
 
     /// Attaches a key reloader invoked during [`SecretProvider::reload`] so key rotations
     /// written to `master_key_file` or `LoadCredential` are picked up live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the provider has already been shared through a clone of its internal handle,
+    /// which cannot happen before it is handed out.
     #[must_use]
     pub fn with_key_reloader(mut self, reloader: MasterKeyReloader) -> Self {
-        self.key_reloader = Some(reloader);
+        Arc::get_mut(&mut self.inner)
+            .expect("key reloader is attached before the provider is shared")
+            .key_reloader = Some(reloader);
         self
     }
 
     /// Returns the backing `secrets.enc` file path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.inner.path
     }
 
     /// Re-encrypts all stored secrets under `new_key` with a fresh random nonce and atomically
@@ -234,6 +257,22 @@ impl EncryptedFileSecretProvider {
     ///
     /// Returns [`SecretError`] if encryption or atomic file persistence fails.
     pub fn rotate_key(&self, new_key: MasterKey) -> Result<(), SecretError> {
+        self.inner.rotate_key(new_key)
+    }
+
+    async fn run_blocking<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&EncryptedStore) -> Result<T, SecretError> + Send + 'static,
+    ) -> Result<T, SecretError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || op(&inner))
+            .await
+            .map_err(|err| SecretError::backend(format!("secrets.enc task failed: {err}")))?
+    }
+}
+
+impl EncryptedStore {
+    fn rotate_key(&self, new_key: MasterKey) -> Result<(), SecretError> {
         let _guard = self.write_lock.lock();
         let current = if self.path.exists() {
             let active_key = self.key.load();
@@ -251,8 +290,8 @@ impl EncryptedFileSecretProvider {
 impl Debug for EncryptedFileSecretProvider {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncryptedFileSecretProvider")
-            .field("path", &self.path)
-            .field("secret_count", &self.entries.load().len())
+            .field("path", &self.inner.path)
+            .field("secret_count", &self.inner.entries.load().len())
             .finish_non_exhaustive()
     }
 }
@@ -260,12 +299,12 @@ impl Debug for EncryptedFileSecretProvider {
 #[async_trait]
 impl SecretProvider for EncryptedFileSecretProvider {
     async fn get_secret(&self, name: &str) -> Result<Option<SecretBytes>, SecretError> {
-        let guard = self.entries.load();
+        let guard = self.inner.entries.load();
         Ok(guard.get(name).map(|entry| entry.value.clone()))
     }
 
     async fn list_metadata(&self) -> Result<Vec<SecretMeta>, SecretError> {
-        let guard = self.entries.load();
+        let guard = self.inner.entries.load();
         Ok(guard
             .iter()
             .map(|(name, entry)| SecretMeta {
@@ -277,15 +316,41 @@ impl SecretProvider for EncryptedFileSecretProvider {
 
     async fn set_secret(&self, name: &str, value: SecretBytes) -> Result<(), SecretError> {
         validate_secret_name(name)?;
+        let name = name.to_owned();
+        self.run_blocking(move |store| store.set_secret(name, value))
+            .await
+    }
+
+    async fn delete_secret(&self, name: &str) -> Result<(), SecretError> {
+        validate_secret_name(name)?;
+        let name = name.to_owned();
+        self.run_blocking(move |store| store.delete_secret(&name))
+            .await
+    }
+
+    async fn reload(&self) -> Result<(), SecretError> {
+        self.run_blocking(EncryptedStore::reload).await
+    }
+}
+
+impl EncryptedStore {
+    fn current_entries(
+        &self,
+        active_key: &MasterKey,
+    ) -> Result<BTreeMap<String, StoredSecret>, SecretError> {
+        if self.path.exists() {
+            read_and_decrypt(&self.path, active_key)
+        } else {
+            Ok((**self.entries.load()).clone())
+        }
+    }
+
+    fn set_secret(&self, name: String, value: SecretBytes) -> Result<(), SecretError> {
         let _guard = self.write_lock.lock();
         let active_key = self.key.load();
-        let mut next = if self.path.exists() {
-            read_and_decrypt(&self.path, &active_key)?
-        } else {
-            (**self.entries.load()).clone()
-        };
+        let mut next = self.current_entries(&active_key)?;
         next.insert(
-            name.to_owned(),
+            name,
             StoredSecret {
                 value,
                 updated_at: Some(Utc::now()),
@@ -296,15 +361,10 @@ impl SecretProvider for EncryptedFileSecretProvider {
         Ok(())
     }
 
-    async fn delete_secret(&self, name: &str) -> Result<(), SecretError> {
-        validate_secret_name(name)?;
+    fn delete_secret(&self, name: &str) -> Result<(), SecretError> {
         let _guard = self.write_lock.lock();
         let active_key = self.key.load();
-        let mut next = if self.path.exists() {
-            read_and_decrypt(&self.path, &active_key)?
-        } else {
-            (**self.entries.load()).clone()
-        };
+        let mut next = self.current_entries(&active_key)?;
         if next.remove(name).is_none() {
             return Err(SecretError::not_found(format!(
                 "secret '{name}' does not exist"
@@ -315,7 +375,7 @@ impl SecretProvider for EncryptedFileSecretProvider {
         Ok(())
     }
 
-    async fn reload(&self) -> Result<(), SecretError> {
+    fn reload(&self) -> Result<(), SecretError> {
         let _guard = self.write_lock.lock();
         let candidate_key = if let Some(reloader) = &self.key_reloader {
             Arc::new(reloader()?)
@@ -337,10 +397,10 @@ fn validate_secret_name(name: &str) -> Result<(), SecretError> {
     if name.is_empty() {
         return Err(SecretError::invalid_input("secret name must not be empty"));
     }
-    if name.len() > 128 {
-        return Err(SecretError::invalid_input(
-            "secret name exceeds maximum length of 128 characters",
-        ));
+    if name.len() > MAX_SECRET_NAME_LEN {
+        return Err(SecretError::invalid_input(format!(
+            "secret name exceeds maximum length of {MAX_SECRET_NAME_LEN} characters"
+        )));
     }
     if !name
         .bytes()

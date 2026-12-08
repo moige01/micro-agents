@@ -17,6 +17,7 @@ use ma_flow::FlowRunner;
 use ma_store::{LocalFsObjectStore, SqliteStateStore};
 use ma_vmm::{FakeExecContext, FakeGuestScenario, FakeSandboxBackend};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::sync::Barrier;
 
@@ -483,6 +484,7 @@ async fn retries_failed_step_with_exponential_backoff_and_records_all_attempts()
     reason = "verifies fail_fast=true sibling cancellation and fail_fast=false sibling completion using a controlled 5-port CBOR SandboxBackend"
 )]
 async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_completion() {
+    use ma_core::domain::ListFilter;
     use ma_core::ids::SandboxId;
     use ma_core::traits::{AsyncStream, VmmExitStatus};
     use ma_proto::{
@@ -491,12 +493,18 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
         read_frame_limited_async, write_frame_limited_async,
     };
     use std::sync::atomic::AtomicBool;
-    use tokio::sync::{Notify, mpsc};
+    use tokio::sync::{mpsc, watch};
+
+    /// Waits until `latch` is open; a latch never loses a signal sent before the wait starts.
+    async fn wait_open(latch: &watch::Sender<bool>) {
+        let mut rx = latch.subscribe();
+        let _ = rx.wait_for(|open| *open).await;
+    }
 
     #[derive(Debug, Clone)]
     struct FailFastBackend {
-        started: Arc<Notify>,
-        release: Arc<Notify>,
+        started: Arc<watch::Sender<bool>>,
+        release: Arc<watch::Sender<bool>>,
         cancelled: Arc<AtomicBool>,
         completed: Arc<AtomicBool>,
     }
@@ -620,9 +628,9 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
                             let (hl, gl) = tokio::io::duplex(64 * 1024);
                             let _ = logs_tx.send(Box::new(hl));
                             if is_slow {
-                                me.started.notify_waiters();
+                                me.started.send_replace(true);
                                 tokio::select! {
-                                    () = me.release.notified() => {
+                                    () = wait_open(&me.release) => {
                                         drop(gl);
                                         me.completed.store(true, Ordering::SeqCst);
                                         let _ = write_frame_limited_async(
@@ -648,7 +656,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
                                 // Wait until slow sibling has started Exec, then fail immediately.
                                 let _ = tokio::time::timeout(
                                     Duration::from_secs(3),
-                                    me.started.notified(),
+                                    wait_open(&me.started),
                                 )
                                 .await;
                                 drop(gl);
@@ -687,7 +695,7 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
                             let _ = write_frame_limited_async(
                                 &mut gx,
                                 &TransferMsg::FileEnd {
-                                    sha256: "0".repeat(64),
+                                    sha256: hex::encode(Sha256::digest(bytes)),
                                 },
                                 MAX_TRANSFER_FRAME_LEN,
                             )
@@ -737,8 +745,8 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
     let backend = Arc::new(FailFastBackend {
-        started: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
+        started: Arc::new(watch::Sender::new(false)),
+        release: Arc::new(watch::Sender::new(false)),
         cancelled: Arc::new(AtomicBool::new(false)),
         completed: Arc::new(AtomicBool::new(false)),
     });
@@ -790,8 +798,8 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
 
     // 2. fail_fast = false -> slow sibling is NOT cancelled and finishes when released.
     let backend2 = Arc::new(FailFastBackend {
-        started: Arc::new(Notify::new()),
-        release: Arc::new(Notify::new()),
+        started: Arc::new(watch::Sender::new(false)),
+        release: Arc::new(watch::Sender::new(false)),
         cancelled: Arc::new(AtomicBool::new(false)),
         completed: Arc::new(AtomicBool::new(false)),
     });
@@ -805,15 +813,42 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
     let d_noff = compute_bundle_digest(&b_noff).unwrap();
     let release_handle = Arc::clone(&backend2.release);
     let started_handle = Arc::clone(&backend2.started);
+    let state_probe = Arc::clone(&state);
     tokio::spawn(async move {
-        started_handle.notified().await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        release_handle.notify_waiters();
+        wait_open(&started_handle).await;
+        // Release the slow sibling only after the fast step is stored Failed, so the run proves
+        // a sibling failure does not cancel it when fail_fast = false.
+        loop {
+            let running = state_probe
+                .list_flow_runs(ListFilter {
+                    flow_name: Some("ff-flow".to_owned()),
+                    status: Some(FlowRunStatus::Running),
+                    limit: 10,
+                    ..ListFilter::default()
+                })
+                .await
+                .unwrap();
+            let mut fast_failed = false;
+            for run in &running.items {
+                let invs = state_probe.list_invocations_for_run(&run.id).await.unwrap();
+                fast_failed |= invs
+                    .iter()
+                    .any(|i| i.step_id == "fast" && i.status == InvocationStatus::Failed);
+            }
+            if fast_failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        release_handle.send_replace(true);
     });
-    let res_noff = runner2
-        .execute_flow(&b_noff, d_noff, "ff-flow", json!({}), None)
-        .await
-        .unwrap();
+    let res_noff = tokio::time::timeout(
+        Duration::from_secs(10),
+        runner2.execute_flow(&b_noff, d_noff, "ff-flow", json!({}), None),
+    )
+    .await
+    .expect("fail_fast = false run must finish once the slow sibling is released")
+    .unwrap();
     assert_eq!(res_noff.flow_run.status, FlowRunStatus::Failed);
     assert!(!backend2.cancelled.load(Ordering::SeqCst));
     assert!(backend2.completed.load(Ordering::SeqCst));
@@ -823,4 +858,202 @@ async fn fail_fast_cancels_sibling_branch_while_non_fail_fast_allows_sibling_com
         .find(|i| i.step_id == "slow")
         .unwrap();
     assert_eq!(slow_inv.status, InvocationStatus::Succeeded);
+}
+
+/// Backend whose `spawn` panics for one agent and delegates to [`FakeSandboxBackend`] otherwise.
+#[derive(Debug)]
+struct PanickingBackend {
+    inner: FakeSandboxBackend,
+}
+
+#[async_trait]
+impl SandboxBackend for PanickingBackend {
+    fn name(&self) -> &'static str {
+        "panicking-fake"
+    }
+
+    async fn spawn(&self, spec: SandboxSpec) -> Result<Box<dyn SandboxHandle>, VmmError> {
+        assert!(spec.agent_name != "boom", "injected spawn panic");
+        self.inner.spawn(spec).await
+    }
+
+    async fn reap_orphans(&self, runtime_dir: &Path) -> Result<u32, VmmError> {
+        self.inner.reap_orphans(runtime_dir).await
+    }
+}
+
+#[tokio::test]
+async fn panicking_step_task_fails_the_flow_run_instead_of_leaving_it_running() {
+    let tmp = TempDir::new().unwrap();
+    let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let backend = Arc::new(PanickingBackend {
+        inner: FakeSandboxBackend::new(FakeGuestScenario::default()),
+    });
+    let obj = json!({"type": "object"});
+    let bundle = ManifestBundle {
+        triggers: Vec::new(),
+        agents: vec![make_agent("boom", obj.clone(), obj.clone(), "boom")],
+        flows: vec![FlowManifest {
+            schema_version: "v1".to_owned(),
+            name: "panic-flow".to_owned(),
+            triggers: Vec::new(),
+            concurrency: None,
+            fail_fast: true,
+            consultation_limits: None,
+            consultations: BTreeMap::new(),
+            steps: vec![make_invocation_step(
+                "explode",
+                "boom@^1.0",
+                vec![],
+                None,
+                vec![],
+            )],
+        }],
+    };
+    let digest = compute_bundle_digest(&bundle).unwrap();
+    let runner = FlowRunner::new(
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        Arc::clone(&objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        tmp.path().join("sandboxes"),
+    );
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.execute_flow(&bundle, digest, "panic-flow", json!({}), None),
+    )
+    .await
+    .expect("flow run must finish")
+    .expect("a panicking step is a failed step, not a runner error");
+
+    assert_eq!(res.flow_run.status, FlowRunStatus::Failed);
+    assert_eq!(res.flow_run.failure_class, Some(FailureClass::Infra));
+    assert_eq!(res.flow_run.failure_code, Some(FailureCode::InternalError));
+    let persisted = state.get_flow_run(&res.flow_run.id).await.unwrap().unwrap();
+    assert_eq!(persisted.status, FlowRunStatus::Failed);
+}
+
+#[tokio::test]
+async fn huge_agent_timeout_does_not_overflow_deadline_arithmetic() {
+    let tmp = TempDir::new().unwrap();
+    let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
+        output_json: Some(br#"{"ok":true}"#.to_vec()),
+        ..FakeGuestScenario::default()
+    }));
+    let obj = json!({"type": "object"});
+    let mut agent = make_agent("forever", obj.clone(), obj.clone(), "forever");
+    agent.timeout = Duration::from_secs(u64::MAX);
+    let bundle = ManifestBundle {
+        triggers: Vec::new(),
+        agents: vec![agent],
+        flows: vec![FlowManifest {
+            schema_version: "v1".to_owned(),
+            name: "forever-flow".to_owned(),
+            triggers: Vec::new(),
+            concurrency: None,
+            fail_fast: true,
+            consultation_limits: None,
+            consultations: BTreeMap::new(),
+            steps: vec![make_invocation_step(
+                "only",
+                "forever@^1.0",
+                vec![],
+                None,
+                vec![],
+            )],
+        }],
+    };
+    let digest = compute_bundle_digest(&bundle).unwrap();
+    let runner = FlowRunner::new(
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        Arc::clone(&objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        tmp.path().join("sandboxes"),
+    );
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.execute_flow(&bundle, digest, "forever-flow", json!({}), None),
+    )
+    .await
+    .expect("flow run must finish")
+    .expect("an oversized timeout must not abort the run");
+    assert_eq!(res.flow_run.status, FlowRunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn dropping_the_caller_future_does_not_abandon_the_flow_run() {
+    let tmp = TempDir::new().unwrap();
+    let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
+        exec_delay: Duration::from_millis(300),
+        output_json: Some(br#"{"ok":true}"#.to_vec()),
+        ..FakeGuestScenario::default()
+    }));
+    let obj = json!({"type": "object"});
+    let bundle = ManifestBundle {
+        triggers: Vec::new(),
+        agents: vec![make_agent("slow", obj.clone(), obj.clone(), "slow")],
+        flows: vec![FlowManifest {
+            schema_version: "v1".to_owned(),
+            name: "detached-flow".to_owned(),
+            triggers: Vec::new(),
+            concurrency: None,
+            fail_fast: true,
+            consultation_limits: None,
+            consultations: BTreeMap::new(),
+            steps: vec![make_invocation_step(
+                "only",
+                "slow@^1.0",
+                vec![],
+                None,
+                vec![],
+            )],
+        }],
+    };
+    let digest = compute_bundle_digest(&bundle).unwrap();
+    let runner = FlowRunner::new(
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        Arc::clone(&objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        tmp.path().join("sandboxes"),
+    );
+
+    // Simulate a client disconnect: the caller's future is dropped mid-run.
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(100),
+        runner.execute_flow(&bundle, digest, "detached-flow", json!({}), None),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "flow must still be running when the caller drops it"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        let page = state
+            .list_flow_runs(ma_core::domain::ListFilter {
+                flow_name: Some("detached-flow".to_owned()),
+                status: None,
+                cursor: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let run = page.items.first().expect("flow run was persisted");
+        if run.status.is_terminal() {
+            break run.status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "flow run never reached a terminal status after the caller dropped"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status, FlowRunStatus::Succeeded);
 }

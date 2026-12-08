@@ -12,7 +12,7 @@ use ma_core::manifest::{
     AgentManifest, CliConfig, CliProfile, EgressPolicy, FlowManifest, FlowStep, ManifestBundle,
     OutputMode, ResourceLimits, StepKind,
 };
-use ma_core::traits::{ObjectStore, StateStore};
+use ma_core::traits::{ObjectStore, StateStore, SupersededGroup};
 use ma_core::validate::ValidationMode;
 use ma_store::{BundleStore, LocalFsObjectStore, SqliteStateStore};
 use serde_json::json;
@@ -137,7 +137,10 @@ async fn sqlite_state_store_uses_wal_and_persists_runs_invocations_and_artifacts
             break;
         }
     }
-    assert_eq!(collected.len(), 5);
+    collected.sort();
+    let mut expected_ids = created_ids.clone();
+    expected_ids.sort();
+    assert_eq!(collected, expected_ids);
 
     // Update status and inspect invocation + artifact persistence
     let run_id = &created_ids[0];
@@ -348,6 +351,59 @@ async fn local_object_store_and_bundle_manager_publish_rollback_and_protect_acti
     assert_eq!(mgr.active_digest().await.unwrap(), Some(d1));
 }
 
+#[tokio::test]
+async fn bundle_load_rejects_bundle_json_whose_content_no_longer_matches_its_digest() {
+    let tmp = TempDir::new().unwrap();
+    let obj_store = LocalFsObjectStore::new(tmp.path().join("objects")).unwrap();
+    let mgr = BundleStore::new(obj_store);
+    let pinned_img = format!("ghcr.io/acme/echo@sha256:{}", "a".repeat(64));
+    let digest = mgr
+        .publish(
+            &sample_bundle("1.0.0", &pinned_img),
+            ValidationMode::Strict,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let tampered = sample_bundle("6.6.6", &pinned_img);
+    let key = ObjectKey::parse(format!("manifests/bundles/{}/bundle.json", digest.hex())).unwrap();
+    mgr.object_store()
+        .put(&key, Bytes::from(serde_json::to_vec(&tampered).unwrap()))
+        .await
+        .unwrap();
+
+    let err = mgr.load_bundle(&digest).await.unwrap_err();
+    assert!(err.is_digest_mismatch(), "{err}");
+    assert!(err.to_string().contains(digest.as_str()), "{err}");
+}
+
+#[tokio::test]
+async fn local_object_store_streams_uploads_atomically_with_size_and_hash() {
+    use sha2::{Digest as _, Sha256};
+
+    let tmp = TempDir::new().unwrap();
+    let obj_store = LocalFsObjectStore::new(tmp.path().join("objects")).unwrap();
+    let payload: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
+    let key = ObjectKey::parse("runs/stream/big.bin").unwrap();
+
+    let mut reader = std::io::Cursor::new(payload.clone());
+    let meta = obj_store
+        .put_stream(&key, &mut reader, payload.len() as u64)
+        .await
+        .unwrap();
+    assert_eq!(meta.size_bytes, payload.len() as u64);
+    assert_eq!(meta.sha256, hex::encode(Sha256::digest(&payload)));
+    assert_eq!(obj_store.get(&key).await.unwrap(), Bytes::from(payload));
+
+    let leftovers: Vec<_> = std::fs::read_dir(tmp.path().join("objects/runs/stream"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end SQLite action query, supersede invalidation, and TimedOut contract test"
@@ -452,7 +508,10 @@ async fn sqlite_store_queries_actions_and_cancels_waiting_approval_actions_on_su
                 started_at: None,
                 finished_at: None,
             }],
-            Some("github:acme/payments#42".to_owned()),
+            Some(SupersededGroup {
+                flow_name: "pr-review".to_owned(),
+                concurrency_key: "github:acme/payments#42".to_owned(),
+            }),
         )
         .await
         .unwrap();
@@ -510,4 +569,149 @@ async fn sqlite_store_queries_actions_and_cancels_waiting_approval_actions_on_su
         .unwrap();
     assert_eq!(timed_out.status, ActionStatus::TimedOut);
     assert!(timed_out.status.is_terminal());
+}
+
+fn queued_run(flow_name: &str, concurrency_key: Option<&str>) -> FlowRunRecord {
+    FlowRunRecord {
+        id: FlowRunId::new(),
+        flow_name: flow_name.to_owned(),
+        bundle_digest: format!("sha256:{}", "2".repeat(64)).parse().unwrap(),
+        trigger_event_id: None,
+        status: FlowRunStatus::Queued,
+        concurrency_key: concurrency_key.map(str::to_owned),
+        input_json: json!({}),
+        output_json: None,
+        failure_class: None,
+        failure_code: None,
+        error_message: None,
+        trace_id: "trace".to_owned(),
+        created_at: Utc::now(),
+        started_at: None,
+        finished_at: None,
+    }
+}
+
+#[tokio::test]
+async fn terminal_flow_run_status_is_not_overwritten_by_a_later_transition() {
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStateStore::open(tmp.path().join("runtime.db")).unwrap();
+    let run = queued_run("echo-flow", None);
+    let id = run.id.clone();
+    store.insert_flow_run(run).await.unwrap();
+
+    store
+        .update_flow_run_status(
+            &id,
+            FlowRunStatus::Cancelled,
+            None,
+            Some(FailureClass::Policy),
+            Some(FailureCode::Superseded),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let err = store
+        .update_flow_run_status(&id, FlowRunStatus::Running, None, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict(), "expected conflict, got {err}");
+
+    let err = store
+        .update_flow_run_status(&id, FlowRunStatus::Succeeded, None, None, None, None)
+        .await
+        .unwrap_err();
+    assert!(err.is_conflict(), "expected conflict, got {err}");
+
+    let fetched = store.get_flow_run(&id).await.unwrap().unwrap();
+    assert_eq!(fetched.status, FlowRunStatus::Cancelled);
+    assert_eq!(fetched.started_at, None);
+
+    // Re-writing the same terminal status stays idempotent.
+    store
+        .update_flow_run_status(&id, FlowRunStatus::Cancelled, None, None, None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_flow_run_can_return_to_waiting_approval_for_action_resubmit() {
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStateStore::open(tmp.path().join("runtime.db")).unwrap();
+    let run = queued_run("echo-flow", None);
+    let id = run.id.clone();
+    store.insert_flow_run(run).await.unwrap();
+    store
+        .update_flow_run_status(&id, FlowRunStatus::Failed, None, None, None, None)
+        .await
+        .unwrap();
+
+    store
+        .update_flow_run_status(&id, FlowRunStatus::WaitingApproval, None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_flow_run(&id).await.unwrap().unwrap().status,
+        FlowRunStatus::WaitingApproval
+    );
+}
+
+#[tokio::test]
+async fn superseding_a_concurrency_group_only_cancels_runs_of_the_same_flow() {
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStateStore::open(tmp.path().join("runtime.db")).unwrap();
+    let same_flow = queued_run("flow-a", Some("shared-key"));
+    let other_flow = queued_run("flow-b", Some("shared-key"));
+    let (same_id, other_id) = (same_flow.id.clone(), other_flow.id.clone());
+    store.insert_flow_run(same_flow).await.unwrap();
+    store.insert_flow_run(other_flow).await.unwrap();
+
+    let event = TriggerEvent {
+        id: TriggerEventId::new(),
+        trigger: "hook".to_owned(),
+        connector: "http".to_owned(),
+        event_type: "push".to_owned(),
+        occurred_at: Utc::now(),
+        idempotency_key: "hook:push:1".to_owned(),
+        concurrency_key: "shared-key".to_owned(),
+        provider_delivery_id: None,
+        data: json!({}),
+        raw: json!({}),
+    };
+    let inserted = store
+        .insert_trigger_event_and_runs(
+            event,
+            vec![queued_run("flow-a", Some("shared-key"))],
+            Some(SupersededGroup {
+                flow_name: "flow-a".to_owned(),
+                concurrency_key: "shared-key".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+
+    let same = store.get_flow_run(&same_id).await.unwrap().unwrap();
+    assert_eq!(same.status, FlowRunStatus::Cancelled);
+    assert_eq!(same.failure_code, Some(FailureCode::Superseded));
+    let other = store.get_flow_run(&other_id).await.unwrap().unwrap();
+    assert_eq!(other.status, FlowRunStatus::Queued);
+}
+
+#[tokio::test]
+async fn updating_a_missing_flow_run_is_not_found() {
+    let tmp = TempDir::new().unwrap();
+    let store = SqliteStateStore::open(tmp.path().join("runtime.db")).unwrap();
+    let err = store
+        .update_flow_run_status(
+            &FlowRunId::new(),
+            FlowRunStatus::Running,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is_not_found(), "expected not found, got {err}");
 }

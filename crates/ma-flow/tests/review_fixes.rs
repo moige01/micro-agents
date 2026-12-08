@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use ma_core::config::{CredentialProfile, RuntimeConfig, VmmConfig};
+use ma_core::domain::SecretMeta;
 use ma_core::domain::{
     FailureClass, FailureCode, FlowRunRecord, FlowRunStatus, InvocationStatus, SecretBytes,
 };
@@ -14,7 +15,8 @@ use ma_core::manifest::{
     SecretBinding, StepKind, TriggerManifest, TriggerMode, compute_bundle_digest,
 };
 use ma_core::traits::{
-    AuditEntry, AuditFilter, AuditStore, ObjectStore, SecretProvider, StateStore,
+    AuditEntry, AuditFilter, AuditStore, ObjectStore, SandboxBackend, SecretError, SecretProvider,
+    StateStore,
 };
 use ma_flow::FlowRunner;
 use ma_flow::triggers::{IngestOutcome, TriggerIngestor, TriggerIngestorConfig};
@@ -155,13 +157,16 @@ async fn enforces_boot_heartbeat_and_execution_timeouts_with_canonical_codes() {
         send_heartbeat: false,
         ..FakeGuestScenario::default()
     }));
+    // Only the timeout under test is short; a slow boot must not turn into BootTimeout here.
+    let mut hb_rt = (*rt_cfg).clone();
+    hb_rt.vmm.boot_timeout = Duration::from_secs(5);
     let hb_runner = FlowRunner::new(
         Arc::clone(&state) as Arc<dyn StateStore>,
         Arc::clone(&objects) as Arc<dyn ObjectStore>,
         hb_backend,
         tmp.path().join("sandboxes"),
     )
-    .with_runtime_config(Arc::clone(&rt_cfg));
+    .with_runtime_config(Arc::new(hb_rt));
     let hb_res = hb_runner
         .execute_single_step_flow(&bundle, digest, "review-flow", json!({}))
         .await
@@ -175,6 +180,7 @@ async fn enforces_boot_heartbeat_and_execution_timeouts_with_canonical_codes() {
 
     // 3. Execution timeout (with active heartbeats + partial diagnostic harvest) -> (resource, execution_timeout)
     let mut exec_rt = (*rt_cfg).clone();
+    exec_rt.vmm.boot_timeout = Duration::from_secs(5);
     exec_rt.vmm.heartbeat_timeout = Duration::from_secs(2);
     let exec_backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
         exec_delay: Duration::from_secs(3),
@@ -533,7 +539,6 @@ async fn enforces_max_queue_depth_after_cancel_in_progress_and_emits_alert() {
     std::fs::write(&env_file, "TOK=secret\n").unwrap();
     let secrets: Arc<dyn SecretProvider> =
         Arc::new(EnvFileSecretProvider::open(&env_file).unwrap());
-    let _ = SecretBytes::new(b"secret".to_vec());
     let creds = Arc::new(CredentialResolver::new(BTreeMap::new(), secrets));
 
     let runner = FlowRunner::new(
@@ -667,5 +672,96 @@ async fn enforces_max_queue_depth_after_cancel_in_progress_and_emits_alert() {
             .any(|a| a.code == "capacity_rejected_burst"),
         "expected capacity_rejected_burst alert, got {:?}",
         alerts.items
+    );
+}
+
+/// Secret store whose every read fails, as an unreadable or corrupt backing file would.
+struct UnreadableSecrets;
+
+#[async_trait::async_trait]
+impl SecretProvider for UnreadableSecrets {
+    async fn get_secret(&self, _name: &str) -> Result<Option<SecretBytes>, SecretError> {
+        Err(SecretError::backend("secret store unreadable"))
+    }
+    async fn list_metadata(&self) -> Result<Vec<SecretMeta>, SecretError> {
+        Ok(Vec::new())
+    }
+    async fn set_secret(&self, _name: &str, _value: SecretBytes) -> Result<(), SecretError> {
+        Err(SecretError::backend("read-only"))
+    }
+    async fn delete_secret(&self, _name: &str) -> Result<(), SecretError> {
+        Err(SecretError::backend("read-only"))
+    }
+    async fn reload(&self) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn failed_secret_fetch_fails_the_attempt_before_the_sandbox_starts() {
+    let tmp = TempDir::new().unwrap();
+    let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
+    let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
+    let audit = Arc::new(SqliteAuditStore::open(tmp.path().join("telemetry")).unwrap());
+
+    let mut rt_cfg = RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    };
+    rt_cfg.credentials.insert(
+        "anthropic".to_owned(),
+        CredentialProfile::StaticHeader {
+            secret: "LLM_KEY".to_owned(),
+            header: "x-api-key".to_owned(),
+            prefix: None,
+            hosts: vec!["api.anthropic.com".to_owned()],
+        },
+    );
+    let backend = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
+        output_json: Some(br#"{"ok":true}"#.to_vec()),
+        ..FakeGuestScenario::default()
+    }));
+    let runner = FlowRunner::new(
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        Arc::clone(&objects) as Arc<dyn ObjectStore>,
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        tmp.path().join("sandboxes"),
+    )
+    .with_runtime_config(Arc::new(rt_cfg))
+    .with_secrets(Arc::new(UnreadableSecrets))
+    .with_audit_store(Arc::clone(&audit) as Arc<dyn AuditStore>);
+
+    let mut agent = base_agent(Duration::from_secs(30), OutputMode::File);
+    agent.secrets.insert(
+        "llm_api".to_owned(),
+        SecretBinding {
+            env: "ANTHROPIC_API_KEY".to_owned(),
+        },
+    );
+    let mut bundle = base_bundle(agent);
+    bundle.flows[0].steps[0]
+        .secrets
+        .insert("llm_api".to_owned(), "anthropic".to_owned());
+    let digest = compute_bundle_digest(&bundle).unwrap();
+
+    let res = runner
+        .execute_single_step_flow(&bundle, digest, "review-flow", json!({}))
+        .await
+        .unwrap();
+
+    assert_eq!(res.flow_run.status, FlowRunStatus::Failed);
+    assert_eq!(res.invocations[0].failure_class, Some(FailureClass::Infra));
+    assert!(
+        res.invocations[0]
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("LLM_KEY")),
+        "{:?}",
+        res.invocations[0].error_message
+    );
+    assert_eq!(
+        backend.spawn_count(),
+        0,
+        "sandbox started without its secrets"
     );
 }
