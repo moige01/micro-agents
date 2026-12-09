@@ -108,7 +108,9 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
     .unwrap_err();
     assert!(err.to_string().contains("tls_key_file"));
 
-    // 4. Non-loopback with auth + trust_proxy_tls = true -> succeeds
+    // 4. Non-loopback with auth + trust_proxy_tls = true -> succeeds. Windows checks the startup
+    //    guard alone: the daemon does not run there, and a wildcard bind raises a firewall
+    //    prompt for every rebuilt test binary.
     let cfg_proxy_tls = RuntimeConfig {
         runtime_dir: tmp.path().join("r4"),
         listeners: ListenersConfig {
@@ -122,11 +124,20 @@ async fn startup_guard_rejects_non_loopback_operator_http_without_auth_and_tls()
         },
         ..RuntimeConfig::default()
     };
-    let handle = start_test_daemon(cfg_proxy_tls, backend, &BTreeMap::new())
-        .await
-        .unwrap();
-    assert!(handle.operator_http_addr().is_some());
-    handle.shutdown().await.unwrap();
+    #[cfg(windows)]
+    {
+        drop(backend);
+        ma_cli::server::listeners::validate_operator_http_bind(&cfg_proxy_tls.listeners.operator)
+            .unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let handle = start_test_daemon(cfg_proxy_tls, backend, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(handle.operator_http_addr().is_some());
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
