@@ -419,10 +419,24 @@ async fn recovery_requeues_preparing_rows_and_fails_undecodable_rows() {
         status_of(&queue_store, &broken_id).0,
         QueueItemStatus::Failed
     );
-    assert_ne!(
-        status_of(&queue_store, &preparing_id).0,
-        QueueItemStatus::Preparing
-    );
+    // The requeued row is dispatched again right away, so it may pass through `Preparing` once
+    // more; recovery worked when the row leaves that state for good and finishes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let final_status = loop {
+        let status = status_of(&queue_store, &preparing_id).0;
+        if matches!(
+            status,
+            QueueItemStatus::Completed | QueueItemStatus::Failed | QueueItemStatus::Cancelled
+        ) {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered invocation stuck in {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(final_status, QueueItemStatus::Completed);
     scheduler.shutdown_handle().drain().await.unwrap();
 }
 
