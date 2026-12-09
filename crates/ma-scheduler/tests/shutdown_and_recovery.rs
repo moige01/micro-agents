@@ -142,7 +142,8 @@ async fn graceful_sigterm_drain_marks_survivors_interrupted_and_restart_recovers
         },
         vmm_config: VmmConfig {
             teardown_grace: Duration::from_millis(50),
-            shutdown_drain_timeout: Duration::from_millis(500),
+            // The survivor is held for the whole window; the margin is for fast-agent's teardown.
+            shutdown_drain_timeout: Duration::from_secs(3),
             ..VmmConfig::default()
         },
         backend,
@@ -184,10 +185,14 @@ async fn graceful_sigterm_drain_marks_survivors_interrupted_and_restart_recovers
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(scheduler.snapshot().queued_count, 1);
 
-    // Trigger graceful SIGTERM drain; release fast-agent shortly after so it drains cleanly!
+    // Trigger graceful SIGTERM drain; release fast-agent once the drain has counted it as
+    // active, so it is the one Sandbox that drains cleanly.
     let fast_gate_clone = Arc::clone(&fast_gate);
+    let drain_probe = scheduler.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        while !drain_probe.snapshot().draining {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         fast_gate_clone.notify_waiters();
     });
 

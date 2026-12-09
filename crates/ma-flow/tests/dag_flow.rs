@@ -782,6 +782,16 @@ async fn huge_agent_timeout_does_not_overflow_deadline_arithmetic() {
 
 #[tokio::test]
 async fn dropping_the_caller_future_does_not_abandon_the_flow_run() {
+    assert_flow_run_survives_caller_drop(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn dropping_the_caller_before_the_run_is_persisted_does_not_abandon_it() {
+    // A zero timeout polls `execute_flow` once, so the caller drops it at its first `.await`.
+    assert_flow_run_survives_caller_drop(Duration::ZERO).await;
+}
+
+async fn assert_flow_run_survives_caller_drop(drop_after: Duration) {
     let tmp = TempDir::new().unwrap();
     let state = Arc::new(SqliteStateStore::open(tmp.path().join("state/runtime.db")).unwrap());
     let objects = Arc::new(LocalFsObjectStore::new(tmp.path().join("objects")).unwrap());
@@ -821,7 +831,7 @@ async fn dropping_the_caller_future_does_not_abandon_the_flow_run() {
 
     // Simulate a client disconnect: the caller's future is dropped mid-run.
     let dropped = tokio::time::timeout(
-        Duration::from_millis(100),
+        drop_after,
         runner.execute_flow(&bundle, digest, "detached-flow", json!({}), None),
     )
     .await;
@@ -841,13 +851,15 @@ async fn dropping_the_caller_future_does_not_abandon_the_flow_run() {
             })
             .await
             .unwrap();
-        let run = page.items.first().expect("flow run was persisted");
-        if run.status.is_terminal() {
+        if let Some(run) = page.items.first()
+            && run.status.is_terminal()
+        {
             break run.status;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "flow run never reached a terminal status after the caller dropped"
+            "flow run never reached a terminal status after the caller dropped (runs: {:?})",
+            page.items.iter().map(|r| r.status).collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };

@@ -377,6 +377,17 @@ impl Debug for ActiveSandboxes {
     }
 }
 
+/// Awaits a detached Flow Run task, turning a panicked or aborted task into a [`FlowError`].
+async fn join_run_task(
+    task: tokio::task::JoinHandle<Result<FlowRunResult, FlowError>>,
+) -> Result<FlowRunResult, FlowError> {
+    task.await.map_err(|err| {
+        FlowError::new(ErrorKind::Runtime(format!(
+            "flow run task terminated abnormally: {err}"
+        )))
+    })?
+}
+
 /// Drives single-step and multi-step DAG Flow Runs against a [`StateStore`], [`ObjectStore`],
 /// and [`SandboxBackend`].
 #[derive(Clone)]
@@ -656,6 +667,9 @@ impl FlowRunner {
     /// Executes a Flow DAG (single-step or multi-step) pinned to `bundle_digest`, applying
     /// per-Flow concurrency policies, CEL guards, `fail_fast`, retries, and Artifact staging.
     ///
+    /// The run is persisted and executed on its own task, so dropping the returned future at any
+    /// point (for example when an HTTP client disconnects) does not abandon the Flow Run.
+    ///
     /// # Errors
     ///
     /// Returns [`FlowError`] if the Flow/Agent does not exist, initial input violates root step
@@ -695,16 +709,22 @@ impl FlowRunner {
             started_at: None,
             finished_at: None,
         };
-        self.state.insert_flow_run(run.clone()).await?;
-        tracing::info!(
-            flow_run_id = %run.id,
-            flow = %run.flow_name,
-            bundle_digest = %run.bundle_digest,
-            trigger_event_id = ?run.trigger_event_id,
-            "started flow run"
-        );
-
-        self.execute_persisted_run(bundle, run, event).await
+        // Persist and run on one detached task: a caller dropped before the insert completes must
+        // not leave a `Queued` run that nothing will ever execute.
+        let runner = self.clone();
+        let bundle = bundle.clone();
+        join_run_task(tokio::spawn(async move {
+            runner.state.insert_flow_run(run.clone()).await?;
+            tracing::info!(
+                flow_run_id = %run.id,
+                flow = %run.flow_name,
+                bundle_digest = %run.bundle_digest,
+                trigger_event_id = ?run.trigger_event_id,
+                "started flow run"
+            );
+            runner.run_detached(&bundle, run, event).await
+        }))
+        .await
     }
 
     /// Executes an already-persisted [`FlowRunRecord`] (for example one created transactionally by
@@ -726,13 +746,10 @@ impl FlowRunner {
     ) -> Result<FlowRunResult, FlowError> {
         let runner = self.clone();
         let bundle = bundle.clone();
-        tokio::spawn(async move { runner.run_detached(&bundle, run, event).await })
-            .await
-            .map_err(|err| {
-                FlowError::new(ErrorKind::Runtime(format!(
-                    "flow run task terminated abnormally: {err}"
-                )))
-            })?
+        join_run_task(tokio::spawn(async move {
+            runner.run_detached(&bundle, run, event).await
+        }))
+        .await
     }
 
     async fn run_detached(
