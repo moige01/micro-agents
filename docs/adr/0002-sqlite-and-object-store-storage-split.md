@@ -1,6 +1,6 @@
 # SQLite and Pluggable Object Store Storage Split
 
-The **Runtime** stores small transactional state (deduplicated **Trigger Events**, **Flow Run** and step state machines, polling cursors, dead-letter records, and **Artifact** metadata references) in embedded SQLite (WAL mode), while storing versioned manifest bundles, immutable **Flow Run** definition snapshots, and harvested **Artifacts** in a pluggable **Object Store** (`object_store` crate, defaulting to a zero-dependency local `file://` backend in V1 and S3-compatible stores when configured). We chose this split to keep SQLite small, fast, and crash-safe while cleanly supporting large **Artifacts** and giving single-host V1 a direct migration path to multi-node V2.
+The **Runtime** stores small transactional state (deduplicated **Trigger Events**, **Flow Run** and step state machines, polling cursors, dead-letter records, and **Artifact** metadata references) in embedded SQLite (WAL mode), while storing versioned manifest bundles, immutable **Flow Run** definition snapshots, and harvested **Artifacts** in a pluggable **Object Store** (the `ObjectStore` trait in `ma-core`, whose only V1 implementation is the zero-dependency local `file://` backend; S3-compatible stores are deferred, and `runtime.toml` rejects other URL schemes at startup). We chose this split to keep SQLite small, fast, and crash-safe while cleanly supporting large **Artifacts** and giving single-host V1 a direct migration path to multi-node V2.
 
 ## Considered Options
 
