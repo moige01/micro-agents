@@ -62,6 +62,7 @@ fn builds_direct_and_jailer_launch_specs_for_pinned_firecracker_v1_10_1_without_
         numa_node: Some(0),
         parent_cgroup: Some("micro-agents".to_owned()),
         cgroup_version: 2,
+        ..JailerConfig::default()
     };
     let jailed = build_jailer_launch_spec(fc_bin, &sbx, &jailer_cfg).unwrap();
     assert_eq!(jailed.program, Path::new("/usr/bin/jailer"));
@@ -253,4 +254,191 @@ async fn firecracker_reap_orphans_spares_active_sandboxes_and_cgroups() {
         );
     }
     assert_eq!(reaped_after, 1);
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn firecracker_reap_orphans_reaps_jailer_cgroups_and_skips_v1_or_missing_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chroot_base = tmp.path().join("jailer");
+    let cgroup_mount = tmp.path().join("cgroup");
+
+    let mut fc_cfg = FirecrackerConfig::from_runtime_config(&RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    });
+    fc_cfg.isolation = IsolationMode::Jailer(JailerConfig {
+        chroot_base_dir: chroot_base.clone(),
+        cgroup_v2_mount: cgroup_mount.clone(),
+        ..JailerConfig::default()
+    });
+
+    // Missing jailer cgroup parent directory is a clean no-op.
+    let backend = FirecrackerBackend::new(fc_cfg.clone());
+    assert_eq!(backend.reap_orphans(tmp.path()).await.unwrap(), 0);
+
+    // Seed stale jailer cgroup and matching stale jail dir, plus an orphaned cgroup with no jail dir.
+    let stale_with_jail = SandboxId::new();
+    let orphan_cg_only = SandboxId::new();
+    let stale_with_jail_id = sanitize_jailer_id(&stale_with_jail).unwrap();
+    let orphan_cg_only_id = sanitize_jailer_id(&orphan_cg_only).unwrap();
+
+    let cg_parent = cgroup_mount.join("firecracker");
+    let cg_1 = cg_parent.join(&stale_with_jail_id);
+    let cg_2 = cg_parent.join(&orphan_cg_only_id);
+    let jail_1 = chroot_base.join("firecracker").join(&stale_with_jail_id);
+    fs::create_dir_all(&cg_1).unwrap();
+    fs::create_dir_all(&cg_2).unwrap();
+    fs::create_dir_all(jail_1.join("root")).unwrap();
+
+    // cgroup_version != 2 skips jailer cgroup scanning (only reaps the stale jail dir).
+    let mut v1_cfg = fc_cfg.clone();
+    v1_cfg.isolation = IsolationMode::Jailer(JailerConfig {
+        chroot_base_dir: chroot_base.clone(),
+        cgroup_v2_mount: cgroup_mount.clone(),
+        cgroup_version: 1,
+        ..JailerConfig::default()
+    });
+    let v1_reaped = FirecrackerBackend::new(v1_cfg)
+        .reap_orphans(tmp.path())
+        .await
+        .unwrap();
+    assert_eq!(v1_reaped, 1);
+    assert!(!jail_1.exists());
+    assert!(cg_1.exists(), "cgroup_version != 2 must not scan cgroups");
+    assert!(cg_2.exists());
+
+    // Recreate jail_1 and run with cgroup_version == 2: both cgroups and jail_1 are reaped.
+    fs::create_dir_all(jail_1.join("root")).unwrap();
+    let reaped = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert_eq!(reaped, 3);
+    assert!(!cg_1.exists());
+    assert!(!cg_2.exists());
+    assert!(!jail_1.exists());
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn firecracker_reap_orphans_writes_cgroup_kill_and_spares_active_and_siblings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chroot_base = tmp.path().join("jailer");
+    let cgroup_mount = tmp.path().join("cgroup");
+    let parent_cg = cgroup_mount.join("ma.slice");
+
+    let active_id = SandboxId::new();
+    let stale_id = SandboxId::new();
+    let active_jailer_id = sanitize_jailer_id(&active_id).unwrap();
+    let stale_jailer_id = sanitize_jailer_id(&stale_id).unwrap();
+
+    let active_cg = parent_cg.join(&active_jailer_id);
+    let stale_cg = parent_cg.join(&stale_jailer_id);
+    let sibling_cg = parent_cg.join("other-service");
+    let active_jail = chroot_base.join("firecracker").join(&active_jailer_id);
+    let stale_jail = chroot_base.join("firecracker").join(&stale_jailer_id);
+
+    fs::create_dir_all(&active_cg).unwrap();
+    fs::create_dir_all(&stale_cg).unwrap();
+    fs::create_dir_all(&sibling_cg).unwrap();
+    fs::create_dir_all(active_jail.join("root")).unwrap();
+    fs::create_dir_all(stale_jail.join("root")).unwrap();
+    fs::write(active_cg.join("cgroup.kill"), "0").unwrap();
+    fs::write(stale_cg.join("cgroup.kill"), "0").unwrap();
+    fs::write(sibling_cg.join("cgroup.kill"), "0").unwrap();
+
+    // Direct mode must never scan or touch jailer cgroups or jails.
+    let direct_backend =
+        FirecrackerBackend::new(FirecrackerConfig::from_runtime_config(&RuntimeConfig {
+            runtime_dir: tmp.path().to_path_buf(),
+            ..RuntimeConfig::default()
+        }));
+    assert_eq!(direct_backend.reap_orphans(tmp.path()).await.unwrap(), 0);
+    assert_eq!(
+        fs::read_to_string(stale_cg.join("cgroup.kill")).unwrap(),
+        "0"
+    );
+    assert!(stale_jail.exists());
+
+    // Jailer mode kills stale cgroups and removes stale jails while sparing active & siblings.
+    let mut fc_cfg = FirecrackerConfig::from_runtime_config(&RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    });
+    fc_cfg.isolation = IsolationMode::Jailer(JailerConfig {
+        chroot_base_dir: chroot_base,
+        parent_cgroup: Some("ma.slice".to_owned()),
+        cgroup_v2_mount: cgroup_mount,
+        ..JailerConfig::default()
+    });
+    let backend = FirecrackerBackend::new(fc_cfg);
+    backend.register_active_sandbox_for_test(active_id);
+
+    let reaped = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert_eq!(
+        reaped, 1,
+        "stale jail dir is removed; mock non-empty cg dir remains"
+    );
+    assert_eq!(
+        fs::read_to_string(stale_cg.join("cgroup.kill")).unwrap(),
+        "1"
+    );
+    assert_eq!(
+        fs::read_to_string(active_cg.join("cgroup.kill")).unwrap(),
+        "0"
+    );
+    assert_eq!(
+        fs::read_to_string(sibling_cg.join("cgroup.kill")).unwrap(),
+        "0"
+    );
+    assert!(active_jail.exists());
+    assert!(!stale_jail.exists());
+    assert!(sibling_cg.exists());
+}
+
+#[cfg(all(target_os = "linux", feature = "test-util"))]
+#[tokio::test]
+async fn firecracker_reap_orphans_sigkills_pids_in_stale_jailer_cgroup_without_vmm_pid() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let chroot_base = tmp.path().join("jailer");
+    let cgroup_mount = tmp.path().join("cgroup");
+
+    let stale_id = SandboxId::new();
+    let stale_jailer_id = sanitize_jailer_id(&stale_id).unwrap();
+    let stale_cg = cgroup_mount.join("firecracker").join(&stale_jailer_id);
+    let stale_jail = chroot_base.join("firecracker").join(&stale_jailer_id);
+    fs::create_dir_all(&stale_cg).unwrap();
+    fs::create_dir_all(stale_jail.join("root")).unwrap();
+
+    // Simulate a jailed Firecracker child whose PID was never written to vmm.pid and
+    // whose kernel lacks cgroup.kill (so cgroup.kill is absent and cgroup.procs is used).
+    let mut orphan_proc = Command::new("sleep").arg("30").spawn().unwrap();
+    fs::write(
+        stale_cg.join("cgroup.procs"),
+        format!("{}\n", orphan_proc.id()),
+    )
+    .unwrap();
+
+    let mut fc_cfg = FirecrackerConfig::from_runtime_config(&RuntimeConfig {
+        runtime_dir: tmp.path().to_path_buf(),
+        ..RuntimeConfig::default()
+    });
+    fc_cfg.isolation = IsolationMode::Jailer(JailerConfig {
+        chroot_base_dir: chroot_base,
+        cgroup_v2_mount: cgroup_mount,
+        ..JailerConfig::default()
+    });
+    let backend = FirecrackerBackend::new(fc_cfg);
+
+    let reaped = backend.reap_orphans(tmp.path()).await.unwrap();
+    assert_eq!(reaped, 1);
+    assert!(!stale_jail.exists());
+    assert!(
+        !stale_cg.join("cgroup.kill").exists(),
+        "fallback must not create a synthetic cgroup.kill file"
+    );
+
+    let status = orphan_proc.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
 }

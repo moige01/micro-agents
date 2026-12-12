@@ -138,7 +138,7 @@ Both real backends create the sparse `ext4` scratch disk with `mke2fs` (e2fsprog
 - The scratch disk is created inside the jail (`/scratch.ext4`, `0600`, owned by the jailed uid).
 - The 5 vsock listeners are bound in the jail's `run/` directory (`/run/vsock.sock_<port>`, `0600`, owned by the jailed uid); the boot plan uses only in-jail paths.
 
-The kernel clears `PR_SET_PDEATHSIG` when `jailer` changes credentials, so each jailed Firecracker also gets a parent-death watchdog: a small forked process holding a pidfd for the VMM and the read end of a pipe whose write end only the daemon holds. When the daemon exits for any reason (including `SIGKILL`), the watchdog `SIGKILL`s the VMM. It requires Linux `5.3+` (`pidfd_open`). `destroy` removes the jail directory and the `jailer` cgroup (`/sys/fs/cgroup/firecracker/<id>`); `reap_orphans` removes `sbx-*` jail directories left by a crashed daemon.
+The kernel clears `PR_SET_PDEATHSIG` when `jailer` changes credentials, so each jailed Firecracker also gets a parent-death watchdog: a small forked process holding a pidfd for the VMM and the read end of a pipe whose write end only the daemon holds. When the daemon exits for any reason (including `SIGKILL`), the watchdog `SIGKILL`s the VMM. It requires Linux `5.3+` (`pidfd_open`). `destroy` removes the jail directory and the `jailer` cgroup (`/sys/fs/cgroup/firecracker/<id>`); `reap_orphans` kills and removes stale `sbx-*` `jailer` `cgroup v2` directories (`cgroup.kill = 1` with `SIGKILL` fallback) before removing `sbx-*` jail directories left by a crashed daemon.
 
 Every Firecracker API request (connect, each boot-plan `PUT`, `SendCtrlAltDel` on stop) is bounded by `5s`.
 

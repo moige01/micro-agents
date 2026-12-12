@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use ma_core::ids::SandboxId;
 use ma_core::traits::VmmError;
 
+use crate::firecracker::cgroup::CGROUP_V2_ROOT;
+
 /// Canonical Linux KVM device path.
 pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
 /// Pinned Firecracker release version targeted by launch flags and API calls.
@@ -46,6 +48,8 @@ pub struct JailerConfig {
     pub parent_cgroup: Option<String>,
     /// Cgroup hierarchy version passed to `--cgroup-version` (`2` for unified `cgroup v2`).
     pub cgroup_version: u8,
+    /// `cgroup v2` mount point where `jailer` places per-VM cgroups (defaults to `/sys/fs/cgroup`).
+    pub cgroup_v2_mount: PathBuf,
 }
 
 impl Default for JailerConfig {
@@ -58,6 +62,7 @@ impl Default for JailerConfig {
             numa_node: None,
             parent_cgroup: None,
             cgroup_version: 2,
+            cgroup_v2_mount: PathBuf::from(CGROUP_V2_ROOT),
         }
     }
 }
@@ -194,8 +199,27 @@ pub fn jail_exec_dir(firecracker_binary: &Path, jailer: &JailerConfig) -> PathBu
         .join(exec_file_name(firecracker_binary))
 }
 
+/// Parent `cgroup v2` directory under which `jailer` creates per-instance `<id>` subdirectories
+/// (`<cgroup_v2_mount>/<parent_cgroup or exec file name>`); `None` for `cgroup v1`.
+#[must_use]
+pub fn jailer_cgroup_parent_dir(
+    firecracker_binary: &Path,
+    jailer: &JailerConfig,
+) -> Option<PathBuf> {
+    if jailer.cgroup_version != 2 {
+        return None;
+    }
+    let parent = jailer
+        .parent_cgroup
+        .as_deref()
+        .map(|p| p.trim_start_matches('/'))
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| exec_file_name(firecracker_binary));
+    Some(jailer.cgroup_v2_mount.join(parent))
+}
+
 /// `cgroup v2` directory `jailer` creates for one instance
-/// (`/sys/fs/cgroup/<parent_cgroup or exec file name>/<id>`); `None` for `cgroup v1`.
+/// (`<cgroup_v2_mount>/<parent_cgroup or exec file name>/<id>`); `None` for `cgroup v1`.
 ///
 /// # Errors
 ///
@@ -205,17 +229,11 @@ pub fn jailer_cgroup_dir(
     sandbox_id: &SandboxId,
     jailer: &JailerConfig,
 ) -> Result<Option<PathBuf>, VmmError> {
-    /// Unified `cgroup v2` mount point `jailer` writes under.
-    const CGROUP_V2_MOUNT: &str = "/sys/fs/cgroup";
-    if jailer.cgroup_version != 2 {
+    let Some(parent_dir) = jailer_cgroup_parent_dir(firecracker_binary, jailer) else {
         return Ok(None);
-    }
+    };
     let id = sanitize_jailer_id(sandbox_id)?;
-    let parent = jailer
-        .parent_cgroup
-        .clone()
-        .unwrap_or_else(|| exec_file_name(firecracker_binary).to_owned());
-    Ok(Some(Path::new(CGROUP_V2_MOUNT).join(parent).join(id)))
+    Ok(Some(parent_dir.join(id)))
 }
 
 fn exec_file_name(firecracker_binary: &Path) -> &str {

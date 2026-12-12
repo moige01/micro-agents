@@ -2,9 +2,10 @@
 //! cross-platform metric/OOM parsers, and [`CgroupResourceProbe`].
 
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ma_core::ids::SandboxId;
 use ma_core::traits::{HostResourceSnapshot, ResourceProbe, SandboxResourceSnapshot, VmmError};
@@ -17,6 +18,10 @@ pub const BYTES_PER_MIB: u64 = 1024 * 1024;
 pub const DEFAULT_VMM_MEMORY_OVERHEAD_MIB: u64 = 64;
 /// Standard Linux unified `cgroup v2` mount point.
 pub const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
+/// Maximum `rmdir` attempts while kernel cgroup teardown drains exited tasks (`EBUSY`).
+const CGROUP_REMOVE_MAX_ATTEMPTS: usize = 20;
+/// Delay between `EBUSY` `rmdir` retries (up to ~95 ms bounded wait per cgroup).
+const CGROUP_REMOVE_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Parsed counters from a `cgroup v2` `memory.events` file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -307,20 +312,8 @@ impl CgroupLeaf {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => {
                 #[cfg(target_os = "linux")]
-                {
-                    if let Ok(procs) = fs::read_to_string(self.path.join("cgroup.procs")) {
-                        for line in procs.lines() {
-                            if let Ok(pid) = line.trim().parse::<libc::pid_t>()
-                                && pid > 1
-                            {
-                                // SAFETY: Sending SIGKILL to an OS PID listed in our sandbox cgroup.
-                                unsafe {
-                                    libc::kill(pid, libc::SIGKILL);
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
+                if send_sigkill_to_cgroup_procs(&self.path).is_ok() {
+                    return Ok(());
                 }
                 Err(VmmError::backend(format!(
                     "failed killing cgroup '{}': {err}",
@@ -537,8 +530,180 @@ fn ensure_memory_subtree_controller(dir: &Path, is_root_cgroup: bool) -> bool {
     enabled
 }
 
+/// Terminates all processes in `path` via `cgroup.kill = 1` (falling back on Linux to `SIGKILL`
+/// on `cgroup.procs` PIDs `> 1`) and removes the cgroup directory, retrying briefly on `EBUSY`.
+///
+/// Returns `true` when the directory was removed; leaves stubborn directories for a later sweep
+/// without failing.
+pub(crate) fn kill_and_remove_cgroup_dir(path: &Path) -> bool {
+    kill_cgroup_dir_processes(path);
+    retry_remove_dir_with(
+        || fs::remove_dir(path),
+        is_ebusy,
+        CGROUP_REMOVE_MAX_ATTEMPTS,
+        || std::thread::sleep(CGROUP_REMOVE_RETRY_DELAY),
+    )
+}
+
+fn kill_cgroup_dir_processes(path: &Path) {
+    let kill_path = path.join("cgroup.kill");
+    // Open without `create` so kernels without `cgroup.kill` (and mock tempdirs) fall back cleanly.
+    let killed_via_control = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&kill_path)
+        .and_then(|mut file| file.write_all(b"1"))
+        .is_ok();
+    if !killed_via_control {
+        fallback_sigkill_cgroup_procs(path);
+    }
+}
+
+fn fallback_sigkill_cgroup_procs(path: &Path) {
+    #[cfg(target_os = "linux")]
+    let _ = send_sigkill_to_cgroup_procs(path);
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+#[cfg(target_os = "linux")]
+fn send_sigkill_to_cgroup_procs(path: &Path) -> io::Result<()> {
+    let procs = fs::read_to_string(path.join("cgroup.procs"))?;
+    for line in procs.lines() {
+        if let Ok(pid) = line.trim().parse::<libc::pid_t>()
+            && pid > 1
+        {
+            // SAFETY: Sending SIGKILL to an OS PID listed in our sandbox cgroup.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_ebusy(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::EBUSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn retry_remove_dir_with(
+    mut remove_fn: impl FnMut() -> io::Result<()>,
+    is_busy: impl Fn(&io::Error) -> bool,
+    max_attempts: usize,
+    mut on_retry: impl FnMut(),
+) -> bool {
+    for attempt in 0..max_attempts {
+        match remove_fn() {
+            Ok(()) => return true,
+            Err(err) if is_busy(&err) && attempt + 1 < max_attempts => on_retry(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 fn has_controller(content: &str, name: &str) -> bool {
     content
         .split_whitespace()
         .any(|token| token.trim_start_matches('+') == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io;
+
+    use super::{kill_and_remove_cgroup_dir, retry_remove_dir_with};
+
+    #[test]
+    fn retry_remove_dir_retries_transient_busy_then_succeeds() {
+        let attempts = Cell::new(0_usize);
+        let sleeps = Cell::new(0_usize);
+        let removed = retry_remove_dir_with(
+            || {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n < 2 {
+                    Err(io::Error::other("busy"))
+                } else {
+                    Ok(())
+                }
+            },
+            |err| err.kind() == io::ErrorKind::Other,
+            5,
+            || sleeps.set(sleeps.get() + 1),
+        );
+        assert!(removed);
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn retry_remove_dir_stops_immediately_on_non_busy_error() {
+        let attempts = Cell::new(0_usize);
+        let sleeps = Cell::new(0_usize);
+        let removed = retry_remove_dir_with(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(io::Error::new(io::ErrorKind::NotFound, "gone"))
+            },
+            |err| err.kind() == io::ErrorKind::Other,
+            5,
+            || sleeps.set(sleeps.get() + 1),
+        );
+        assert!(!removed);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(sleeps.get(), 0);
+    }
+
+    #[test]
+    fn retry_remove_dir_returns_false_after_bounded_busy_exhaustion() {
+        let attempts = Cell::new(0_usize);
+        let sleeps = Cell::new(0_usize);
+        let removed = retry_remove_dir_with(
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(io::Error::other("still busy"))
+            },
+            |err| err.kind() == io::ErrorKind::Other,
+            3,
+            || sleeps.set(sleeps.get() + 1),
+        );
+        assert!(!removed);
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn kill_and_remove_cgroup_dir_writes_existing_cgroup_kill_without_creating_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let empty_cg = tmp.path().join("sbx-empty");
+        std::fs::create_dir(&empty_cg).unwrap();
+        assert!(kill_and_remove_cgroup_dir(&empty_cg));
+        assert!(!empty_cg.exists());
+
+        let missing_kill_cg = tmp.path().join("sbx-no-kill");
+        std::fs::create_dir(&missing_kill_cg).unwrap();
+        std::fs::write(missing_kill_cg.join("cgroup.procs"), "").unwrap();
+        assert!(!kill_and_remove_cgroup_dir(&missing_kill_cg));
+        assert!(!missing_kill_cg.join("cgroup.kill").exists());
+
+        let with_kill_cg = tmp.path().join("sbx-with-kill");
+        std::fs::create_dir(&with_kill_cg).unwrap();
+        std::fs::write(with_kill_cg.join("cgroup.kill"), "0\n").unwrap();
+        assert!(!kill_and_remove_cgroup_dir(&with_kill_cg));
+        assert_eq!(
+            std::fs::read_to_string(with_kill_cg.join("cgroup.kill")).unwrap(),
+            "1"
+        );
+    }
 }

@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use ma_core::ids::SandboxId;
 use ma_vmm::firecracker::api::VmPlanInput;
 use ma_vmm::firecracker::isolation::{
-    JailerConfig, build_jailer_launch_spec, jail_exec_dir, jailer_cgroup_dir, sanitize_jailer_id,
+    JailerConfig, build_jailer_launch_spec, jail_exec_dir, jailer_cgroup_dir,
+    jailer_cgroup_parent_dir, sanitize_jailer_id,
 };
 use ma_vmm::firecracker::jail::{JailLayout, StagedInput};
 
@@ -166,6 +167,29 @@ fn jailer_cgroup_honours_parent_cgroup_and_skips_v1() {
         Some(Path::new("/sys/fs/cgroup/ma.slice").join(id))
     );
     assert_eq!(jailer_cgroup_dir(fc, &sbx, &jailer(None, 1)).unwrap(), None);
+}
+
+#[test]
+fn jailer_cgroup_parent_dir_honours_mount_override_and_skips_v1() {
+    let fc = Path::new("/opt/ma/assets/firecracker");
+    let sbx = SandboxId::new();
+    let id = sanitize_jailer_id(&sbx).unwrap();
+    let mut cfg = jailer(Some("/ma.slice"), 2);
+    cfg.cgroup_v2_mount = PathBuf::from("/tmp/mock-cgroup");
+
+    assert_eq!(
+        jailer_cgroup_parent_dir(fc, &cfg),
+        Some(PathBuf::from("/tmp/mock-cgroup/ma.slice"))
+    );
+    assert_eq!(
+        jailer_cgroup_dir(fc, &sbx, &cfg).unwrap(),
+        Some(PathBuf::from("/tmp/mock-cgroup/ma.slice").join(id))
+    );
+    assert_eq!(
+        jailer_cgroup_parent_dir(fc, &jailer(None, 2)),
+        Some(PathBuf::from("/sys/fs/cgroup/firecracker"))
+    );
+    assert_eq!(jailer_cgroup_parent_dir(fc, &jailer(None, 1)), None);
 }
 
 #[cfg(unix)]

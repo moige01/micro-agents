@@ -14,9 +14,12 @@ use ma_proto::{PORT_CONSULT, PORT_CONTROL, PORT_EGRESS_PROXY, PORT_LOGS, PORT_TR
 use parking_lot::Mutex as SyncMutex;
 
 use crate::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
-use crate::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root};
+use crate::firecracker::cgroup::{
+    DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root, kill_and_remove_cgroup_dir,
+};
 use crate::firecracker::isolation::{
-    DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig, jail_exec_dir, sanitize_jailer_id,
+    DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig, MAX_JAILER_ID_LEN, jail_exec_dir,
+    jailer_cgroup_parent_dir, sanitize_jailer_id,
 };
 
 /// Prefix of a `jailer` instance directory created for a Sandbox: [`SandboxId`] values start
@@ -230,6 +233,10 @@ impl SandboxBackend for FirecrackerBackend {
         }
 
         if let IsolationMode::Jailer(jailer) = &self.config.isolation {
+            reaped = reaped.saturating_add(reap_stale_jailer_cgroups(
+                jailer_cgroup_parent_dir(&self.config.firecracker_binary, jailer).as_deref(),
+                &active,
+            ));
             reaped = reaped.saturating_add(reap_stale_jails(
                 &jail_exec_dir(&self.config.firecracker_binary, jailer),
                 &active,
@@ -238,6 +245,50 @@ impl SandboxBackend for FirecrackerBackend {
 
         Ok(reaped)
     }
+}
+
+/// Kills processes inside and removes stale `jailer` `cgroup v2` directories (`<parent>/sbx-*`)
+/// that belong to no live Sandbox.
+fn reap_stale_jailer_cgroups(parent_dir: Option<&Path>, active: &BTreeSet<SandboxId>) -> u32 {
+    let live: BTreeSet<String> = active
+        .iter()
+        .filter_map(|id| sanitize_jailer_id(id).ok())
+        .collect();
+    reap_matching_cgroups(parent_dir, |name| {
+        is_jailed_sandbox_cgroup_name(name) && !live.contains(name)
+    })
+}
+
+fn is_jailed_sandbox_cgroup_name(name: &str) -> bool {
+    name.len() > JAILED_SANDBOX_ID_PREFIX.len()
+        && name.starts_with(JAILED_SANDBOX_ID_PREFIX)
+        && name.len() <= MAX_JAILER_ID_LEN
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn reap_matching_cgroups(parent_dir: Option<&Path>, should_reap: impl Fn(&str) -> bool) -> u32 {
+    let Some(root) = parent_dir else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut count = 0_u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !should_reap(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        if kill_and_remove_cgroup_dir(&path) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
 }
 
 /// Removes `jailer` instance directories (`<exec_dir>/sbx-*`) that belong to no live Sandbox.
@@ -892,41 +943,17 @@ mod linux_backend {
         cgroup_root: Option<&Path>,
         active: &BTreeSet<SandboxId>,
     ) -> u32 {
-        let Some(root) = cgroup_root else {
-            return 0;
-        };
-        let Ok(entries) = fs::read_dir(root) else {
-            return 0;
-        };
-        let mut count = 0_u32;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+        super::reap_matching_cgroups(cgroup_root, |name_str| {
             let Some(id_str) = name_str.strip_prefix("ma-") else {
-                continue;
+                return false;
             };
             if !id_str.starts_with("sbx_") {
-                continue;
+                return false;
             }
-            if id_str
+            !id_str
                 .parse::<SandboxId>()
                 .is_ok_and(|id| active.contains(&id))
-            {
-                continue;
-            }
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let kill_path = path.join("cgroup.kill");
-            if kill_path.exists() {
-                let _ = fs::write(&kill_path, "1");
-            }
-            if fs::remove_dir(&path).is_ok() {
-                count = count.saturating_add(1);
-            }
-        }
-        count
+        })
     }
 
     /// Kills the recorded Firecracker child, but only while its PID still names that process.
