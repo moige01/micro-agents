@@ -18,9 +18,16 @@ pub const BYTES_PER_MIB: u64 = 1024 * 1024;
 pub const DEFAULT_VMM_MEMORY_OVERHEAD_MIB: u64 = 64;
 /// Standard Linux unified `cgroup v2` mount point.
 pub const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
-/// Maximum `rmdir` attempts while kernel cgroup teardown drains exited tasks (`EBUSY`).
+/// Maximum `rmdir` attempts for a cgroup directory still draining tasks.
+///
+/// Linux `cgroupfs` `rmdir` returns `EBUSY` briefly while exiting tasks finish kernel teardown
+/// after `cgroup.kill` or `SIGKILL`. Retrying ~95 ms avoids leaving empty-soon directories until
+/// the next sweep without stalling the periodic reaper on a genuinely stuck cgroup.
 const CGROUP_REMOVE_MAX_ATTEMPTS: usize = 20;
-/// Delay between `EBUSY` `rmdir` retries (up to ~95 ms bounded wait per cgroup).
+/// Delay between `EBUSY` `rmdir` retries when draining kernel cgroup teardown.
+///
+/// Short enough that single-process teardown finishes within one or two polls instead of waiting
+/// a full reaper interval, while yielding to kernel task exit work.
 const CGROUP_REMOVE_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Parsed counters from a `cgroup v2` `memory.events` file.

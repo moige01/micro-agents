@@ -199,8 +199,10 @@ pub fn jail_exec_dir(firecracker_binary: &Path, jailer: &JailerConfig) -> PathBu
         .join(exec_file_name(firecracker_binary))
 }
 
-/// Parent `cgroup v2` directory under which `jailer` creates per-instance `<id>` subdirectories
-/// (`<cgroup_v2_mount>/<parent_cgroup or exec file name>`); `None` for `cgroup v1`.
+/// Returns the parent `cgroup v2` directory used by `jailer` for per-instance cgroups.
+///
+/// Resolves to `<cgroup_v2_mount>/<parent_cgroup or exec file name>`, or `None` when
+/// `cgroup_version != 2`.
 #[must_use]
 pub fn jailer_cgroup_parent_dir(
     firecracker_binary: &Path,

@@ -233,13 +233,14 @@ impl SandboxBackend for FirecrackerBackend {
         }
 
         if let IsolationMode::Jailer(jailer) = &self.config.isolation {
+            let live_ids = sanitized_active_jailer_ids(&active);
             reaped = reaped.saturating_add(reap_stale_jailer_cgroups(
                 jailer_cgroup_parent_dir(&self.config.firecracker_binary, jailer).as_deref(),
-                &active,
+                &live_ids,
             ));
             reaped = reaped.saturating_add(reap_stale_jails(
                 &jail_exec_dir(&self.config.firecracker_binary, jailer),
-                &active,
+                &live_ids,
             ));
         }
 
@@ -247,13 +248,16 @@ impl SandboxBackend for FirecrackerBackend {
     }
 }
 
-/// Kills processes inside and removes stale `jailer` `cgroup v2` directories (`<parent>/sbx-*`)
-/// that belong to no live Sandbox.
-fn reap_stale_jailer_cgroups(parent_dir: Option<&Path>, active: &BTreeSet<SandboxId>) -> u32 {
-    let live: BTreeSet<String> = active
+fn sanitized_active_jailer_ids(active: &BTreeSet<SandboxId>) -> BTreeSet<String> {
+    active
         .iter()
         .filter_map(|id| sanitize_jailer_id(id).ok())
-        .collect();
+        .collect()
+}
+
+/// Kills processes inside and removes stale `jailer` `cgroup v2` directories (`<parent>/sbx-*`)
+/// that belong to no live Sandbox.
+fn reap_stale_jailer_cgroups(parent_dir: Option<&Path>, live: &BTreeSet<String>) -> u32 {
     reap_matching_cgroups(parent_dir, |name| {
         is_jailed_sandbox_cgroup_name(name) && !live.contains(name)
     })
@@ -292,11 +296,7 @@ fn reap_matching_cgroups(parent_dir: Option<&Path>, should_reap: impl Fn(&str) -
 }
 
 /// Removes `jailer` instance directories (`<exec_dir>/sbx-*`) that belong to no live Sandbox.
-fn reap_stale_jails(exec_dir: &Path, active: &BTreeSet<SandboxId>) -> u32 {
-    let live: BTreeSet<String> = active
-        .iter()
-        .filter_map(|id| sanitize_jailer_id(id).ok())
-        .collect();
+fn reap_stale_jails(exec_dir: &Path, live: &BTreeSet<String>) -> u32 {
     let Ok(entries) = fs::read_dir(exec_dir) else {
         return 0;
     };
