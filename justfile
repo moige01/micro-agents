@@ -119,6 +119,31 @@ build: linux-wsl
 build-release:
     cargo build --workspace --release --locked
 
+# Build release micro-agents binary and install atomically (dest may be a file or directory)
+[unix]
+install dest="/usr/local/bin":
+    if [ -d dashboard/dist ]; then \
+        cargo build -p ma-cli --release --locked; \
+    else \
+        cargo build -p ma-cli --release --locked --no-default-features; \
+    fi
+    dest_raw="{{dest}}"; \
+    case "$dest_raw" in \
+        */) target="${dest_raw%/}/micro-agents" ;; \
+        *) if [ -d "$dest_raw" ]; then target="$dest_raw/micro-agents"; else target="$dest_raw"; fi ;; \
+    esac; \
+    parent="$(dirname "$target")"; \
+    staged="$target.new.$$"; \
+    if [ -w "$parent" ] || { [ ! -e "$parent" ] && mkdir -p "$parent" 2>/dev/null; }; then \
+        install -m 0755 target/release/micro-agents "$staged"; \
+        mv -f "$staged" "$target"; \
+    else \
+        sudo mkdir -p "$parent"; \
+        sudo install -m 0755 target/release/micro-agents "$staged"; \
+        sudo mv -f "$staged" "$target"; \
+    fi; \
+    echo "Installed: $("$target" --version) ($target)"
+
 # Run full workspace test suite
 [unix]
 test:
