@@ -10,6 +10,10 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+#[path = "config_meta.rs"]
+mod meta;
+pub use meta::*;
+
 /// Canonical schema version supported by `runtime.toml`.
 pub const CONFIG_SCHEMA_VERSION: &str = "v1";
 

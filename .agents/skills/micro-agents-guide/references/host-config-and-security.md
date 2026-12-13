@@ -2,7 +2,7 @@
 
 ## 1. Host Configuration (`runtime.toml`)
 
-`runtime.toml` requires `schema_version = "v1"` and strictly rejects unknown keys.
+`runtime.toml` requires `schema_version = "v1"` and strictly rejects unknown keys. Inspect and edit it safely with `micro-agents config` (interactive TUI on a TTY, or `list` / `get` / `set` / `unset` with `--dry-run` and `--json` for scripts), which preserves comments, runs startup/security validators before saving, and warns on destructive path/backend changes or active `MICRO_AGENTS__*` overrides.
 
 Mode strings are checked at load time, after environment and CLI overrides are applied, so a typo fails startup with `invalid runtime.toml setting '<key>': ...` instead of falling back to a default:
 

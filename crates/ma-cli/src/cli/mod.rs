@@ -4,6 +4,8 @@ pub mod actions;
 pub mod alerts;
 pub mod assets;
 pub mod bundles;
+pub mod config;
+pub mod config_tui;
 pub mod context;
 pub mod daemon;
 pub mod dev;
@@ -72,6 +74,8 @@ pub enum Command {
     Doctor(doctor::DoctorArgs),
     /// Validate `runtime.toml` and declarative YAML manifests or export JSON Schemas.
     Validate(validate::ValidateArgs),
+    /// Inspect and edit `runtime.toml` options interactively (TUI) or non-interactively.
+    Config(config::ConfigArgs),
     /// Validate and atomically publish an immutable manifest bundle.
     Publish(bundles::PublishArgs),
     /// List and switch active published manifest bundles.
@@ -217,7 +221,11 @@ where
     };
 
     match &cli.command {
-        Command::Init(_) | Command::Assets(_) | Command::Doctor(_) | Command::Validate(_) => {
+        Command::Init(_)
+        | Command::Assets(_)
+        | Command::Config(_)
+        | Command::Doctor(_)
+        | Command::Validate(_) => {
             unreachable!("handled above")
         }
         Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json).await,
@@ -294,6 +302,16 @@ async fn try_execute_offline(
             .map_err(CliError::from),
         ),
         Command::Assets(a_args) => Some(assets::execute(a_args, cli.json)),
+        Command::Config(c_args) => Some(config::execute(
+            c_args,
+            &config::ConfigRunOptions {
+                config_path: cli.config.as_deref(),
+                runtime_dir_override: cli.runtime_dir.as_deref(),
+                socket_override: cli.socket.as_deref(),
+                json_output: cli.json,
+                style,
+            },
+        )),
         Command::Doctor(d_args) => Some(doctor::execute(
             d_args,
             cli.config.as_deref(),
