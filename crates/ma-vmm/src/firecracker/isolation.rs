@@ -19,6 +19,12 @@ pub const DEFAULT_KVM_DEVICE_PATH: &str = "/dev/kvm";
 pub const PINNED_FIRECRACKER_VERSION: &str = "v1.10.1";
 /// Maximum Firecracker jailer `--id` length enforced by Firecracker upstream.
 pub const MAX_JAILER_ID_LEN: usize = 64;
+/// Default wait (in seconds) for Firecracker to create its API socket.
+pub const DEFAULT_API_SOCKET_TIMEOUT_SECS: u64 = 5;
+/// Default inclusive start of the per-Sandbox `jailer` UID/GID pool.
+pub const DEFAULT_JAILER_UID_RANGE_START: u32 = 60_000;
+/// Default inclusive end of the per-Sandbox `jailer` UID/GID pool.
+pub const DEFAULT_JAILER_UID_RANGE_END: u32 = 64_999;
 
 /// Isolation strategy for launching each Firecracker child process.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,10 +44,10 @@ pub struct JailerConfig {
     pub jailer_binary: PathBuf,
     /// Base directory where `jailer` constructs per-VM chroot jails (for example `/srv/jailer`).
     pub chroot_base_dir: PathBuf,
-    /// Unprivileged UID `jailer` drops to before executing Firecracker.
-    pub uid: u32,
-    /// Unprivileged GID `jailer` drops to before executing Firecracker.
-    pub gid: u32,
+    /// Inclusive start of the per-Sandbox numeric UID/GID pool (`>= 1`).
+    pub uid_range_start: u32,
+    /// Inclusive end of the per-Sandbox numeric UID/GID pool (`>= uid_range_start`).
+    pub uid_range_end: u32,
     /// Optional NUMA node pinning.
     pub numa_node: Option<u32>,
     /// Optional parent cgroup path passed to `--parent-cgroup`.
@@ -57,8 +63,8 @@ impl Default for JailerConfig {
         Self {
             jailer_binary: PathBuf::from("jailer"),
             chroot_base_dir: PathBuf::from("/srv/jailer"),
-            uid: 1000,
-            gid: 1000,
+            uid_range_start: DEFAULT_JAILER_UID_RANGE_START,
+            uid_range_end: DEFAULT_JAILER_UID_RANGE_END,
             numa_node: None,
             parent_cgroup: None,
             cgroup_version: 2,
@@ -136,16 +142,25 @@ pub fn build_direct_launch_spec(
     }
 }
 
-/// Builds the opt-in `jailer` launch specification targeting `cgroup v2` and [`PINNED_FIRECRACKER_VERSION`].
+/// Builds the opt-in `jailer` launch specification targeting `cgroup v2` and [`PINNED_FIRECRACKER_VERSION`]
+/// with an allocated per-Sandbox non-zero `uid`/`gid`.
 ///
 /// # Errors
 ///
-/// Returns [`VmmError`] if `sandbox_id` cannot form a valid jailer ID or `cgroup_version` is invalid.
+/// Returns [`VmmError`] if `sandbox_id` cannot form a valid jailer ID, `uid`/`gid` is `0`, or
+/// `cgroup_version` is invalid.
 pub fn build_jailer_launch_spec(
     firecracker_binary: &Path,
     sandbox_id: &SandboxId,
     jailer: &JailerConfig,
+    uid: u32,
+    gid: u32,
 ) -> Result<LaunchSpec, VmmError> {
+    if uid == 0 || gid == 0 {
+        return Err(VmmError::invalid_input(format!(
+            "jailed Firecracker uid ({uid}) and gid ({gid}) must both be non-zero"
+        )));
+    }
     if jailer.cgroup_version != 1 && jailer.cgroup_version != 2 {
         return Err(VmmError::invalid_input(format!(
             "invalid jailer cgroup_version {} (expected 1 or 2)",
@@ -164,9 +179,9 @@ pub fn build_jailer_launch_spec(
         "--exec-file".to_owned(),
         firecracker_binary.to_string_lossy().into_owned(),
         "--uid".to_owned(),
-        jailer.uid.to_string(),
+        uid.to_string(),
         "--gid".to_owned(),
-        jailer.gid.to_string(),
+        gid.to_string(),
         "--chroot-base-dir".to_owned(),
         jailer.chroot_base_dir.to_string_lossy().into_owned(),
         "--cgroup-version".to_owned(),

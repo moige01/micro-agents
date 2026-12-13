@@ -132,7 +132,7 @@ fn launch_spec_chroot_lives_under_the_exec_dir() {
     let cfg = jailer(None, 2);
     let sbx = SandboxId::new();
 
-    let launch = build_jailer_launch_spec(fc, &sbx, &cfg).unwrap();
+    let launch = build_jailer_launch_spec(fc, &sbx, &cfg, 60_000, 60_000).unwrap();
 
     let id = sanitize_jailer_id(&sbx).unwrap();
     assert_eq!(

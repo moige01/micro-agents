@@ -738,7 +738,19 @@ fn build_app_state(
     } else if backend.name() == "vz" {
         Arc::new(MacosResourceProbe::new(&config.runtime_dir))
     } else {
-        Arc::new(CgroupResourceProbe::auto_detect(&config.runtime_dir))
+        let mut cgroup_probe = CgroupResourceProbe::auto_detect(&config.runtime_dir);
+        if config.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+            let fc_cfg = ma_vmm::firecracker::FirecrackerConfig::from_runtime_config(&config);
+            if let ma_vmm::firecracker::IsolationMode::Jailer(jailer) = &fc_cfg.isolation {
+                cgroup_probe = cgroup_probe.with_jailer_cgroup_parent(
+                    ma_vmm::firecracker::isolation::jailer_cgroup_parent_dir(
+                        &fc_cfg.firecracker_binary,
+                        jailer,
+                    ),
+                );
+            }
+        }
+        Arc::new(cgroup_probe)
     };
     let mut obs_builder = ObservabilityService::builder(ObservabilityDeps {
         state: Arc::clone(&state_store) as Arc<dyn StateStore>,

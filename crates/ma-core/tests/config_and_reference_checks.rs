@@ -231,3 +231,106 @@ fn validation_flags_secret_slots_the_agent_does_not_declare() {
         "{paths:?}"
     );
 }
+
+#[test]
+fn vmm_jailer_config_uses_defaults_and_applies_env_overrides() {
+    let default_cfg = load(MINIMAL_TOML).unwrap();
+    assert_eq!(default_cfg.vmm.jailer.daemon_user, "micro-agents");
+    assert_eq!(default_cfg.vmm.jailer.daemon_group, "micro-agents");
+    assert_eq!(default_cfg.vmm.jailer.uid_range_start, 60_000);
+    assert_eq!(default_cfg.vmm.jailer.uid_range_end, 64_999);
+    assert_eq!(
+        default_cfg.vmm.jailer.chroot_base_dir,
+        PathBuf::from("/srv/jailer")
+    );
+    assert_eq!(default_cfg.vmm.jailer.parent_cgroup, None);
+    assert_eq!(default_cfg.vmm.jailer.numa_node, None);
+
+    let toml = format!(
+        "{MINIMAL_TOML}[vmm]\nisolation_mode = \"jailer\"\n[vmm.jailer]\n\
+         daemon_user = \"ma-svc\"\n\
+         daemon_group = \"ma-grp\"\n\
+         uid_range_start = 61000\n\
+         uid_range_end = 61999\n\
+         chroot_base_dir = \"/var/jailer\"\n\
+         parent_cgroup = \"ma.slice\"\n\
+         numa_node = 1\n"
+    );
+    let mut env = BTreeMap::new();
+    env.insert(
+        "MICRO_AGENTS__VMM__JAILER__UID_RANGE_END".to_owned(),
+        "62500".to_owned(),
+    );
+    env.insert(
+        "MICRO_AGENTS__VMM__JAILER__DAEMON_USER".to_owned(),
+        "ma-override".to_owned(),
+    );
+    let cfg = load_runtime_config(Some(&toml), &env, &ConfigOverrides::default()).unwrap();
+    assert_eq!(cfg.vmm.jailer.daemon_user, "ma-override");
+    assert_eq!(cfg.vmm.jailer.daemon_group, "ma-grp");
+    assert_eq!(cfg.vmm.jailer.uid_range_start, 61_000);
+    assert_eq!(cfg.vmm.jailer.uid_range_end, 62_500);
+    assert_eq!(cfg.vmm.jailer.chroot_base_dir, PathBuf::from("/var/jailer"));
+    assert_eq!(cfg.vmm.jailer.parent_cgroup.as_deref(), Some("ma.slice"));
+    assert_eq!(cfg.vmm.jailer.numa_node, Some(1));
+}
+
+#[test]
+fn vmm_jailer_config_rejects_unknown_and_invalid_settings() {
+    let unknown = format!("{MINIMAL_TOML}[vmm.jailer]\nbogus_field = 1\n");
+    assert!(load(&unknown).unwrap_err().is_parse());
+
+    for (snippet, expected_key) in [
+        (
+            "[vmm.jailer]\nuid_range_start = 0\n",
+            "vmm.jailer.uid_range_start",
+        ),
+        (
+            "[vmm.jailer]\nuid_range_start = 60010\nuid_range_end = 60005\n",
+            "vmm.jailer.uid_range_end",
+        ),
+        (
+            "[vmm.jailer]\ndaemon_user = \"\"\n",
+            "vmm.jailer.daemon_user",
+        ),
+        (
+            "[vmm.jailer]\ndaemon_user = \"root\"\n",
+            "vmm.jailer.daemon_user",
+        ),
+        (
+            "[vmm.jailer]\ndaemon_group = \"\"\n",
+            "vmm.jailer.daemon_group",
+        ),
+        (
+            "[vmm.jailer]\nchroot_base_dir = \"\"\n",
+            "vmm.jailer.chroot_base_dir",
+        ),
+        (
+            "[vmm]\nisolation_mode = \"jailer\"\n[vmm.jailer]\nuid_range_start = 60000\nuid_range_end = 60003\n[scheduler]\nmax_sandboxes = 8\n",
+            "vmm.jailer.uid_range_end",
+        ),
+    ] {
+        let err = load(&format!("{MINIMAL_TOML}{snippet}")).unwrap_err();
+        assert!(err.is_invalid_setting(), "{expected_key}: {err}");
+        assert!(
+            err.to_string().contains(expected_key),
+            "{expected_key}: {err}"
+        );
+    }
+}
+
+#[test]
+fn vmm_jailer_config_rejects_daemon_uid_colliding_with_uid_range() {
+    let cfg = load(&format!(
+        "{MINIMAL_TOML}[vmm]\nisolation_mode = \"jailer\"\n[vmm.jailer]\nuid_range_start = 60000\nuid_range_end = 60099\n"
+    ))
+    .unwrap();
+    ma_core::config::validate_jailer_daemon_uid(&cfg.vmm.jailer, 999).unwrap();
+
+    let err_zero = ma_core::config::validate_jailer_daemon_uid(&cfg.vmm.jailer, 0).unwrap_err();
+    assert!(err_zero.is_invalid_setting());
+
+    let err_overlap =
+        ma_core::config::validate_jailer_daemon_uid(&cfg.vmm.jailer, 60_050).unwrap_err();
+    assert!(err_overlap.is_invalid_setting());
+}

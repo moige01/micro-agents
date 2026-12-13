@@ -216,6 +216,9 @@ pub struct VmmConfig {
     #[serde(default = "default_shutdown_drain_timeout", with = "humantime_serde")]
     #[schemars(with = "String")]
     pub shutdown_drain_timeout: Duration,
+    /// Firecracker `jailer` privilege-separation and per-Sandbox UID/GID configuration.
+    #[serde(default)]
+    pub jailer: JailerVmmConfig,
 }
 
 impl Default for VmmConfig {
@@ -228,6 +231,48 @@ impl Default for VmmConfig {
             heartbeat_timeout: default_heartbeat_timeout(),
             teardown_grace: default_teardown_grace(),
             shutdown_drain_timeout: default_shutdown_drain_timeout(),
+            jailer: JailerVmmConfig::default(),
+        }
+    }
+}
+
+/// Firecracker `jailer` privilege-separation and per-Sandbox UID/GID pool configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JailerVmmConfig {
+    /// Unprivileged OS user the Runtime daemon drops to after forking the Jail Broker.
+    #[serde(default = "default_jailer_daemon_user")]
+    pub daemon_user: String,
+    /// Unprivileged OS group the Runtime daemon drops to after forking the Jail Broker.
+    #[serde(default = "default_jailer_daemon_group")]
+    pub daemon_group: String,
+    /// Inclusive start of the per-Sandbox numeric UID/GID range (`>= 1`).
+    #[serde(default = "default_jailer_uid_range_start")]
+    pub uid_range_start: u32,
+    /// Inclusive end of the per-Sandbox numeric UID/GID range (`>= uid_range_start`).
+    #[serde(default = "default_jailer_uid_range_end")]
+    pub uid_range_end: u32,
+    /// Base directory where `jailer` constructs per-VM chroot jails (defaults to `/srv/jailer`).
+    #[serde(default = "default_jailer_chroot_base_dir")]
+    pub chroot_base_dir: PathBuf,
+    /// Optional parent `cgroup v2` path passed to `jailer --parent-cgroup`.
+    #[serde(default)]
+    pub parent_cgroup: Option<String>,
+    /// Optional NUMA node pinning passed to `jailer --numa-node`.
+    #[serde(default)]
+    pub numa_node: Option<u32>,
+}
+
+impl Default for JailerVmmConfig {
+    fn default() -> Self {
+        Self {
+            daemon_user: default_jailer_daemon_user(),
+            daemon_group: default_jailer_daemon_group(),
+            uid_range_start: default_jailer_uid_range_start(),
+            uid_range_end: default_jailer_uid_range_end(),
+            chroot_base_dir: default_jailer_chroot_base_dir(),
+            parent_cgroup: None,
+            numa_node: None,
         }
     }
 }
@@ -642,6 +687,89 @@ fn validate_settings(cfg: &RuntimeConfig) -> Result<(), ConfigError> {
             reason: format!("unsupported object store URL '{url}' (only file:// is supported)"),
         }));
     }
+    validate_jailer_settings(cfg)?;
+    Ok(())
+}
+
+fn validate_jailer_settings(cfg: &RuntimeConfig) -> Result<(), ConfigError> {
+    let jailer = &cfg.vmm.jailer;
+    if jailer.daemon_user.trim().is_empty() || jailer.daemon_user == "root" {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.daemon_user".to_owned(),
+            reason: "must name a non-empty unprivileged OS user (never 'root')".to_owned(),
+        }));
+    }
+    if jailer.daemon_group.trim().is_empty() {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.daemon_group".to_owned(),
+            reason: "must name a non-empty OS group".to_owned(),
+        }));
+    }
+    if jailer.chroot_base_dir.as_os_str().is_empty() {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.chroot_base_dir".to_owned(),
+            reason: "must be a non-empty directory path".to_owned(),
+        }));
+    }
+    if jailer.uid_range_start == 0 {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.uid_range_start".to_owned(),
+            reason: "must be >= 1 (UID 0 is forbidden for jailed VMMs)".to_owned(),
+        }));
+    }
+    if jailer.uid_range_start > jailer.uid_range_end {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.uid_range_end".to_owned(),
+            reason: format!(
+                "uid_range_end ({}) must be >= uid_range_start ({})",
+                jailer.uid_range_end, jailer.uid_range_start
+            ),
+        }));
+    }
+    if cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+        let pool_size = u64::from(jailer.uid_range_end - jailer.uid_range_start) + 1;
+        let required = u64::from(cfg.scheduler.max_sandboxes);
+        if pool_size < required {
+            return Err(ConfigError::new(ErrorKind::InvalidSetting {
+                key: "vmm.jailer.uid_range_end".to_owned(),
+                reason: format!(
+                    "UID range {}..={} provides {pool_size} UID(s), fewer than scheduler.max_sandboxes ({required})",
+                    jailer.uid_range_start, jailer.uid_range_end
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Validates that the resolved `daemon_uid` for `daemon_user` is non-zero and does not overlap
+/// `[uid_range_start..=uid_range_end]`.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] when `daemon_uid == 0` or falls inside the per-Sandbox UID pool.
+pub fn validate_jailer_daemon_uid(
+    jailer: &JailerVmmConfig,
+    daemon_uid: u32,
+) -> Result<(), ConfigError> {
+    if daemon_uid == 0 {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.daemon_user".to_owned(),
+            reason: format!(
+                "daemon_user '{}' resolved to UID 0 (must be unprivileged)",
+                jailer.daemon_user
+            ),
+        }));
+    }
+    if daemon_uid >= jailer.uid_range_start && daemon_uid <= jailer.uid_range_end {
+        return Err(ConfigError::new(ErrorKind::InvalidSetting {
+            key: "vmm.jailer.uid_range_start".to_owned(),
+            reason: format!(
+                "daemon_user '{}' UID {daemon_uid} collides with per-Sandbox UID range {}..={}",
+                jailer.daemon_user, jailer.uid_range_start, jailer.uid_range_end
+            ),
+        }));
+    }
     Ok(())
 }
 
@@ -694,6 +822,23 @@ fn apply_env_overrides(
             }
             "VMM__SHUTDOWN_DRAIN_TIMEOUT" => {
                 cfg.vmm.shutdown_drain_timeout = parse_env_duration(key, value)?;
+            }
+            "VMM__JAILER__DAEMON_USER" => cfg.vmm.jailer.daemon_user.clone_from(value),
+            "VMM__JAILER__DAEMON_GROUP" => cfg.vmm.jailer.daemon_group.clone_from(value),
+            "VMM__JAILER__UID_RANGE_START" => {
+                cfg.vmm.jailer.uid_range_start = parse_env_u32(key, value)?;
+            }
+            "VMM__JAILER__UID_RANGE_END" => {
+                cfg.vmm.jailer.uid_range_end = parse_env_u32(key, value)?;
+            }
+            "VMM__JAILER__CHROOT_BASE_DIR" => {
+                cfg.vmm.jailer.chroot_base_dir = PathBuf::from(value);
+            }
+            "VMM__JAILER__PARENT_CGROUP" => {
+                cfg.vmm.jailer.parent_cgroup = Some(value.clone());
+            }
+            "VMM__JAILER__NUMA_NODE" => {
+                cfg.vmm.jailer.numa_node = Some(parse_env_u32(key, value)?);
             }
             "LISTENERS__OPERATOR__UDS_PATH" => {
                 cfg.listeners.operator.uds_path = Some(PathBuf::from(value));
@@ -845,6 +990,26 @@ fn default_vmm_backend() -> String {
 
 fn default_isolation_mode() -> String {
     "direct".to_owned()
+}
+
+fn default_jailer_daemon_user() -> String {
+    "micro-agents".to_owned()
+}
+
+fn default_jailer_daemon_group() -> String {
+    "micro-agents".to_owned()
+}
+
+const fn default_jailer_uid_range_start() -> u32 {
+    60_000
+}
+
+const fn default_jailer_uid_range_end() -> u32 {
+    64_999
+}
+
+fn default_jailer_chroot_base_dir() -> PathBuf {
+    PathBuf::from("/srv/jailer")
 }
 
 const fn default_boot_timeout() -> Duration {

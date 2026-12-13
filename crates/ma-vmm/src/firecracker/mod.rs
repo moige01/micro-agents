@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod backend;
+pub mod broker;
 pub mod cgroup;
 pub mod isolation;
 pub mod jail;

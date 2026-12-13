@@ -90,6 +90,16 @@ impl Display for TargetPlatform {
     }
 }
 
+/// Isolation mode selectable for Linux `systemd` service generation (`micro-agents init --service`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceIsolationMode {
+    /// Rootless default (`User=micro-agents` and `NoNewPrivileges=yes`).
+    Direct,
+    /// Privilege-separated `jailer` unit starting as root to fork the Jail Broker and drop privileges.
+    Jailer,
+}
+
 /// Arguments for `micro-agents init`.
 #[derive(Debug, Clone, Args)]
 pub struct InitArgs {
@@ -99,6 +109,9 @@ pub struct InitArgs {
     /// Target platform (`linux` or `macos`; defaults to host platform).
     #[arg(long, value_enum)]
     pub platform: Option<TargetPlatform>,
+    /// Override Firecracker isolation mode when generating `runtime.toml` or `systemd` service units.
+    #[arg(long, value_enum)]
+    pub isolation_mode: Option<ServiceIsolationMode>,
     /// Path to JSON manifest describing pinned guest/VMM assets and expected SHA-256 digests.
     #[arg(long)]
     pub assets_manifest: Option<PathBuf>,
@@ -221,7 +234,11 @@ pub async fn initialize_host(
                 format!("failed creating parent directory '{}'", parent.display())
             })?;
         }
-        let starter = render_starter_runtime_toml(&runtime_dir, platform)?;
+        let starter = render_starter_runtime_toml_with_isolation(
+            &runtime_dir,
+            platform,
+            args.isolation_mode,
+        )?;
         fs::write(&runtime_toml_path, starter).with_context(|| {
             format!(
                 "failed writing starter runtime.toml at '{}'",
@@ -247,29 +264,13 @@ pub async fn initialize_host(
     };
 
     let service_files = if args.service {
-        let drain_secs = read_shutdown_drain_secs(&runtime_toml_path);
-        let out_dir = args
-            .output_service_dir
-            .clone()
-            .unwrap_or_else(|| runtime_dir.join("service"));
-        fs::create_dir_all(&out_dir).with_context(|| {
-            format!("failed creating service output dir '{}'", out_dir.display())
-        })?;
-        let binary_path = Path::new(DEFAULT_SERVICE_BINARY);
-        let (filename, content) = match platform {
-            TargetPlatform::Linux => (
-                SYSTEMD_UNIT_FILENAME,
-                render_systemd_unit(binary_path, &runtime_toml_path, &runtime_dir, drain_secs),
-            ),
-            TargetPlatform::Macos => (
-                LAUNCHD_PLIST_FILENAME,
-                render_launchd_plist(binary_path, &runtime_toml_path, &runtime_dir, drain_secs),
-            ),
-        };
-        let service_path = out_dir.join(filename);
-        fs::write(&service_path, content)
-            .with_context(|| format!("failed writing service file '{}'", service_path.display()))?;
-        vec![service_path]
+        vec![write_service_file(
+            args,
+            platform,
+            &runtime_dir,
+            &runtime_toml_path,
+            &env_vars,
+        )?]
     } else {
         Vec::new()
     };
@@ -318,18 +319,79 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("failed resolving absolute path for '{}'", path.display()))
 }
 
-fn read_shutdown_drain_secs(runtime_toml_path: &Path) -> u64 {
-    let default_secs = RuntimeConfig::default()
-        .vmm
-        .shutdown_drain_timeout
-        .as_secs();
-    let Ok(raw) = fs::read_to_string(runtime_toml_path) else {
-        return default_secs;
+fn write_service_file(
+    args: &InitArgs,
+    platform: TargetPlatform,
+    runtime_dir: &Path,
+    runtime_toml_path: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PathBuf> {
+    let loaded_cfg = read_runtime_config_for_service(runtime_toml_path, env_vars);
+    let drain_secs = loaded_cfg.vmm.shutdown_drain_timeout.as_secs();
+    let effective_isolation = args.isolation_mode.unwrap_or_else(|| {
+        if loaded_cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+            ServiceIsolationMode::Jailer
+        } else {
+            ServiceIsolationMode::Direct
+        }
+    });
+    let out_dir = args
+        .output_service_dir
+        .clone()
+        .unwrap_or_else(|| runtime_dir.join("service"));
+    fs::create_dir_all(&out_dir)
+        .with_context(|| format!("failed creating service output dir '{}'", out_dir.display()))?;
+    let binary_path = Path::new(DEFAULT_SERVICE_BINARY);
+    let (filename, content) = match platform {
+        TargetPlatform::Linux => (
+            SYSTEMD_UNIT_FILENAME,
+            match effective_isolation {
+                ServiceIsolationMode::Direct => {
+                    render_systemd_unit(binary_path, runtime_toml_path, runtime_dir, drain_secs)
+                }
+                ServiceIsolationMode::Jailer => {
+                    let cg_parent = resolve_jailer_cgroup_parent(&loaded_cfg);
+                    render_systemd_unit_for_jailer(
+                        binary_path,
+                        runtime_toml_path,
+                        runtime_dir,
+                        drain_secs,
+                        &loaded_cfg.vmm.jailer.chroot_base_dir,
+                        &cg_parent,
+                    )
+                }
+            },
+        ),
+        TargetPlatform::Macos => (
+            LAUNCHD_PLIST_FILENAME,
+            render_launchd_plist(binary_path, runtime_toml_path, runtime_dir, drain_secs),
+        ),
     };
-    let Ok(cfg) = toml::from_str::<RuntimeConfig>(&raw) else {
-        return default_secs;
+    let service_path = out_dir.join(filename);
+    fs::write(&service_path, content)
+        .with_context(|| format!("failed writing service file '{}'", service_path.display()))?;
+    Ok(service_path)
+}
+
+fn resolve_jailer_cgroup_parent(loaded_cfg: &RuntimeConfig) -> PathBuf {
+    let fc_cfg = ma_vmm::firecracker::FirecrackerConfig::from_runtime_config(loaded_cfg);
+    let jailer = match &fc_cfg.isolation {
+        ma_vmm::firecracker::IsolationMode::Jailer(j) => j.clone(),
+        ma_vmm::firecracker::IsolationMode::Direct => ma_vmm::firecracker::JailerConfig {
+            parent_cgroup: loaded_cfg.vmm.jailer.parent_cgroup.clone(),
+            ..ma_vmm::firecracker::JailerConfig::default()
+        },
     };
-    cfg.vmm.shutdown_drain_timeout.as_secs()
+    ma_vmm::firecracker::isolation::jailer_cgroup_parent_dir(&fc_cfg.firecracker_binary, &jailer)
+        .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup/firecracker"))
+}
+
+fn read_runtime_config_for_service(
+    runtime_toml_path: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> RuntimeConfig {
+    let raw = fs::read_to_string(runtime_toml_path).ok();
+    load_runtime_config(raw.as_deref(), env_vars, &ConfigOverrides::default()).unwrap_or_default()
 }
 
 struct StagedAsset {
@@ -610,6 +672,14 @@ pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {
 ///
 /// Returns an error if TOML serialization fails.
 pub fn render_starter_runtime_toml(runtime_dir: &Path, platform: TargetPlatform) -> Result<String> {
+    render_starter_runtime_toml_with_isolation(runtime_dir, platform, None)
+}
+
+fn render_starter_runtime_toml_with_isolation(
+    runtime_dir: &Path,
+    platform: TargetPlatform,
+    isolation_mode: Option<ServiceIsolationMode>,
+) -> Result<String> {
     let mut cfg = RuntimeConfig {
         runtime_dir: runtime_dir.to_path_buf(),
         ..RuntimeConfig::default()
@@ -618,6 +688,9 @@ pub fn render_starter_runtime_toml(runtime_dir: &Path, platform: TargetPlatform)
         TargetPlatform::Linux => "firecracker".to_owned(),
         TargetPlatform::Macos => "vz".to_owned(),
     };
+    if platform == TargetPlatform::Linux && isolation_mode == Some(ServiceIsolationMode::Jailer) {
+        "jailer".clone_into(&mut cfg.vmm.isolation_mode);
+    }
     let rendered =
         toml::to_string_pretty(&cfg).context("failed serializing starter runtime.toml")?;
     Ok(format!(
@@ -665,6 +738,58 @@ pub fn render_systemd_unit(
          ReadWritePaths={rt}\n\
          RuntimeDirectory=micro-agents\n\
          RuntimeDirectoryMode=0750\n\
+         TimeoutStopSec={timeout_stop_secs}s\n\
+         ExecStart={bin} --config {cfg} daemon\n\
+         ExecReload=/bin/kill -HUP $MAINPID\n\
+         Restart=on-failure\n\
+         RestartSec=5s\n\
+         \n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    )
+}
+
+/// Renders a `systemd`-confined Linux unit for `vmm.isolation_mode = "jailer"` (ADR-0011).
+///
+/// Omits `User=` and `NoNewPrivileges=yes` so `micro-agents daemon` starts privileged long enough
+/// to fork the **Jail Broker** before dropping the **Runtime** to `vmm.jailer.daemon_user`.
+#[must_use]
+pub fn render_systemd_unit_for_jailer(
+    binary_path: &Path,
+    config_path: &Path,
+    runtime_dir: &Path,
+    shutdown_drain_timeout_secs: u64,
+    chroot_base_dir: &Path,
+    jailer_cgroup_parent: &Path,
+) -> String {
+    let timeout_stop_secs = shutdown_drain_timeout_secs
+        .saturating_add(SERVICE_STOP_HEADROOM_SECS)
+        .max(MIN_SERVICE_STOP_SECS);
+    let bin = binary_path.display();
+    let cfg = config_path.display();
+    let rt = runtime_dir.display();
+    let chroot = chroot_base_dir.to_string_lossy().replace('\\', "/");
+    let cg_parent = jailer_cgroup_parent.to_string_lossy().replace('\\', "/");
+
+    format!(
+        "# Install to /etc/systemd/system/{SYSTEMD_UNIT_FILENAME}\n\
+         # Mode: vmm.isolation_mode = \"jailer\" (starts privileged to fork Jail Broker, then drops Runtime to daemon_user)\n\
+         # Ensure {chroot} exists and configure secrets.master_key_file owned 0400 by daemon_user.\n\
+         # Then run: sudo systemctl daemon-reload && sudo systemctl enable --now micro-agents.service\n\
+         [Unit]\n\
+         Description=Micro Agents V1 Runtime Daemon (Jailer Mode)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         SupplementaryGroups=kvm\n\
+         ProtectSystem=strict\n\
+         ProtectHome=yes\n\
+         PrivateTmp=yes\n\
+         ReadWritePaths={rt} -{chroot} -{cg_parent}\n\
+         CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL\n\
+         KillMode=mixed\n\
          TimeoutStopSec={timeout_stop_secs}s\n\
          ExecStart={bin} --config {cfg} daemon\n\
          ExecReload=/bin/kill -HUP $MAINPID\n\

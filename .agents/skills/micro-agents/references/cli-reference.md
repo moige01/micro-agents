@@ -26,8 +26,9 @@ Daemon requests time out with exit code `3`: connecting gives up after 5 s (loca
 
 ### Setup, Diagnostics & Validation
 
-- **`micro-agents init`** `[--service] [--platform linux|macos] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]`
+- **`micro-agents init`** `[--service] [--platform linux|macos] [--isolation-mode direct|jailer] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]`
   - Initializes `<runtime_dir>`, starter `runtime.toml`, SHA-256-verified guest/VMM assets, and optional OS service unit (`systemd` on Linux, `launchd` on macOS).
+  - For Linux `systemd` (`--service`), emits the unprivileged `User=micro-agents` + `NoNewPrivileges=yes` unit in `direct` mode (default), or a `systemd`-confined unit (`ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, scoped `ReadWritePaths` for `<runtime_dir>`, `chroot_base_dir`, and `jailer` cgroup parent, `CapabilityBoundingSet=...`, `KillMode=mixed`, omitting `User=`) when `vmm.isolation_mode = "jailer"` is configured in `runtime.toml` or passed via `--isolation-mode jailer`.
   - `<runtime_dir>` resolves like the daemon: `--runtime-dir` → `MICRO_AGENTS__RUNTIME_DIR` → `runtime_dir` of an existing `--config` file (ignored with `--force`) → default. It and the `runtime.toml` path are made absolute before being written to `runtime.toml` and service files.
   - Remote asset downloads give up after 30 s connecting or 60 s without receiving data. If any asset cannot be committed, no staged `.tmp.*` files are left in `<runtime_dir>/assets/`.
 - **`micro-agents assets init`** `[--platform linux|macos] [--search-dir <dir>]... [--firecracker <path>] [--jailer <path>] [--vmlinux <path>] [--initramfs <path>] [--vz-helper <path>] [--url-mode auto|relative|file | --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]`
@@ -38,7 +39,7 @@ Daemon requests time out with exit code `3`: connecting gives up after 5 s (loca
   - URL modes: `--url-mode auto` (default: co-located filename when in `--output`'s parent dir, otherwise `file://` URL), `--url-mode relative` (canonical name), `--url-mode file` (`file://` URL), or mutually exclusive `--base-url <url>` (`<trimmed-base-url>/<canonical-name>`).
   - Defaults: `--output ./assets.json`, `--manifest-version <cli-version>`, `--url-mode auto`. Refuses to overwrite an existing `--output` without `--force` (exit code `4`); missing required assets exit `1` without writing unless `--allow-partial` is set (still exits `1` if zero assets are found).
 - **`micro-agents doctor`** `[--platform linux|macos] [--kvm-device <path>]`
-  - Pre-flight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset SHA-256 checksums, and `runtime.toml` security guards.
+  - Pre-flight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset SHA-256 checksums, `runtime.toml` security guards, and (when `vmm.isolation_mode = "jailer"` on Linux) `jailer` binary, `daemon_user`/`daemon_group`, UID pool range, and `chroot_base_dir` checks.
   - Evaluates `runtime.toml` with the same `MICRO_AGENTS__*` environment overrides the daemon applies.
 - **`micro-agents validate`** `[dir]` `[--dev] [--export-schemas <out_dir>]`
   - Validates `triggers/`, `agents/`, `flows/` YAML manifests (default `dir`: `.`) and optional `--config runtime.toml`.
@@ -60,6 +61,7 @@ Daemon requests time out with exit code `3`: connecting gives up after 5 s (loca
 - **`micro-agents daemon`** `[--backend firecracker|vz|fake]`
   - Starts the foreground production Runtime (`SIGTERM`/`Ctrl-C` drains Sandboxes; `SIGHUP` on Unix live-reloads TLS certs and `secrets.enc`).
   - `--backend` accepts only `firecracker`, `vz`, or `fake` (other values exit `2`); without it, `[vmm].backend` from `runtime.toml` is used.
+  - Fails fast if launched as `root` with `vmm.isolation_mode = "direct"`, or unprivileged with `vmm.isolation_mode = "jailer"`. In `jailer` mode, forks the minimal **Jail Broker** before Tokio/SQLite/HTTP initialization and immediately drops the **Runtime** to `[vmm.jailer].daemon_user`.
   - Refuses to start (exit `1`) when another daemon is already listening on the local IPC socket; a stale socket left by a dead daemon is replaced. On Unix the socket's parent directory is created `0700` and only the daemon's user (or root) may connect.
 - **`micro-agents dev`** `[--manifests <dir>] [--http-bind <addr:port>] [--backend fake|firecracker|vz] [--debounce-ms <ms>] [-v|--verbose] [--log-file <path>]`
   - Local dev Runtime with manifest hot-reload, relaxed `@sha256`, and auto-authenticated loopback Web Dashboard. Requires `--manifests` to contain `agents/` and `flows/` with at least one `.yaml`/`.yml` file each (exits `2` otherwise).

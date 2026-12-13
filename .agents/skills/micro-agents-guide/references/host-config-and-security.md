@@ -10,6 +10,7 @@ Mode strings are checked at load time, after environment and CLI overrides are a
 | --- | --- |
 | `vmm.backend` | `firecracker`, `vz`, `fake` |
 | `vmm.isolation_mode` | `direct`, `jailer` (case-insensitive) |
+| `vmm.jailer.uid_range_start` / `uid_range_end` | `uid_range_start >= 1`, `uid_range_start <= uid_range_end`, range covers `scheduler.max_sandboxes` in `jailer` mode, and `daemon_user` UID is non-zero and outside the range |
 | `secrets.provider` | `encrypted_file`, `env_file` |
 | `egress.ceiling.sentinel_exfiltration_mode` | `block_and_flag`, `terminate_sandbox` (or unset) |
 | `credentials.<name>.algorithm` (`hmac_secret`) | `sha256`, `sha512` (case-insensitive) |
@@ -36,6 +37,15 @@ heartbeat_interval = "5s"               # Guest heartbeat cadence
 heartbeat_timeout = "15s"               # Silence before `heartbeat_timeout`
 teardown_grace = "5s"                   # Window between SIGTERM and SIGKILL on cancel
 shutdown_drain_timeout = "30s"          # Max drain window on daemon SIGTERM
+
+[vmm.jailer]
+daemon_user = "micro-agents"            # Unprivileged user Runtime drops to after forking Jail Broker
+daemon_group = "micro-agents"           # Unprivileged group Runtime drops to
+uid_range_start = 60000                 # Inclusive start of per-Sandbox uid=gid pool (>= 1)
+uid_range_end = 64999                   # Inclusive end of per-Sandbox uid=gid pool
+chroot_base_dir = "/srv/jailer"         # Base directory for per-Sandbox jailer chroots
+# parent_cgroup = "firecracker"         # Optional jailer --parent-cgroup
+# numa_node = 0                         # Optional jailer --numa-node
 
 [listeners.operator]
 uds_path = "<runtime_dir>/run/runtime.sock"
@@ -106,6 +116,7 @@ sentinel_exfiltration_mode = "block_and_flag"             # "block_and_flag" | "
 - `MICRO_AGENTS__RUNTIME_DIR`
 - `MICRO_AGENTS__VMM__BACKEND`, `MICRO_AGENTS__VMM__ISOLATION_MODE`
 - `MICRO_AGENTS__VMM__BOOT_TIMEOUT`, `MICRO_AGENTS__VMM__HEARTBEAT_INTERVAL`, `MICRO_AGENTS__VMM__HEARTBEAT_TIMEOUT`, `MICRO_AGENTS__VMM__TEARDOWN_GRACE`, `MICRO_AGENTS__VMM__SHUTDOWN_DRAIN_TIMEOUT`
+- `MICRO_AGENTS__VMM__JAILER__DAEMON_USER`, `MICRO_AGENTS__VMM__JAILER__DAEMON_GROUP`, `MICRO_AGENTS__VMM__JAILER__UID_RANGE_START`, `MICRO_AGENTS__VMM__JAILER__UID_RANGE_END`, `MICRO_AGENTS__VMM__JAILER__CHROOT_BASE_DIR`, `MICRO_AGENTS__VMM__JAILER__PARENT_CGROUP`, `MICRO_AGENTS__VMM__JAILER__NUMA_NODE`
 - `MICRO_AGENTS__LISTENERS__OPERATOR__UDS_PATH`, `MICRO_AGENTS__LISTENERS__OPERATOR__HTTP_BIND`, `MICRO_AGENTS__LISTENERS__OPERATOR__TRUST_PROXY_TLS`, `MICRO_AGENTS__LISTENERS__OPERATOR__TLS_CERT_FILE`, `MICRO_AGENTS__LISTENERS__OPERATOR__TLS_KEY_FILE`
 - `MICRO_AGENTS__LISTENERS__WEBHOOKS__HTTP_BIND`, `MICRO_AGENTS__LISTENERS__OBSERVABILITY__HTTP_BIND`
 - `MICRO_AGENTS__OBJECT_STORE__URL`

@@ -395,6 +395,10 @@ struct FakeDoctorEnv {
     kvm: KvmProbeResult,
     binaries: BTreeSet<String>,
     cgroup_root: Option<PathBuf>,
+    users: BTreeMap<String, u32>,
+    groups: BTreeMap<String, u32>,
+    executables: BTreeSet<PathBuf>,
+    dirs: BTreeSet<PathBuf>,
 }
 
 impl FakeDoctorEnv {
@@ -408,6 +412,10 @@ impl FakeDoctorEnv {
                 .map(ToOwned::to_owned)
                 .collect(),
             cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/micro-agents.service")),
+            users: BTreeMap::from([("micro-agents".to_owned(), 999)]),
+            groups: BTreeMap::from([("micro-agents".to_owned(), 999)]),
+            executables: BTreeSet::new(),
+            dirs: BTreeSet::from([PathBuf::from("/srv/jailer")]),
         }
     }
 }
@@ -433,6 +441,22 @@ impl DoctorEnvironment for FakeDoctorEnv {
 
     fn delegated_cgroup_root(&self) -> Option<PathBuf> {
         self.cgroup_root.clone()
+    }
+
+    fn lookup_user_uid(&self, username: &str) -> Option<u32> {
+        self.users.get(username).copied()
+    }
+
+    fn lookup_group_gid(&self, groupname: &str) -> Option<u32> {
+        self.groups.get(groupname).copied()
+    }
+
+    fn file_is_executable(&self, path: &Path) -> bool {
+        self.executables.contains(path)
+    }
+
+    fn dir_exists(&self, path: &Path) -> bool {
+        self.dirs.contains(path)
     }
 }
 
@@ -505,6 +529,10 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
         kvm: KvmProbeResult::NotFound("No such file or directory".to_owned()),
         binaries: BTreeSet::new(),
         cgroup_root: None,
+        users: BTreeMap::new(),
+        groups: BTreeMap::new(),
+        executables: BTreeSet::new(),
+        dirs: BTreeSet::new(),
     };
     let drvfs_path = PathBuf::from("/mnt/c/micro-agents");
     let broken_report = run_doctor(&wsl_broken_env, Some(&cfg_path), Some(&drvfs_path), None);
@@ -625,6 +653,10 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
         kvm: KvmProbeResult::NotApplicable("macOS uses vz".to_owned()),
         binaries: ["git"].into_iter().map(ToOwned::to_owned).collect(),
         cgroup_root: None,
+        users: BTreeMap::new(),
+        groups: BTreeMap::new(),
+        executables: BTreeSet::new(),
+        dirs: BTreeSet::new(),
     };
     let macos_report = run_doctor(&macos_env, Some(&cfg_path), None, None);
     assert!(
@@ -635,6 +667,138 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
     assert_eq!(
         macos_report.check("tools.mke2fs").unwrap().status,
         CheckStatus::Warn
+    );
+}
+
+#[tokio::test]
+async fn init_service_emits_confined_unit_for_jailer_via_flag_and_runtime_toml() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Explicit `--isolation-mode jailer`
+    let rt1 = tmp.path().join("rt1");
+    let svc1 = tmp.path().join("svc1");
+    run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt1.to_str().unwrap(),
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--isolation-mode",
+        "jailer",
+        "--output-service-dir",
+        svc1.to_str().unwrap(),
+    ])
+    .await
+    .expect("init --service --isolation-mode jailer should succeed");
+    let unit1 = fs::read_to_string(svc1.join("micro-agents.service")).unwrap();
+    assert!(
+        !unit1.contains("User="),
+        "jailer unit must omit User=:\n{unit1}"
+    );
+    assert!(
+        !unit1.contains("NoNewPrivileges="),
+        "jailer unit must omit NoNewPrivileges=yes:\n{unit1}"
+    );
+    for expected in [
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "ReadWritePaths=",
+        "/srv/jailer",
+        "/sys/fs/cgroup/firecracker",
+        "CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_KILL",
+        "KillMode=mixed",
+    ] {
+        assert!(
+            unit1.contains(expected),
+            "missing '{expected}' in:\n{unit1}"
+        );
+    }
+
+    // 2. Auto-detected from existing runtime.toml with custom chroot_base_dir and parent_cgroup
+    let rt2 = tmp.path().join("rt2");
+    let svc2 = tmp.path().join("svc2");
+    let cfg2 = tmp.path().join("custom.toml");
+    fs::write(
+        &cfg2,
+        format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nisolation_mode = \"jailer\"\n[vmm.jailer]\nchroot_base_dir = \"/var/jailer\"\nparent_cgroup = \"ma.slice\"\n",
+            rt2.display().to_string()
+        ),
+    )
+    .unwrap();
+    run_cli_with_exit([
+        "micro-agents",
+        "--config",
+        cfg2.to_str().unwrap(),
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--output-service-dir",
+        svc2.to_str().unwrap(),
+    ])
+    .await
+    .expect("init --service with jailer runtime.toml should succeed");
+    let unit2 = fs::read_to_string(svc2.join("micro-agents.service")).unwrap();
+    assert!(!unit2.contains("User="));
+    assert!(unit2.contains("/var/jailer"));
+    assert!(unit2.contains("/sys/fs/cgroup/ma.slice"));
+}
+
+#[test]
+fn doctor_validates_jailer_binary_daemon_user_uid_range_and_chroot_dir() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    fs::create_dir_all(rt.join("assets")).unwrap();
+    let jailer_bin = rt.join("assets").join("jailer");
+    fs::write(&jailer_bin, b"jailer").unwrap();
+
+    let cfg_path = rt.join("runtime.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nbackend = \"firecracker\"\nisolation_mode = \"jailer\"\n",
+            rt.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let mut env = FakeDoctorEnv::healthy_linux();
+    env.executables.insert(jailer_bin.clone());
+    let ok_report = run_doctor(&env, Some(&cfg_path), None, None);
+    assert!(ok_report.healthy, "{ok_report:?}");
+    assert_eq!(
+        ok_report.check("jailer.binary").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        ok_report.check("jailer.daemon_user").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        ok_report.check("jailer.uid_range").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert_eq!(
+        ok_report.check("jailer.chroot_base_dir").unwrap().status,
+        CheckStatus::Pass
+    );
+
+    // Missing jailer binary and missing daemon_user must fail doctor.
+    let mut bad_env = FakeDoctorEnv::healthy_linux();
+    bad_env.users.clear();
+    let bad_report = run_doctor(&bad_env, Some(&cfg_path), None, None);
+    assert!(!bad_report.healthy);
+    assert_eq!(
+        bad_report.check("jailer.binary").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(
+        bad_report.check("jailer.daemon_user").unwrap().status,
+        CheckStatus::Fail
     );
 }
 

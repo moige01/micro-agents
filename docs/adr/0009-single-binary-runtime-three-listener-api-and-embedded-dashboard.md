@@ -21,4 +21,4 @@ The **Runtime** ships as a single Rust binary (`micro-agents`) combining `micro-
 
 ## Known deviation
 
-The current `jailer` implementation requires the daemon itself to run as `root`, contradicting the rejected option above. This is a bug, not a revised decision: `jailer` mode must keep the daemon unprivileged. Tracked in #42.
+The current `jailer` implementation requires the daemon itself to run as `root`, contradicting the rejected option above. This is a bug, not a revised decision: `jailer` mode must keep the daemon unprivileged via the **Jail Broker** design in [ADR-0011](0011-privilege-separated-jail-broker.md). Tracked in #42.

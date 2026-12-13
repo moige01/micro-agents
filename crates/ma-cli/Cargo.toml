@@ -72,6 +72,9 @@ utoipa.workspace = true
 which.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 async-trait.workspace = true
 ma-proxy = { workspace = true, features = ["test-util"] }

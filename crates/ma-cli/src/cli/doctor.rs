@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use ma_core::config::{
-    ConfigOverrides, RuntimeConfig, load_runtime_config, validate_runtime_dir_not_drvfs,
+    ConfigOverrides, RuntimeConfig, load_runtime_config, validate_jailer_daemon_uid,
+    validate_runtime_dir_not_drvfs,
 };
 use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, format_kvm_error_message};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,22 @@ pub trait DoctorEnvironment: Send + Sync {
     /// daemon applies them; defaults to the process environment.
     fn config_env_vars(&self) -> BTreeMap<String, String> {
         std::env::vars().collect()
+    }
+    /// Resolves an OS user name to its numeric UID on Linux.
+    fn lookup_user_uid(&self, _username: &str) -> Option<u32> {
+        None
+    }
+    /// Resolves an OS group name to its numeric GID on Linux.
+    fn lookup_group_gid(&self, _groupname: &str) -> Option<u32> {
+        None
+    }
+    /// Returns `true` when `path` exists as an executable regular file.
+    fn file_is_executable(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+    /// Returns `true` when `path` exists as a directory.
+    fn dir_exists(&self, path: &Path) -> bool {
+        path.is_dir()
     }
 }
 
@@ -123,6 +140,42 @@ impl DoctorEnvironment for SystemDoctorEnvironment {
 
     fn delegated_cgroup_root(&self) -> Option<PathBuf> {
         ma_vmm::firecracker::cgroup::detect_delegated_cgroup_root()
+    }
+
+    fn lookup_user_uid(&self, username: &str) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::cli::privilege::lookup_user_uid(username)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = username;
+            None
+        }
+    }
+
+    fn lookup_group_gid(&self, groupname: &str) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::cli::privilege::lookup_group_gid(groupname)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = groupname;
+            None
+        }
+    }
+
+    fn file_is_executable(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            path.is_file() && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            path.is_file()
+        }
     }
 }
 
@@ -207,19 +260,28 @@ pub fn run_doctor(
     checks.push(check_mke2fs_tool(env, platform));
     checks.push(check_asset_checksums(&config.runtime_dir));
     checks.push(check_operator_http_bind(&config));
+    if platform == TargetPlatform::Linux
+        && config.vmm.backend == "firecracker"
+        && config.vmm.isolation_mode.eq_ignore_ascii_case("jailer")
+    {
+        checks.push(check_jailer_binary(env, &config.runtime_dir));
+        checks.push(check_jailer_daemon_user(env, &config));
+        checks.push(check_jailer_uid_range(&config));
+        checks.push(check_jailer_chroot_base_dir(env, &config));
+    }
 
     let has_operational_fail = checks.iter().any(|c| {
         c.status == CheckStatus::Fail
             && !matches!(
                 c.id.as_str(),
-                "runtime_config" | "runtime_dir_drvfs" | "operator_http_bind"
+                "runtime_config" | "runtime_dir_drvfs" | "operator_http_bind" | "jailer.uid_range"
             )
     });
     let has_config_fail = checks.iter().any(|c| {
         c.status == CheckStatus::Fail
             && matches!(
                 c.id.as_str(),
-                "runtime_config" | "runtime_dir_drvfs" | "operator_http_bind"
+                "runtime_config" | "runtime_dir_drvfs" | "operator_http_bind" | "jailer.uid_range"
             )
     });
 
@@ -660,6 +722,138 @@ fn check_operator_http_bind(config: &RuntimeConfig) -> DoctorCheck {
                     .to_owned(),
             ),
         },
+    }
+}
+
+fn check_jailer_binary(env: &dyn DoctorEnvironment, runtime_dir: &Path) -> DoctorCheck {
+    let jailer_path = runtime_dir.join("assets").join("jailer");
+    if env.file_is_executable(&jailer_path) {
+        DoctorCheck {
+            id: "jailer.binary".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "executable jailer binary found at '{}'",
+                jailer_path.display()
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "jailer.binary".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "executable jailer binary missing at '{}'",
+                jailer_path.display()
+            ),
+            remediation: Some(
+                "Install verified Firecracker `jailer` into `<runtime_dir>/assets/jailer` via `micro-agents assets init --jailer <path>` + `micro-agents init --assets-manifest assets.json`."
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+fn check_jailer_daemon_user(env: &dyn DoctorEnvironment, config: &RuntimeConfig) -> DoctorCheck {
+    let user = &config.vmm.jailer.daemon_user;
+    let group = &config.vmm.jailer.daemon_group;
+    let Some(uid) = env.lookup_user_uid(user) else {
+        return DoctorCheck {
+            id: "jailer.daemon_user".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!("jailer daemon_user '{user}' does not exist on this host"),
+            remediation: Some(format!(
+                "Create the unprivileged service account: `sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm {user}`."
+            )),
+        };
+    };
+    let Some(gid) = env.lookup_group_gid(group) else {
+        return DoctorCheck {
+            id: "jailer.daemon_user".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!("jailer daemon_group '{group}' does not exist on this host"),
+            remediation: Some(format!(
+                "Create the service group `{group}` or set `[vmm.jailer].daemon_group` to an existing group."
+            )),
+        };
+    };
+    if let Err(err) = validate_jailer_daemon_uid(&config.vmm.jailer, uid) {
+        return DoctorCheck {
+            id: "jailer.daemon_user".to_owned(),
+            status: CheckStatus::Fail,
+            summary: err.to_string(),
+            remediation: Some(
+                "Adjust `[vmm.jailer].uid_range_start`/`uid_range_end` so `daemon_user` UID is outside the per-Sandbox UID pool."
+                    .to_owned(),
+            ),
+        };
+    }
+    DoctorCheck {
+        id: "jailer.daemon_user".to_owned(),
+        status: CheckStatus::Pass,
+        summary: format!(
+            "jailer daemon_user '{user}' (uid={uid}) and group '{group}' (gid={gid}) exist and do not collide with UID pool"
+        ),
+        remediation: None,
+    }
+}
+
+fn check_jailer_uid_range(config: &RuntimeConfig) -> DoctorCheck {
+    let j = &config.vmm.jailer;
+    let pool_size = u64::from(j.uid_range_end.saturating_sub(j.uid_range_start)) + 1;
+    let required = u64::from(config.scheduler.max_sandboxes);
+    if j.uid_range_start == 0 || j.uid_range_start > j.uid_range_end || pool_size < required {
+        DoctorCheck {
+            id: "jailer.uid_range".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "invalid jailer UID range {}..={} for max_sandboxes={required}",
+                j.uid_range_start, j.uid_range_end
+            ),
+            remediation: Some(
+                "Set `[vmm.jailer].uid_range_start` (>= 1) and `uid_range_end` to cover at least `scheduler.max_sandboxes`."
+                    .to_owned(),
+            ),
+        }
+    } else {
+        DoctorCheck {
+            id: "jailer.uid_range".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "jailer UID pool {}..={} ({pool_size} UIDs for max_sandboxes={required})",
+                j.uid_range_start, j.uid_range_end
+            ),
+            remediation: None,
+        }
+    }
+}
+
+fn check_jailer_chroot_base_dir(
+    env: &dyn DoctorEnvironment,
+    config: &RuntimeConfig,
+) -> DoctorCheck {
+    let chroot = &config.vmm.jailer.chroot_base_dir;
+    if env.dir_exists(chroot) {
+        DoctorCheck {
+            id: "jailer.chroot_base_dir".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!("jailer chroot_base_dir '{}' exists", chroot.display()),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "jailer.chroot_base_dir".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "jailer chroot_base_dir '{}' does not exist yet",
+                chroot.display()
+            ),
+            remediation: Some(format!(
+                "Create '{}' before enabling the systemd unit (`sudo mkdir -p '{}' && sudo chmod 0755 '{}'`).",
+                chroot.display(),
+                chroot.display(),
+                chroot.display()
+            )),
+        }
     }
 }
 

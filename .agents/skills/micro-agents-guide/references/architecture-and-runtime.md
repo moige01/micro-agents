@@ -58,6 +58,7 @@ Always use these canonical terms (avoid colloquial synonyms in parentheses):
 | **Sentinel Token** | Opaque per-**Invocation** placeholder (`ma_sec_*`) injected in place of a real **Secret** for host-locked substitution and exfiltration detection. | — | dummy key, fake token |
 | **Diagnostic Bundle** | Bounded failure record captured on abnormal **Invocation** exit (failure class/code, OOM peak, VMM console tail, redacted logs, proxy denials, `PhaseTimings`). | — | crash dump, debug archive |
 | **Workspace** | Isolated read-only or ephemeral copy-on-write snapshot of a git repo or local path mounted at `/workspace`. | — | repo mount, checkout dir |
+| **Jail Broker** | Minimal privileged host helper forked at startup when `jailer` isolation is enabled, owning chroot setup, jailed VMM execution, and teardown while the **Runtime** stays unprivileged. | — | root daemon, setuid helper, privileged monitor |
 | **Alert** | Operational or security alert persisted by the **Runtime**. | `alt_<ULID>` | — |
 | **Dead Letter** | Authenticated **Trigger** payload that failed validation/normalization and landed in the DLQ. | `dlq_<ULID>` | — |
 | **BundleDigest** | Deterministic SHA-256 digest of a complete manifest bundle. | `sha256:<64hex>` | — |
@@ -132,13 +133,12 @@ Both real backends create the sparse `ext4` scratch disk with `mke2fs` (e2fsprog
 
 ### Firecracker `jailer` Mode (`isolation_mode = "jailer"`)
 
-`jailer` chroots Firecracker into `/srv/jailer/firecracker/<id>/root` (`<id>` is the Sandbox ID with `_` replaced by `-`) and drops it to uid/gid `1000` before `exec`. The Runtime daemon must run as root in this mode. Before launch the daemon prepares the chroot:
+`jailer` chroots Firecracker into `<chroot_base_dir>/firecracker/<id>/root` (`<id>` is the Sandbox ID with `_` replaced by `-`) and drops it to a distinct per-**Sandbox** numeric `uid = gid` from `[vmm.jailer]` (`60000..=64999` by default, never `0` or `daemon_user` UID). The **Runtime** itself stays completely unprivileged via an in-binary **Jail Broker**:
 
-- Kernel, initramfs, OCI rootfs and Workspace image are hard-linked into the jail (`/vmlinux`, `/initramfs`, `/rootfs.ext4`, `/workspace.ext4`) when world-readable, otherwise copied with owner `1000:1000` mode `0400`. Shared images are never re-owned.
-- The scratch disk is created inside the jail (`/scratch.ext4`, `0600`, owned by the jailed uid).
-- The 5 vsock listeners are bound in the jail's `run/` directory (`/run/vsock.sock_<port>`, `0600`, owned by the jailed uid); the boot plan uses only in-jail paths.
-
-The kernel clears `PR_SET_PDEATHSIG` when `jailer` changes credentials, so each jailed Firecracker also gets a parent-death watchdog: a small forked process holding a pidfd for the VMM and the read end of a pipe whose write end only the daemon holds. When the daemon exits for any reason (including `SIGKILL`), the watchdog `SIGKILL`s the VMM. It requires Linux `5.3+` (`pidfd_open`). `destroy` removes the jail directory and the `jailer` cgroup (`/sys/fs/cgroup/firecracker/<id>`); `reap_orphans` kills and removes stale `sbx-*` `jailer` `cgroup v2` directories (`cgroup.kill = 1` with `SIGKILL` fallback) before removing `sbx-*` jail directories left by a crashed daemon.
+- **Early synchronous fork & immediate drop**: `micro-agents daemon` starts as `root` (under the `systemd`-confined unit emitted by `micro-agents init --service --isolation-mode jailer`) only long enough to fork the **Jail Broker** over a private `socketpair` before Tokio, SQLite, network listeners, or untrusted parsers initialize, then immediately drops the **Runtime** to `vmm.jailer.daemon_user:daemon_group` (default `micro-agents`), clears all Linux capabilities, and sets `PR_SET_NO_NEW_PRIVS`. Starting `daemon` as `root` in `direct` mode, or unprivileged in `jailer` mode, fails fast.
+- **Zero-parser broker & `SCM_RIGHTS` FD passing**: the **Jail Broker** runs no network listeners, no external parsers, and no child tools (`git`, `mke2fs`, OCI unpackers). It validates canonical `SandboxId` syntax on every RPC, pins host source directories (`assets/`, `images/`, `workspaces/`, `sandboxes/`) at startup with `O_NOFOLLOW` regular-file checks when staging read-only inputs (`/vmlinux`, `/initramfs`, `/rootfs.ext4`, `/workspace.ext4`), and keeps `<chroot_root>` `0700` inaccessible to the **Runtime** and sibling **Sandboxes**.
+- **Unprivileged disk/log creation & pre-bound sockets**: `mke2fs` formats `scratch.ext4` and the **Runtime** creates `console.log` unprivileged, passing open descriptors to the **Jail Broker**; the broker returns pre-bound `vsock` listener FDs (`/run/vsock.sock_<port>`) and Firecracker API `UnixStream` connections via `SCM_RIGHTS`.
+- **Lifetime binding & orphan reaping**: `socketpair` EOF when the **Runtime** exits or crashes causes the **Jail Broker** to immediately `SIGKILL` all live jailed VMMs it spawned, remove their jails and `jailer` cgroups, release their UIDs, and exit (superseding the per-VMM `pidfd_open` watchdog for `jailer` mode). `destroy` and `reap_orphans` confine cleanup strictly to `<chroot_base>/<exec>/sbx-*` and `<cgroup_v2_mount>/<parent>/sbx-*` excluding live broker-tracked **Sandboxes**.
 
 Every Firecracker API request (connect, each boot-plan `PUT`, `SendCtrlAltDel` on stop) is bounded by `5s`.
 

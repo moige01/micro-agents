@@ -83,3 +83,7 @@ _Avoid_: Crash dump, error log, debug archive
 **Workspace**:
 An isolated, read-only or ephemeral copy-on-write snapshot of a repository or local directory provisioned into a **Sandbox** for an **Invocation** under a **Flow**'s trusted binding.
 _Avoid_: Repo mount, checkout dir, volume
+
+**Jail Broker**:
+A minimal privileged host helper spawned at startup when hardened **Sandbox** isolation is enabled, owning chroot setup, jailed VMM execution, and teardown while the **Runtime** remains unprivileged.
+_Avoid_: Root daemon, setuid helper, privileged monitor

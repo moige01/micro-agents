@@ -57,18 +57,19 @@ fn builds_direct_and_jailer_launch_specs_for_pinned_firecracker_v1_10_1_without_
     let jailer_cfg = JailerConfig {
         jailer_binary: PathBuf::from("/usr/bin/jailer"),
         chroot_base_dir: PathBuf::from("/srv/jailer"),
-        uid: 1001,
-        gid: 1001,
+        uid_range_start: 60_000,
+        uid_range_end: 60_999,
         numa_node: Some(0),
         parent_cgroup: Some("micro-agents".to_owned()),
         cgroup_version: 2,
         ..JailerConfig::default()
     };
-    let jailed = build_jailer_launch_spec(fc_bin, &sbx, &jailer_cfg).unwrap();
+    let jailed = build_jailer_launch_spec(fc_bin, &sbx, &jailer_cfg, 60_001, 60_001).unwrap();
     assert_eq!(jailed.program, Path::new("/usr/bin/jailer"));
     assert!(jailed.args.windows(2).any(|w| w == ["--id", &jailer_id]));
-    assert!(jailed.args.windows(2).any(|w| w == ["--uid", "1001"]));
-    assert!(jailed.args.windows(2).any(|w| w == ["--gid", "1001"]));
+    assert!(jailed.args.windows(2).any(|w| w == ["--uid", "60001"]));
+    assert!(jailed.args.windows(2).any(|w| w == ["--gid", "60001"]));
+    build_jailer_launch_spec(fc_bin, &sbx, &jailer_cfg, 0, 60_001).unwrap_err();
     assert!(
         jailed
             .args

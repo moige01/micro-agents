@@ -354,6 +354,7 @@ pub struct CgroupResourceProbe {
     system: SystemResourceProbe,
     runtime_dir: PathBuf,
     cgroup_root: Option<PathBuf>,
+    jailer_cgroup_parent: Option<PathBuf>,
 }
 
 impl CgroupResourceProbe {
@@ -366,7 +367,15 @@ impl CgroupResourceProbe {
             system,
             runtime_dir,
             cgroup_root,
+            jailer_cgroup_parent: None,
         }
+    }
+
+    /// Attaches a `jailer` `cgroup v2` parent directory for reading jailed Sandbox metrics.
+    #[must_use]
+    pub fn with_jailer_cgroup_parent(mut self, parent: Option<PathBuf>) -> Self {
+        self.jailer_cgroup_parent = parent;
+        self
     }
 
     /// Auto-detects the current process's delegated `cgroup v2` root on Linux (returns `None` elsewhere).
@@ -402,6 +411,14 @@ impl ResourceProbe for CgroupResourceProbe {
 
         if let Some(root) = &self.cgroup_root {
             let leaf = CgroupLeaf::from_existing(root.join(cgroup_leaf_name(id)), id.clone());
+            if let Some(snap) = leaf.read_snapshot(scratch_bytes) {
+                return Some(snap);
+            }
+        }
+        if let Some(jailer_parent) = &self.jailer_cgroup_parent
+            && let Ok(jailer_id) = crate::firecracker::isolation::sanitize_jailer_id(id)
+        {
+            let leaf = CgroupLeaf::from_existing(jailer_parent.join(jailer_id), id.clone());
             if let Some(snap) = leaf.read_snapshot(scratch_bytes) {
                 return Some(snap);
             }

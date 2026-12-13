@@ -17,7 +17,7 @@ use ma_proto::{
 use ma_vmm::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
 use ma_vmm::firecracker::backend::{FirecrackerBackend, FirecrackerConfig};
 use ma_vmm::firecracker::cgroup::{DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root};
-use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, IsolationMode, JailerConfig};
+use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, IsolationMode};
 use sha2::{Digest, Sha256};
 
 /// Builds the backend config from the KVM test environment.
@@ -593,18 +593,55 @@ async fn real_firecracker_boots_two_sandboxes_sharing_one_ro_workspace() {
     child.destroy().await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires Linux/WSL 2 with /dev/kvm, delegated cgroup v2, and the jailer binary (MICRO_AGENTS_KVM_TESTS=1)"]
 async fn real_firecracker_jailer_boots_and_leaves_no_orphan_vmm_after_destroy() {
+    use std::sync::Arc;
+
+    use ma_vmm::firecracker::isolation::JailerConfig;
+
+    use ma_vmm::firecracker::broker::{
+        BrokerConfig, JailBrokerServer, SocketJailBrokerClient, create_unix_socketpair,
+        run_broker_loop,
+    };
+
     let (config, rootfs, _) = kvm_test_config(IsolationMode::Jailer(JailerConfig::default()));
     let tmp = tempfile::tempdir().unwrap();
-    let backend = FirecrackerBackend::new(config);
+    let mut allowed = vec![config.images_dir.clone(), tmp.path().to_path_buf()];
+    if let Some(parent) = PathBuf::from(&rootfs).parent() {
+        allowed.push(parent.to_path_buf());
+    }
+    let assets_dir = config.images_dir.clone();
+    let broker_cfg = BrokerConfig {
+        firecracker_binary: config.firecracker_binary.clone(),
+        jailer_binary: assets_dir.join("jailer"),
+        chroot_base_dir: PathBuf::from("/srv/jailer"),
+        cgroup_v2_mount: PathBuf::from("/sys/fs/cgroup"),
+        parent_cgroup: None,
+        cgroup_version: 2,
+        numa_node: None,
+        uid_range_start: 60_000,
+        uid_range_end: 64_999,
+        daemon_uid: 999,
+        api_socket_timeout: config.api_socket_timeout,
+        allowed_source_dirs: allowed,
+    };
+
+    let (client_fd, broker_fd) = create_unix_socketpair().unwrap();
+    let broker_thread = std::thread::spawn(move || {
+        let mut server = JailBrokerServer::new(broker_cfg).expect("broker init");
+        run_broker_loop(&mut server, broker_fd);
+    });
+    let broker_client = Arc::new(SocketJailBrokerClient::from_fd(client_fd));
+    let backend = FirecrackerBackend::with_jail_broker(config, broker_client);
+
     let spec = SandboxSpec {
         sandbox_id: SandboxId::new(),
         invocation_id: InvocationId::new(),
         agent_name: "kvm-jailer".to_owned(),
         agent_version: "1.0.0".to_owned(),
-        image: rootfs,
+        image: rootfs.clone(),
         vcpus: 1,
         memory_mib: 128,
         scratch_disk_mib: 128,
@@ -623,9 +660,44 @@ async fn real_firecracker_jailer_boots_and_leaves_no_orphan_vmm_after_destroy() 
         "an idle 128 MiB sandbox must not be OOM-killed"
     );
     handle.destroy().await.unwrap();
+    drop(handle);
     assert!(
         !PathBuf::from(format!("/proc/{pid}")).exists(),
         "jailed VMM process {pid} must not outlive destroy()"
+    );
+
+    // Spawn a second jailed VMM and drop the backend/broker client while the guest is still
+    // running (keeping `ctrl2` open) to verify socketpair EOF kills the live VMM.
+    let spec2 = SandboxSpec {
+        sandbox_id: SandboxId::new(),
+        invocation_id: InvocationId::new(),
+        agent_name: "kvm-jailer-eof".to_owned(),
+        agent_version: "1.0.0".to_owned(),
+        image: rootfs,
+        vcpus: 1,
+        memory_mib: 128,
+        scratch_disk_mib: 128,
+        workspace_block_path: None,
+        workspace_mode: WorkspaceMode::None,
+        egress_enabled: false,
+        sandbox_dir: tmp.path().join("sbx_jailer_eof"),
+    };
+    let handle2 = backend.spawn(spec2).await.expect("second jailer spawn");
+    let pid2 = handle2.pid().expect("second jailed VMM pid");
+    let ctrl2 = expect_ready(handle2.as_ref()).await;
+    assert!(
+        PathBuf::from(format!("/proc/{pid2}")).exists(),
+        "second jailed VMM {pid2} should be running before socketpair EOF"
+    );
+
+    drop(handle2);
+    drop(backend);
+    broker_thread.join().unwrap();
+    drop(ctrl2);
+
+    assert!(
+        !PathBuf::from(format!("/proc/{pid2}")).exists(),
+        "jailed VMM process {pid2} must be killed when broker socketpair hits EOF"
     );
 }
 

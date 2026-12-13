@@ -11,6 +11,7 @@ pub mod dlq;
 pub mod doctor;
 pub mod init;
 pub mod logs;
+pub mod privilege;
 pub mod runs;
 pub mod secrets;
 pub mod triggers;
@@ -28,6 +29,8 @@ use http::Method;
 use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
 
 use crate::cli::context::{CliError, OperatorClient, OutputStyle};
+pub use privilege::{BrokerSession, prepare_daemon_privileges_before_tokio};
+
 use crate::server::status::StatusResponse;
 
 /// Single-binary `micro-agents` Runtime CLI and Operator daemon.
@@ -162,6 +165,24 @@ where
     T: Into<OsString> + Clone,
     W: Write + Send,
 {
+    run_cli_with_output_and_broker(args, out, BrokerSession::default()).await
+}
+
+/// Like [`run_cli_with_output`], forwarding an early-forked [`BrokerSession`] to `daemon`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with the same semantic exit codes as [`run_cli_with_exit`].
+pub async fn run_cli_with_output_and_broker<I, T, W>(
+    args: I,
+    out: &mut W,
+    broker_session: BrokerSession,
+) -> std::result::Result<String, CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W: Write + Send,
+{
     let cli = match Cli::try_parse_from(args) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -202,7 +223,7 @@ where
         Command::Bundles(b_args) => bundles::execute_bundles(b_args, &config, cli.json)
             .await
             .map_err(CliError::from),
-        Command::Daemon(d_args) => daemon::execute(d_args, config)
+        Command::Daemon(d_args) => daemon::execute_with_session(d_args, config, broker_session)
             .await
             .map_err(CliError::from),
         Command::Dev(d_args) => {
