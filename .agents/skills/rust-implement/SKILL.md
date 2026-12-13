@@ -15,3 +15,5 @@ Run typechecking regularly, single test files regularly, and the full test suite
 Commit your work to the current branch, then call the Skill tool with "rust-code-review" to review the work. Commit any fixes on top.
 
 Then call the Skill tool with "check-spec" against the ticket and its spec, using the commit before your work as the fixed point. Commit any fixes on top.
+
+Once all work and fixes are committed, call the Skill tool with "bump-version".
