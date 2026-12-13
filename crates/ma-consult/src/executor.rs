@@ -245,8 +245,10 @@ impl SandboxCalleeExecutor {
         }
     }
 
-    /// Attaches the owning [`ConsultationRouter`] as a non-owning weak handle so callee
-    /// Sandboxes can serve nested Port `5003` Consultations without creating an `Arc` cycle.
+    /// Attaches the owning [`ConsultationRouter`] as a non-owning weak handle.
+    ///
+    /// Callee Sandboxes use this link to serve nested Port `5003` Consultations without creating
+    /// an `Arc` reference cycle.
     pub fn attach_router(&self, router: &ConsultationRouter) {
         let _ = self.router.set(router.downgrade());
     }
@@ -467,28 +469,13 @@ impl SandboxCalleeExecutor {
             })
         });
         let consult_task = self.attached_router().map(|router| {
-            // Only callees with authorized nested targets can launch children, so avoid holding an
-            // extra WorkspaceLease reference when `nested_policy` is empty.
-            let (ctx_lease, ctx_block_path) = if req.nested_policy.is_empty() {
-                (None, None)
-            } else {
-                (workspace_lease, workspace_block_path)
-            };
-            let caller_ctx = CallerContext {
-                flow_run_id: req.flow_run_id.clone(),
-                invocation_id: req.invocation_id.clone(),
+            let caller_ctx = build_callee_caller_context(
+                req,
                 attempt,
-                agent_name: req.target.callee.name.clone(),
-                call_chain: req.call_chain.clone(),
-                depth: req.depth,
-                deadline: deadline.into_std(),
-                workspace_lease: ctx_lease,
-                workspace_block_path: ctx_block_path,
-                policy: req.nested_policy.clone(),
-                bundle: Arc::clone(&req.bundle),
-                flow: Arc::clone(&req.flow),
-                parent_cancel: req.cancel.clone(),
-            };
+                deadline,
+                workspace_lease,
+                workspace_block_path,
+            );
             let h = Arc::clone(&handle);
             let stop = port_stop.clone();
             tokio::spawn(async move {
@@ -1324,6 +1311,37 @@ enum AttemptOutcome {
         failure_code: FailureCode,
     },
     Cancelled,
+}
+
+fn build_callee_caller_context(
+    req: &CalleeLaunchRequest,
+    attempt: u32,
+    deadline: tokio::time::Instant,
+    workspace_lease: Option<WorkspaceLease>,
+    workspace_block_path: Option<PathBuf>,
+) -> CallerContext {
+    // Only callees with authorized nested targets can launch children, so avoid holding an extra
+    // WorkspaceLease reference when `nested_policy` is empty.
+    let (ctx_lease, ctx_block_path) = if req.nested_policy.is_empty() {
+        (None, None)
+    } else {
+        (workspace_lease, workspace_block_path)
+    };
+    CallerContext {
+        flow_run_id: req.flow_run_id.clone(),
+        invocation_id: req.invocation_id.clone(),
+        attempt,
+        agent_name: req.target.callee.name.clone(),
+        call_chain: req.call_chain.clone(),
+        depth: req.depth,
+        deadline: deadline.into_std(),
+        workspace_lease: ctx_lease,
+        workspace_block_path: ctx_block_path,
+        policy: req.nested_policy.clone(),
+        bundle: Arc::clone(&req.bundle),
+        flow: Arc::clone(&req.flow),
+        parent_cancel: req.cancel.clone(),
+    }
 }
 
 fn initial_running_record(
