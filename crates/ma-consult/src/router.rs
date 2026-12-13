@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -191,6 +191,15 @@ struct RouterInner {
     per_flow_run: DashMap<FlowRunId, Arc<Mutex<FlowRunConsultState>>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WeakRouter(Weak<RouterInner>);
+
+impl WeakRouter {
+    pub(crate) fn upgrade(&self) -> Option<ConsultationRouter> {
+        self.0.upgrade().map(|inner| ConsultationRouter { inner })
+    }
+}
+
 /// Host Port `5003` Consultation Router handling concurrent Guest-to-Host CBOR streams.
 #[derive(Clone)]
 pub struct ConsultationRouter {
@@ -223,6 +232,10 @@ impl ConsultationRouter {
                 per_flow_run: DashMap::new(),
             }),
         }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakRouter {
+        WeakRouter(Arc::downgrade(&self.inner))
     }
 
     /// Accepts Port `5003` streams from `handle` for `caller` until `stop_accept` is cancelled
@@ -1204,6 +1217,8 @@ fn build_launch_request(
         workspace_lease,
         workspace_block_path,
         nested_policy,
+        bundle: Arc::clone(&caller.bundle),
+        flow: Arc::clone(&caller.flow),
         cancel,
     }
 }

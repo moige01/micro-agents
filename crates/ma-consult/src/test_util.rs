@@ -28,7 +28,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use crate::executor::{SandboxCalleeExecutor, SandboxCalleeExecutorConfig};
+use crate::executor::{CalleeExecutor, SandboxCalleeExecutor, SandboxCalleeExecutorConfig};
 use crate::policy::EffectiveConsultationPolicy;
 use crate::router::{CallerContext, ConsultationRouter};
 
@@ -81,7 +81,13 @@ impl TestStores {
             Arc::clone(&self.objects),
             config,
         ));
-        ConsultationRouter::new(Arc::clone(&self.state), Arc::clone(&self.objects), executor)
+        let router = ConsultationRouter::new(
+            Arc::clone(&self.state),
+            Arc::clone(&self.objects),
+            Arc::clone(&executor) as Arc<dyn CalleeExecutor>,
+        );
+        executor.attach_router(&router);
+        router
     }
 }
 

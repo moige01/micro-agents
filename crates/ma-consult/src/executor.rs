@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -16,7 +16,9 @@ use ma_core::domain::{
     scrub_sentinel_tokens, scrub_sentinel_tokens_in_json,
 };
 use ma_core::ids::{ArtifactId, FlowRunId, InvocationId, ObjectKey, SandboxId};
-use ma_core::manifest::{AgentManifest, CliProfile, InheritWorkspace, OutputMode};
+use ma_core::manifest::{
+    AgentManifest, CliProfile, FlowManifest, InheritWorkspace, ManifestBundle, OutputMode,
+};
 use ma_core::traits::{
     AsyncStream, AuditStore, MetricSample, ObjectStore, SandboxBackend, SandboxHandle, SandboxSpec,
     SecretProvider, StateStore,
@@ -48,6 +50,7 @@ use tracing::warn;
 
 use crate::mcp_config::build_mcp_runtime_config;
 use crate::policy::{AuthorizedTarget, ConsultMode, EffectiveConsultationPolicy};
+use crate::router::{CallerContext, ConsultationRouter, WeakRouter};
 
 /// Guest UID the callee CLI runs as: the unprivileged `agent` user baked into agent images.
 const AGENT_UID: u32 = 1000;
@@ -98,11 +101,12 @@ pub struct CalleeLaunchRequest {
     pub workspace_lease: Option<WorkspaceLease>,
     /// Optional raw host RO Workspace block path when no [`WorkspaceLease`] is attached.
     pub workspace_block_path: Option<PathBuf>,
-    /// Effective nested Consultation policy computed for this callee.
-    ///
-    /// [`SandboxCalleeExecutor`] serves no Port `5003` listener for callee sandboxes, so it stages
-    /// no consult tooling and ignores this policy.
+    /// Effective nested Consultation policy computed for this callee and enforced on Port `5003`.
     pub nested_policy: EffectiveConsultationPolicy,
+    /// Active immutable manifest bundle pinned by the owning Flow Run.
+    pub bundle: Arc<ManifestBundle>,
+    /// Active Flow manifest pinned by the owning Flow Run.
+    pub flow: Arc<FlowManifest>,
     /// Cancellation token triggered by stream EOF, explicit `Cancel`, or parent retry/cancel.
     pub cancel: CancellationToken,
 }
@@ -206,6 +210,7 @@ pub struct SandboxCalleeExecutor {
     config: SandboxCalleeExecutorConfig,
     egress_runtime: Option<CalleeEgressRuntime>,
     observability: Option<ObservabilityService>,
+    router: OnceLock<WeakRouter>,
 }
 
 impl Debug for SandboxCalleeExecutor {
@@ -215,6 +220,7 @@ impl Debug for SandboxCalleeExecutor {
             .field("config", &self.config)
             .field("has_egress_runtime", &self.egress_runtime.is_some())
             .field("has_observability", &self.observability.is_some())
+            .field("has_router", &self.attached_router().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -235,7 +241,18 @@ impl SandboxCalleeExecutor {
             config,
             egress_runtime: None,
             observability: None,
+            router: OnceLock::new(),
         }
+    }
+
+    /// Attaches the owning [`ConsultationRouter`] as a non-owning weak handle so callee
+    /// Sandboxes can serve nested Port `5003` Consultations without creating an `Arc` cycle.
+    pub fn attach_router(&self, router: &ConsultationRouter) {
+        let _ = self.router.set(router.downgrade());
+    }
+
+    fn attached_router(&self) -> Option<ConsultationRouter> {
+        self.router.get().and_then(WeakRouter::upgrade)
     }
 
     /// Attaches host Credential Proxy runtime dependencies so callees with bound Credential
@@ -286,13 +303,15 @@ impl SandboxCalleeExecutor {
             };
         }
 
-        let workspace_block_path = match req.target.inherit_workspace {
-            InheritWorkspace::ReadOnlyBase => req
-                .workspace_lease
-                .as_ref()
-                .map(|lease| lease.image_path().to_path_buf())
-                .or_else(|| req.workspace_block_path.clone()),
-            InheritWorkspace::None => None,
+        let (workspace_lease, workspace_block_path) = match req.target.inherit_workspace {
+            InheritWorkspace::ReadOnlyBase => (
+                req.workspace_lease.clone(),
+                req.workspace_lease
+                    .as_ref()
+                    .map(|lease| lease.image_path().to_path_buf())
+                    .or_else(|| req.workspace_block_path.clone()),
+            ),
+            InheritWorkspace::None => (None, None),
         };
         let workspace_mode = if workspace_block_path.is_some() {
             WorkspaceMode::ReadOnly
@@ -399,7 +418,7 @@ impl SandboxCalleeExecutor {
             vcpus: req.target.callee.resources.vcpus,
             memory_mib: req.target.callee.resources.memory_mib,
             scratch_disk_mib: req.target.callee.resources.scratch_disk_mib,
-            workspace_block_path,
+            workspace_block_path: workspace_block_path.clone(),
             workspace_mode,
             egress_enabled,
             sandbox_dir: sandbox_dir.clone(),
@@ -447,6 +466,35 @@ impl SandboxCalleeExecutor {
                 }
             })
         });
+        let consult_task = self.attached_router().map(|router| {
+            // Only callees with authorized nested targets can launch children, so avoid holding an
+            // extra WorkspaceLease reference when `nested_policy` is empty.
+            let (ctx_lease, ctx_block_path) = if req.nested_policy.is_empty() {
+                (None, None)
+            } else {
+                (workspace_lease, workspace_block_path)
+            };
+            let caller_ctx = CallerContext {
+                flow_run_id: req.flow_run_id.clone(),
+                invocation_id: req.invocation_id.clone(),
+                attempt,
+                agent_name: req.target.callee.name.clone(),
+                call_chain: req.call_chain.clone(),
+                depth: req.depth,
+                deadline: deadline.into_std(),
+                workspace_lease: ctx_lease,
+                workspace_block_path: ctx_block_path,
+                policy: req.nested_policy.clone(),
+                bundle: Arc::clone(&req.bundle),
+                flow: Arc::clone(&req.flow),
+                parent_cancel: req.cancel.clone(),
+            };
+            let h = Arc::clone(&handle);
+            let stop = port_stop.clone();
+            tokio::spawn(async move {
+                router.accept_loop(h, caller_ctx, stop).await;
+            })
+        });
 
         let outcome = self
             .drive_sandbox(
@@ -466,6 +514,9 @@ impl SandboxCalleeExecutor {
 
         port_stop.cancel();
         if let Some(task) = proxy_task {
+            let _ = task.await;
+        }
+        if let Some(task) = consult_task {
             let _ = task.await;
         }
         if let Some(proxy) = &proxy_opt
@@ -630,11 +681,8 @@ impl SandboxCalleeExecutor {
             GuestWait::Cancelled => return mark_cancelled(inv),
         }
 
-        // No Port 5003 listener serves callee sandboxes, so callees get no consult tooling.
-        let callee_policy = EffectiveConsultationPolicy::empty();
-
         // 3. Stage (/run/input.json, /run/prompt.md, /run/inputs/*, /run/runtime/*)
-        let staged_files = build_staged_files(req, rendered_prompt, &callee_policy);
+        let staged_files = build_staged_files(req, rendered_prompt, &req.nested_policy);
         let stage_manifest = StageManifest {
             files: staged_files
                 .iter()
@@ -732,7 +780,7 @@ impl SandboxCalleeExecutor {
 
         // 4. Exec + Port 5004 log capture
         let (command, args, mut env, workdir) =
-            build_callee_command(&req.target.callee, &callee_policy);
+            build_callee_command(&req.target.callee, &req.nested_policy);
         env.extend(sentinel_env);
         let exec_start = Instant::now();
         if let Err(err) = write_frame_limited_async(
@@ -1225,6 +1273,15 @@ impl CalleeExecutor for SandboxCalleeExecutor {
                     failure_class,
                     failure_code,
                 } => {
+                    if let Some(router) = self.attached_router() {
+                        let _ = router
+                            .cancel_async_for_parent_attempt(
+                                &req.flow_run_id,
+                                &req.invocation_id,
+                                attempt,
+                            )
+                            .await;
+                    }
                     let time_left = tokio::time::Instant::now() < deadline;
                     if time_left
                         && infra_fault

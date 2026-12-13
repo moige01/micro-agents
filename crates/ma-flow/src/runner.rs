@@ -12,7 +12,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use ma_connectors::{ActionDispatchOutcome, ActionDispatchSpec, ActionExecutor};
 use ma_consult::executor::{
-    CalleeEgressRuntime, SandboxCalleeExecutor, SandboxCalleeExecutorConfig,
+    CalleeEgressRuntime, CalleeExecutor, SandboxCalleeExecutor, SandboxCalleeExecutorConfig,
 };
 use ma_consult::mcp_config::build_mcp_runtime_config;
 use ma_consult::policy::EffectiveConsultationPolicy;
@@ -638,11 +638,14 @@ impl FlowRunner {
         if let Some(ref obs) = self.observability {
             executor = executor.with_observability(obs.clone());
         }
-        ConsultationRouter::new(
+        let executor = Arc::new(executor);
+        let router = ConsultationRouter::new(
             Arc::clone(&self.state),
             Arc::clone(&self.objects),
-            Arc::new(executor),
-        )
+            Arc::clone(&executor) as Arc<dyn CalleeExecutor>,
+        );
+        executor.attach_router(&router);
+        router
     }
 
     /// Executes a single-step Flow pinned to `bundle_digest` end to end.

@@ -224,7 +224,7 @@ async fn duplicate_harvested_paths_are_rejected() {
 }
 
 #[tokio::test]
-async fn callees_get_no_consult_tooling_because_no_port_5003_listener_serves_them() {
+async fn callees_with_nested_policy_receive_mcp_config_and_cli_wiring() {
     let harness = Harness::new(Options {
         sheriff_consults_itself: true,
         ..Options::new(FakeGuestScenario {
@@ -242,7 +242,10 @@ async fn callees_get_no_consult_tooling_because_no_port_5003_listener_serves_the
     );
     let spec = &harness.fake.recorded_specs()[0];
     let staged = harness.fake.staged_files_for(&spec.sandbox_id).unwrap();
-    assert!(!staged.contains_key("runtime/mcp-config.json"));
+    assert!(
+        staged.contains_key("runtime/mcp-config.json"),
+        "depth-1 callee with authorized nested targets must receive /run/runtime/mcp-config.json"
+    );
 }
 
 #[tokio::test]
@@ -317,4 +320,49 @@ async fn retries_share_the_consultation_deadline() {
         "a retry must not start once the consultation deadline has passed"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn router_and_executor_drop_without_arc_cycle_leak() {
+    use crate::executor::{CalleeExecutor, SandboxCalleeExecutor};
+
+    let stores = temp_stores();
+    let (flow_run_id, parent_id) = seed_parent_invocation(stores.state.as_ref()).await;
+    let fake = Arc::new(FakeSandboxBackend::new(FakeGuestScenario {
+        output_json: Some(valid_output()),
+        ..FakeGuestScenario::default()
+    }));
+    let config = SandboxCalleeExecutorConfig::new(stores.dir.path().join("sandboxes"));
+    let executor = Arc::new(SandboxCalleeExecutor::new(
+        fake,
+        Arc::clone(&stores.state),
+        Arc::clone(&stores.objects),
+        config,
+    ));
+    let exec_weak = Arc::downgrade(&executor);
+
+    let router = ConsultationRouter::new(
+        Arc::clone(&stores.state),
+        Arc::clone(&stores.objects),
+        Arc::clone(&executor) as Arc<dyn CalleeExecutor>,
+    );
+    executor.attach_router(&router);
+    drop(executor);
+    assert_eq!(exec_weak.strong_count(), 1);
+
+    let flow = pr_review_flow(
+        [("sheriff".to_owned(), binding("sheriff@^1.0", &["sync"]))].into(),
+        &["sheriff"],
+    );
+    let resolved = ResolvedFlow::new(vec![reviewer_agent(&["sync"]), sheriff(false)], flow);
+    let caller = resolved.caller(flow_run_id, parent_id);
+    let resp = crate::test_util::rpc(&router, caller, &invoke("sheriff", 0, None)).await;
+    assert!(matches!(resp, ConsultResponse::SyncResult { .. }));
+
+    drop(router);
+    assert_eq!(
+        exec_weak.strong_count(),
+        0,
+        "dropping ConsultationRouter must also drop SandboxCalleeExecutor with no Arc cycle"
+    );
 }

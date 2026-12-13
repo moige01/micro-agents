@@ -335,7 +335,7 @@ Evaluated **before** `scheduler.max_queue_depth`:
 Allowed only when ALL hold:
 
 1. Calling agent declares the target and mode in `agents/<caller>.yaml` (`consults:`).
-2. The **Flow** step authorizes it in `steps[].allow_consult` and configures it in `flows[].consultations`.
+2. The **Flow** configures it in `flows[].consultations` (and, for a root step at depth `0`, authorizes it in `steps[].allow_consult`).
 3. `consultation_limits` (`max_depth`, `max_per_invocation`, `max_concurrent_per_invocation`, `max_per_flow_run`) are satisfied and no cycle exists in `call_chain`.
 
 ### Modes & Workspace Inheritance
@@ -352,7 +352,7 @@ Allowed only when ALL hold:
 - **One deadline**: a consultation's timeout covers all its attempts. Flow-binding `retries` and transparent infra retries only start while time remains.
 - **Callee harvest**: only `/run/output.json` and `/run/artifacts/*` are accepted, each path once, within a `15s` harvest deadline and the `/run/` quotas; anything else fails `callee_harvest_failed` and nothing from that harvest is kept.
 - **Unresponsive callees**: every guest reply before exec (port accepts, `Prepared`, `Staged`) must arrive within `30s` and the consultation deadline, and caller cancellation stops the callee at any step.
-- **No nested consultations yet**: callee **Sandboxes** get no `/run/runtime/mcp-config.json`, because no port `5003` listener serves them.
+- **Nested consultations**: callee **Sandboxes** at `depth < max_depth` receive `/run/runtime/mcp-config.json` and a port `5003` listener scoped to `callee.consults` ∩ `flows[].consultations`, with monotonic `inherit_workspace` (`none` blocks grandchildren from inheriting) and `attempt`-scoped `async` child cleanup on retry; at `depth >= max_depth`, MCP config is omitted and port `5003` streams are dropped.
 
 ### Using `ma-consult` Inside a Sandbox
 
