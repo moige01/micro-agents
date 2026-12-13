@@ -225,14 +225,24 @@ async fn duplicate_harvested_paths_are_rejected() {
 
 #[tokio::test]
 async fn callees_with_nested_policy_receive_mcp_config_and_cli_wiring() {
-    let harness = Harness::new(Options {
-        sheriff_consults_itself: true,
-        ..Options::new(FakeGuestScenario {
-            output_json: Some(valid_output()),
-            ..FakeGuestScenario::default()
+    let harness =
+        Harness::new(Options {
+            sheriff_consults_itself: true,
+            ..Options::new(FakeGuestScenario {
+                dynamic_handler: Some(Arc::new(|exec| {
+                    assert!(exec.staged_files.contains_key("runtime/mcp-config.json"));
+                    assert!(exec.args.iter().any(|a| a == "--mcp-config"));
+                    assert!(exec.env.iter().any(|(k, v)| k == "MICRO_AGENTS_MCP_CONFIG"
+                        && v == "/run/runtime/mcp-config.json"));
+                    FakeGuestScenario {
+                        output_json: Some(valid_output()),
+                        ..FakeGuestScenario::default()
+                    }
+                })),
+                ..FakeGuestScenario::default()
+            })
         })
-    })
-    .await;
+        .await;
 
     let resp = harness.exchange(&[invoke("sheriff", 0, None)]).await;
 

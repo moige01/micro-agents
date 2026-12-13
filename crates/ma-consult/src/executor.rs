@@ -448,28 +448,11 @@ impl SandboxCalleeExecutor {
         };
 
         let port_stop = CancellationToken::new();
-        let proxy_task = proxy_opt.as_ref().map(|proxy| {
-            let p = proxy.clone();
-            let h = Arc::clone(&handle);
-            let stop = port_stop.clone();
-            tokio::spawn(async move {
-                loop {
-                    let stream = tokio::select! {
-                        () = stop.cancelled() => break,
-                        accepted = h.accept_port(PORT_EGRESS_PROXY) => match accepted {
-                            Ok(s) => s,
-                            Err(_) => break,
-                        },
-                    };
-                    let p_clone = p.clone();
-                    tokio::spawn(async move {
-                        let _ = p_clone.handle_stream(stream).await;
-                    });
-                }
-            })
-        });
+        let proxy_task = proxy_opt
+            .as_ref()
+            .map(|proxy| spawn_proxy_task(proxy, &handle, &port_stop));
         let consult_task = self.attached_router().map(|router| {
-            let caller_ctx = build_callee_caller_context(
+            let caller_ctx = callee_caller_context(
                 req,
                 attempt,
                 deadline,
@@ -1313,7 +1296,32 @@ enum AttemptOutcome {
     Cancelled,
 }
 
-fn build_callee_caller_context(
+fn spawn_proxy_task(
+    proxy: &CredentialProxy,
+    handle: &Arc<dyn SandboxHandle>,
+    port_stop: &CancellationToken,
+) -> JoinHandle<()> {
+    let p = proxy.clone();
+    let h = Arc::clone(handle);
+    let stop = port_stop.clone();
+    tokio::spawn(async move {
+        loop {
+            let stream = tokio::select! {
+                () = stop.cancelled() => break,
+                accepted = h.accept_port(PORT_EGRESS_PROXY) => match accepted {
+                    Ok(s) => s,
+                    Err(_) => break,
+                },
+            };
+            let p_clone = p.clone();
+            tokio::spawn(async move {
+                let _ = p_clone.handle_stream(stream).await;
+            });
+        }
+    })
+}
+
+fn callee_caller_context(
     req: &CalleeLaunchRequest,
     attempt: u32,
     deadline: tokio::time::Instant,
