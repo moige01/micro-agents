@@ -302,16 +302,23 @@ async fn try_execute_offline(
             .map_err(CliError::from),
         ),
         Command::Assets(a_args) => Some(assets::execute(a_args, cli.json)),
-        Command::Config(c_args) => Some(config::execute(
-            c_args,
-            &config::ConfigRunOptions {
-                config_path: cli.config.as_deref(),
-                runtime_dir_override: cli.runtime_dir.as_deref(),
-                socket_override: cli.socket.as_deref(),
-                json_output: cli.json,
-                style,
-            },
-        )),
+        Command::Config(c_args) => {
+            if cli.context.is_some() {
+                return Some(Err(CliError::validation(
+                    "`micro-agents config` edits local `runtime.toml` files only and cannot be used with `--context`",
+                )));
+            }
+            Some(config::execute(
+                c_args,
+                &config::ConfigRunOptions {
+                    config_path: cli.config.as_deref(),
+                    runtime_dir_override: cli.runtime_dir.as_deref(),
+                    socket_override: cli.socket.as_deref(),
+                    json_output: cli.json,
+                    style,
+                },
+            ))
+        }
         Command::Doctor(d_args) => Some(doctor::execute(
             d_args,
             cli.config.as_deref(),

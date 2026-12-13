@@ -12,7 +12,12 @@ use serde::{Deserialize, Serialize};
 
 #[path = "config_meta.rs"]
 mod meta;
-pub use meta::*;
+#[doc(inline)]
+pub use meta::{
+    ConfigFieldMeta, ConfigSection, ConfigValueKind, CredentialVariantMeta, SubFieldMeta,
+    credential_profile_variants, lookup_config_field, lookup_credential_variant,
+    operator_token_fields, runtime_config_metadata,
+};
 
 /// Canonical schema version supported by `runtime.toml`.
 pub const CONFIG_SCHEMA_VERSION: &str = "v1";

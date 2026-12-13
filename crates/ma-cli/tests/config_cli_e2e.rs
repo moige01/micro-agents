@@ -8,6 +8,7 @@ use ma_cli::cli::config::{
 };
 use ma_cli::cli::context::{CliError, CliExitCode, OutputStyle};
 use ma_cli::cli::init::TargetPlatform;
+use ma_cli::cli::run_cli_with_exit;
 use ma_core::config::runtime_config_metadata;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -554,6 +555,8 @@ fn config_unset_destructive_key_and_env_runtime_dir_resolution_work() {
     let (res, _) = run_cfg(Some(ConfigAction::List), None, None, None, false, &env);
     let list_text = res.unwrap();
     assert!(list_text.contains("vmm.backend"), "{list_text}");
+    assert!(list_text.contains("default="), "{list_text}");
+    assert!(list_text.contains("Virtual machine backend"), "{list_text}");
 
     let (res, _) = run_cfg(
         Some(ConfigAction::Get {
@@ -582,6 +585,61 @@ fn config_unset_destructive_key_and_env_runtime_dir_resolution_work() {
     );
     let _ = res.unwrap();
     assert!(stderr.contains("secrets.file"), "{stderr}");
+
+    // Quoted string literal unquoting + env override cannot mask invalid file edits
+    let (res, _) = run_cfg(
+        Some(ConfigAction::Set {
+            key: "vmm.backend".to_owned(),
+            value: "\"vz\"".to_owned(),
+            dry_run: true,
+        }),
+        Some(&cfg_path),
+        None,
+        None,
+        true,
+        &env,
+    );
+    let quoted_out: Value = serde_json::from_str(&res.unwrap()).unwrap();
+    assert_eq!(quoted_out["configured"], "vz");
+
+    let mut env_masking = FakeConfigEnv::default();
+    env_masking
+        .env_vars
+        .insert("MICRO_AGENTS__VMM__BACKEND".to_owned(), "fake".to_owned());
+    let (res, _) = run_cfg(
+        Some(ConfigAction::Set {
+            key: "vmm.backend".to_owned(),
+            value: "bogus".to_owned(),
+            dry_run: false,
+        }),
+        Some(&cfg_path),
+        None,
+        None,
+        false,
+        &env_masking,
+    );
+    assert_eq!(res.unwrap_err().exit_code(), CliExitCode::Validation);
+}
+
+#[tokio::test]
+async fn config_rejects_remote_context_flag_with_exit_2() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("runtime.toml");
+    fs::write(&cfg_path, SAMPLE_TOML).unwrap();
+
+    let err = run_cli_with_exit([
+        "micro-agents",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--context",
+        "prod",
+        "config",
+        "list",
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().contains("--context"), "{err}");
 }
 
 #[test]

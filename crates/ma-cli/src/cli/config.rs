@@ -25,17 +25,6 @@ use crate::cli::init::TargetPlatform;
 use crate::server::auth::validate_session_ttl;
 use crate::server::listeners::validate_operator_http_bind;
 
-/// Keys whose mutation alters persistent state paths or secret storage backends.
-const DESTRUCTIVE_KEYS: &[&str] = &[
-    "runtime_dir",
-    "object_store.url",
-    "secrets.file",
-    "secrets.provider",
-    "secrets.master_key_file",
-    "vmm.jailer.chroot_base_dir",
-    "listeners.operator.uds_path",
-];
-
 /// Arguments for `micro-agents config`.
 #[derive(Debug, Clone, Args)]
 pub struct ConfigArgs {
@@ -168,11 +157,27 @@ impl Display for ConfigValueSource {
     }
 }
 
+/// Stable warning category emitted while validating `runtime.toml` changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigWarningCode {
+    /// Mutation changes or unsets a state-path or secret-backend option.
+    DestructiveChange,
+    /// `runtime_dir` resolves to a Windows `DrvFs` mount under WSL 2.
+    WslDrvfs,
+    /// Configured `vmm.backend` targets a different host operating system.
+    BackendOsMismatch,
+    /// `vmm.isolation_mode = "jailer"` privilege and binary reminder.
+    JailerPrivilegeReminder,
+    /// Active `MICRO_AGENTS__*` environment variable overrides the edited key.
+    EnvOverrideShadow,
+}
+
 /// Non-blocking advisory warning produced while validating a `runtime.toml` edit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigWarning {
     /// Stable machine-readable warning code.
-    pub code: String,
+    pub code: ConfigWarningCode,
     /// Affected configuration key, if specific to one field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -416,7 +421,9 @@ pub(crate) fn inspect_all_entries(
     }
     for name in effective.credentials.keys() {
         let key = format!("credentials.{name}");
-        if let Ok(entry) = inspect_single_entry(doc, effective, &key, overrides, env_vars) {
+        if let Ok(entry) =
+            inspect_entry_with_json(doc, effective, &effective_json, &key, overrides, env_vars)
+        {
             items.push(entry);
         }
     }
@@ -438,11 +445,21 @@ pub(crate) fn inspect_single_entry(
 ) -> Result<ConfigEntryDetails, CliError> {
     let effective_json = serde_json::to_value(effective)
         .map_err(|err| CliError::operational(format!("failed serializing RuntimeConfig: {err}")))?;
+    inspect_entry_with_json(doc, effective, &effective_json, key, overrides, env_vars)
+}
 
+fn inspect_entry_with_json(
+    doc: &DocumentMut,
+    effective: &RuntimeConfig,
+    effective_json: &JsonValue,
+    key: &str,
+    overrides: &ConfigOverrides,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<ConfigEntryDetails, CliError> {
     if let Some(meta) = lookup_config_field(key) {
         return Ok(inspect_static_field(
             doc,
-            &effective_json,
+            effective_json,
             meta,
             overrides,
             env_vars,
@@ -450,11 +467,11 @@ pub(crate) fn inspect_single_entry(
     }
 
     if let Some(rest) = key.strip_prefix("credentials.") {
-        return inspect_credential_key(doc, effective, &effective_json, rest, key);
+        return inspect_credential_key(doc, effective, effective_json, rest, key);
     }
 
     if let Some(rest) = key.strip_prefix("listeners.operator.tokens.") {
-        return inspect_operator_token_key(doc, effective, &effective_json, rest, key);
+        return inspect_operator_token_key(doc, effective, effective_json, rest, key);
     }
 
     Err(CliError::validation(format!(
@@ -753,6 +770,7 @@ fn execute_list(
     for item in &items {
         let configured = format_json_compact(&item.configured);
         let effective_str = format_json_compact(&item.effective);
+        let default_str = format_json_compact(&item.default_value);
         let restart = if item.restart_required {
             "restart"
         } else {
@@ -760,8 +778,14 @@ fn execute_list(
         };
         let _ = writeln!(
             out,
-            "{:<44}  configured={:<18}  effective={:<18}  source={:<7}  [{}]",
-            item.key, configured, effective_str, item.source, restart
+            "{:<44}  configured={:<18}  effective={:<18}  default={:<14}  source={:<7}  [{}]  {}",
+            item.key,
+            configured,
+            effective_str,
+            default_str,
+            item.source,
+            restart,
+            item.description
         );
     }
     Ok(out.trim_end().to_owned())
@@ -1031,6 +1055,22 @@ pub(crate) fn validate_document_text(
         }
     };
 
+    // Validate the file standalone first so active env/CLI overrides never mask an invalid file edit.
+    let file_only_cfg = match load_runtime_config(
+        Some(candidate_text),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return ConfigValidationOutcome {
+                effective: None,
+                errors: vec![err.to_string()],
+                warnings: Vec::new(),
+            };
+        }
+    };
+
     let effective = match load_runtime_config(Some(candidate_text), &env_vars, overrides) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -1043,21 +1083,9 @@ pub(crate) fn validate_document_text(
     };
 
     let mut errors = Vec::new();
-    if let Err(err) = validate_operator_http_bind(&effective.listeners.operator) {
-        errors.push(err.to_string());
-    }
-    if let Some(ttl) = effective.listeners.operator.session_ttl
-        && let Err(err) = validate_session_ttl(ttl)
-    {
-        errors.push(err.to_string());
-    }
-    if effective.vmm.isolation_mode.eq_ignore_ascii_case("jailer")
-        && env.platform() == TargetPlatform::Linux
-        && let Some(uid) = env.lookup_user_uid(&effective.vmm.jailer.daemon_user)
-        && let Err(err) = validate_jailer_daemon_uid(&effective.vmm.jailer, uid)
-    {
-        errors.push(err.to_string());
-    }
+    collect_blocking_policy_errors(&file_only_cfg, env, &mut errors);
+    collect_blocking_policy_errors(&effective, env, &mut errors);
+    errors.dedup();
 
     let warnings = collect_config_warnings(
         original_doc,
@@ -1075,6 +1103,28 @@ pub(crate) fn validate_document_text(
     }
 }
 
+fn collect_blocking_policy_errors(
+    cfg: &RuntimeConfig,
+    env: &dyn ConfigEnvironment,
+    errors: &mut Vec<String>,
+) {
+    if let Err(err) = validate_operator_http_bind(&cfg.listeners.operator) {
+        errors.push(err.to_string());
+    }
+    if let Some(ttl) = cfg.listeners.operator.session_ttl
+        && let Err(err) = validate_session_ttl(ttl)
+    {
+        errors.push(err.to_string());
+    }
+    if cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer")
+        && env.platform() == TargetPlatform::Linux
+        && let Some(uid) = env.lookup_user_uid(&cfg.vmm.jailer.daemon_user)
+        && let Err(err) = validate_jailer_daemon_uid(&cfg.vmm.jailer, uid)
+    {
+        errors.push(err.to_string());
+    }
+}
+
 fn collect_config_warnings(
     original_doc: &DocumentMut,
     candidate_doc: &DocumentMut,
@@ -1084,16 +1134,20 @@ fn collect_config_warnings(
     env: &dyn ConfigEnvironment,
 ) -> Vec<ConfigWarning> {
     let mut warnings = Vec::new();
-    for &key in DESTRUCTIVE_KEYS {
-        let before = doc_get_item(original_doc, key).map(toml_item_to_json);
-        let after = doc_get_item(candidate_doc, key).map(toml_item_to_json);
+    for meta in runtime_config_metadata()
+        .iter()
+        .filter(|m| m.destructive_on_change)
+    {
+        let before = doc_get_item(original_doc, meta.key).map(toml_item_to_json);
+        let after = doc_get_item(candidate_doc, meta.key).map(toml_item_to_json);
         if before != after {
             warnings.push(ConfigWarning {
-                code: "destructive_change".to_owned(),
-                key: Some(key.to_owned()),
+                code: ConfigWarningCode::DestructiveChange,
+                key: Some(meta.key.to_owned()),
                 destructive: true,
                 message: format!(
-                    "changing '{key}' alters persistent state paths or secret storage and may orphan existing data"
+                    "changing '{}' alters persistent state paths or secret storage and may orphan existing data",
+                    meta.key
                 ),
             });
         }
@@ -1101,7 +1155,7 @@ fn collect_config_warnings(
 
     if let Err(err) = validate_runtime_dir_not_drvfs(&effective.runtime_dir, env.is_wsl()) {
         warnings.push(ConfigWarning {
-            code: "wsl_drvfs".to_owned(),
+            code: ConfigWarningCode::WslDrvfs,
             key: Some("runtime_dir".to_owned()),
             destructive: false,
             message: err.to_string(),
@@ -1110,13 +1164,13 @@ fn collect_config_warnings(
 
     match (env.platform(), effective.vmm.backend.as_str()) {
         (TargetPlatform::Linux, "vz") => warnings.push(ConfigWarning {
-            code: "backend_os_mismatch".to_owned(),
+            code: ConfigWarningCode::BackendOsMismatch,
             key: Some("vmm.backend".to_owned()),
             destructive: false,
             message: "vmm.backend 'vz' targets macOS Virtualization.framework; Linux hosts use 'firecracker' or 'fake'".to_owned(),
         }),
         (TargetPlatform::Macos, "firecracker") => warnings.push(ConfigWarning {
-            code: "backend_os_mismatch".to_owned(),
+            code: ConfigWarningCode::BackendOsMismatch,
             key: Some("vmm.backend".to_owned()),
             destructive: false,
             message: "vmm.backend 'firecracker' targets Linux KVM; macOS hosts use 'vz' or 'fake'".to_owned(),
@@ -1126,7 +1180,7 @@ fn collect_config_warnings(
 
     if effective.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
         warnings.push(ConfigWarning {
-            code: "jailer_privilege_reminder".to_owned(),
+            code: ConfigWarningCode::JailerPrivilegeReminder,
             key: Some("vmm.isolation_mode".to_owned()),
             destructive: false,
             message: format!(
@@ -1142,7 +1196,7 @@ fn collect_config_warnings(
             && env_vars.contains_key(env_var)
         {
             warnings.push(ConfigWarning {
-                code: "env_override_shadow".to_owned(),
+                code: ConfigWarningCode::EnvOverrideShadow,
                 key: Some(key.to_owned()),
                 destructive: false,
                 message: format!(
@@ -1234,12 +1288,13 @@ pub(crate) fn atomic_write_config(path: &Path, content: &str) -> Result<(), CliE
 pub(crate) fn parse_value_for_kind(kind: ConfigValueKind, raw: &str) -> Result<Item, CliError> {
     match kind {
         ConfigValueKind::String | ConfigValueKind::Enum | ConfigValueKind::Path => {
-            Ok(toml_edit::value(raw))
+            Ok(toml_edit::value(unquote_scalar_string(raw)))
         }
         ConfigValueKind::Duration => {
-            let _ = humantime::parse_duration(raw)
+            let unquoted = unquote_scalar_string(raw);
+            let _ = humantime::parse_duration(&unquoted)
                 .map_err(|err| CliError::validation(format!("invalid duration '{raw}': {err}")))?;
-            Ok(toml_edit::value(raw))
+            Ok(toml_edit::value(unquoted))
         }
         ConfigValueKind::Bool => {
             let parsed = raw.parse::<bool>().map_err(|err| {
@@ -1280,11 +1335,29 @@ pub(crate) fn parse_value_for_kind(kind: ConfigValueKind, raw: &str) -> Result<I
     }
 }
 
-fn parse_string_list_item(raw: &str) -> Result<Item, CliError> {
+fn unquote_scalar_string(raw: &str) -> String {
     let trimmed = raw.trim();
-    let items: Vec<String> = if trimmed.starts_with('[') {
+    if ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+        && trimmed.len() >= 2
+        && let Ok(val) = Value::from_str(trimmed)
+        && let Some(s) = val.as_str()
+    {
+        return s.to_owned();
+    }
+    raw.to_owned()
+}
+
+/// Parses a JSON array, TOML array literal, or comma-separated fallback into a `Vec<String>`.
+///
+/// # Errors
+///
+/// Returns [`CliError::validation`] when bracketed input is not a valid array of strings.
+pub(crate) fn parse_string_list_vec(raw: &str) -> Result<Vec<String>, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
         if let Ok(json_arr) = serde_json::from_str::<Vec<String>>(trimmed) {
-            json_arr
+            Ok(json_arr)
         } else {
             let val = Value::from_str(trimmed).map_err(|err| {
                 CliError::validation(format!("invalid string array '{raw}': {err}"))
@@ -1300,19 +1373,22 @@ fn parse_string_list_item(raw: &str) -> Result<Item, CliError> {
                         .map(str::to_owned)
                         .ok_or_else(|| CliError::validation("array elements must be strings"))
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()
         }
     } else if trimmed.is_empty() {
-        Vec::new()
+        Ok(Vec::new())
     } else {
-        trimmed
+        Ok(trimmed
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .collect()
-    };
+            .collect())
+    }
+}
 
+fn parse_string_list_item(raw: &str) -> Result<Item, CliError> {
+    let items = parse_string_list_vec(raw)?;
     let mut arr = Array::new();
     for entry in items {
         arr.push(entry);
@@ -1320,10 +1396,15 @@ fn parse_string_list_item(raw: &str) -> Result<Item, CliError> {
     Ok(Item::Value(Value::Array(arr)))
 }
 
-fn parse_string_map_item(raw: &str) -> Result<Item, CliError> {
+/// Parses a JSON object or TOML inline table into a `BTreeMap<String, String>`.
+///
+/// # Errors
+///
+/// Returns [`CliError::validation`] if parsing fails or any value is not a string.
+pub(crate) fn parse_string_map_btree(raw: &str) -> Result<BTreeMap<String, String>, CliError> {
     let trimmed = raw.trim();
-    let map: BTreeMap<String, String> = if let Ok(parsed) = serde_json::from_str(trimmed) {
-        parsed
+    if let Ok(parsed) = serde_json::from_str(trimmed) {
+        Ok(parsed)
     } else {
         let val = Value::from_str(trimmed)
             .map_err(|err| CliError::validation(format!("invalid map literal '{raw}': {err}")))?;
@@ -1338,9 +1419,12 @@ fn parse_string_map_item(raw: &str) -> Result<Item, CliError> {
                     .map(|s| (k.to_owned(), s.to_owned()))
                     .ok_or_else(|| CliError::validation("map values must be strings"))
             })
-            .collect::<Result<BTreeMap<_, _>, _>>()?
-    };
+            .collect::<Result<BTreeMap<_, _>, _>>()
+    }
+}
 
+fn parse_string_map_item(raw: &str) -> Result<Item, CliError> {
+    let map = parse_string_map_btree(raw)?;
     let mut tbl = InlineTable::new();
     for (k, v) in map {
         tbl.insert(k, Value::from(v));

@@ -56,19 +56,19 @@ fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
 }
 
-fn type_str(app: &mut ConfigTuiApp, text: &str) {
+fn type_str(app: &mut ConfigTuiApp<'_>, text: &str) {
     for ch in text.chars() {
         let _ = app.handle_key(key(KeyCode::Char(ch)));
     }
 }
 
-fn clear_input(app: &mut ConfigTuiApp, count: usize) {
+fn clear_input(app: &mut ConfigTuiApp<'_>, count: usize) {
     for _ in 0..count {
         let _ = app.handle_key(key(KeyCode::Backspace));
     }
 }
 
-fn render_text(app: &ConfigTuiApp) -> String {
+fn render_text(app: &ConfigTuiApp<'_>) -> String {
     let backend = TestBackend::new(120, 40);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
@@ -83,7 +83,7 @@ fn render_text(app: &ConfigTuiApp) -> String {
     out
 }
 
-fn make_app(cfg_path: &std::path::Path, env: &FakeTuiEnv) -> ConfigTuiApp {
+fn make_app<'a>(cfg_path: &std::path::Path, env: &'a FakeTuiEnv) -> ConfigTuiApp<'a> {
     let raw = fs::read_to_string(cfg_path).unwrap();
     let opts = ConfigRunOptions {
         config_path: Some(cfg_path),

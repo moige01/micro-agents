@@ -1,6 +1,7 @@
 //! Interactive `ratatui` terminal UI for `micro-agents config` / `micro-agents config edit`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Debug, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,11 +28,10 @@ use crate::cli::config::{
     ConfigEntryDetails, ConfigEnvironment, ConfigRunOptions, ConfigValidationOutcome,
     ConfigWarning, atomic_write_config, build_cli_overrides, credential_kind_name, doc_get_item,
     doc_remove_key, doc_set_item, format_json_compact, inspect_single_entry,
-    operator_tokens_to_toml_item, parse_credential_profile_item, parse_toml_document,
-    parse_value_for_kind, validate_document_text,
+    operator_tokens_to_toml_item, parse_credential_profile_item, parse_string_list_vec,
+    parse_string_map_btree, parse_toml_document, parse_value_for_kind, validate_document_text,
 };
 use crate::cli::context::CliError;
-use crate::cli::init::TargetPlatform;
 
 /// Terminal input poll interval; short enough for responsive keys without idle CPU spin.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -42,6 +42,35 @@ const OPERATOR_ROLES: [OperatorRole; 4] = [
     OperatorRole::Ingest,
     OperatorRole::ReadOnly,
 ];
+
+/// Credential modal row index for the profile name input.
+const CRED_ROW_NAME: usize = 0;
+/// Credential modal row index for the variant `type` selector.
+const CRED_ROW_TYPE: usize = 1;
+/// Credential modal row index where variant-specific fields begin (after name and type).
+const CRED_FIRST_FIELD_ROW: usize = 2;
+
+/// Fixed terminal column width of the left Sections pane (fits longest section name + borders).
+const SECTIONS_PANE_WIDTH: u16 = 24;
+/// Width percentage allocated to the middle section-items list pane.
+const ITEMS_PANE_PERCENT: u16 = 34;
+/// Minimum terminal column width reserved for the right Inspector + Validation column.
+const RIGHT_PANE_MIN_WIDTH: u16 = 30;
+/// Terminal row height for top header and bottom status bars (1 content line + 2 border rows).
+const BAR_HEIGHT: u16 = 3;
+/// Minimum terminal row height for the main three-column body area.
+const BODY_MIN_HEIGHT: u16 = 10;
+/// Height percentage of the right column given to the Inspector pane (remainder goes to Validation).
+const INSPECTOR_HEIGHT_PERCENT: u16 = 60;
+const VALIDATION_HEIGHT_PERCENT: u16 = 40;
+
+/// Centered modal dimensions (`width_percent`, `height_percent`) sized per dialog density.
+const MODAL_TEXT_EDIT: (u16, u16) = (70, 35);
+const MODAL_CHOICE_PICKER: (u16, u16) = (50, 40);
+const MODAL_CREDENTIAL_FORM: (u16, u16) = (78, 70);
+const MODAL_TOKEN_LIST: (u16, u16) = (78, 68);
+const MODAL_CONFIRM_DESTRUCTIVE: (u16, u16) = (72, 48);
+const MODAL_CONFIRM_QUIT: (u16, u16) = (58, 30);
 
 /// Result of handling a single key event in [`ConfigTuiApp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,51 +85,6 @@ pub enum TuiControlFlow {
 enum FocusPane {
     Sections,
     Items,
-}
-
-#[derive(Debug, Clone)]
-struct EnvSnapshot {
-    platform: TargetPlatform,
-    is_wsl: bool,
-    env_vars: BTreeMap<String, String>,
-    daemon_uids: BTreeMap<String, Option<u32>>,
-}
-
-impl EnvSnapshot {
-    fn capture(env: &dyn ConfigEnvironment, cfg: &RuntimeConfig) -> Self {
-        let mut daemon_uids = BTreeMap::new();
-        let user = cfg.vmm.jailer.daemon_user.clone();
-        let uid = env.lookup_user_uid(&user);
-        daemon_uids.insert(user, uid);
-        Self {
-            platform: env.platform(),
-            is_wsl: env.is_wsl(),
-            env_vars: env.env_vars(),
-            daemon_uids,
-        }
-    }
-}
-
-impl ConfigEnvironment for EnvSnapshot {
-    fn platform(&self) -> TargetPlatform {
-        self.platform
-    }
-
-    fn is_wsl(&self) -> bool {
-        self.is_wsl
-    }
-
-    fn is_tty(&self) -> bool {
-        true
-    }
-
-    fn env_vars(&self) -> BTreeMap<String, String> {
-        self.env_vars.clone()
-    }
-
-    fn lookup_user_uid(&self, username: &str) -> Option<u32> {
-        self.daemon_uids.get(username).copied().flatten()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,14 +146,19 @@ struct TokenFormState {
     error: Option<String>,
 }
 
+enum SaveCheckResult {
+    Blocked,
+    NeedsDestructiveConfirm(Vec<ConfigWarning>),
+    Ready,
+}
+
 /// Interactive `ratatui` state machine for browsing, inspecting, validating, and saving `runtime.toml`.
-#[derive(Debug)]
-pub struct ConfigTuiApp {
+pub struct ConfigTuiApp<'a> {
     config_path: PathBuf,
     original_doc: DocumentMut,
     working_doc: DocumentMut,
     overrides: ConfigOverrides,
-    env: EnvSnapshot,
+    env: &'a dyn ConfigEnvironment,
     selected_section: usize,
     selected_item: usize,
     focus: FocusPane,
@@ -178,6 +167,19 @@ pub struct ConfigTuiApp {
     modal: ActiveModal,
     status_message: String,
     saved_any: bool,
+}
+
+impl Debug for ConfigTuiApp<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigTuiApp")
+            .field("config_path", &self.config_path)
+            .field("selected_section", &self.selected_section)
+            .field("selected_item", &self.selected_item)
+            .field("focus", &self.focus)
+            .field("edited_keys", &self.edited_keys)
+            .field("saved_any", &self.saved_any)
+            .finish_non_exhaustive()
+    }
 }
 
 struct TerminalGuard;
@@ -228,7 +230,7 @@ pub fn run_interactive_tui(
 
 fn run_event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
-    app: &mut ConfigTuiApp,
+    app: &mut ConfigTuiApp<'_>,
 ) -> Result<(), CliError>
 where
     B::Error: std::fmt::Display,
@@ -249,7 +251,7 @@ where
     }
 }
 
-impl ConfigTuiApp {
+impl<'a> ConfigTuiApp<'a> {
     /// Creates a new [`ConfigTuiApp`] from an existing `runtime.toml` document and environment.
     ///
     /// # Errors
@@ -259,21 +261,17 @@ impl ConfigTuiApp {
         config_path: PathBuf,
         raw_toml: &str,
         opts: &ConfigRunOptions<'_>,
-        env: &dyn ConfigEnvironment,
+        env: &'a dyn ConfigEnvironment,
     ) -> Result<Self, CliError> {
         let original_doc = parse_toml_document(raw_toml)?;
         let working_doc = original_doc.clone();
         let overrides = build_cli_overrides(opts);
-        let initial_cfg =
-            ma_core::config::load_runtime_config(Some(raw_toml), &env.env_vars(), &overrides)
-                .unwrap_or_default();
-        let env_snapshot = EnvSnapshot::capture(env, &initial_cfg);
         let validation = validate_document_text(
             &original_doc,
             &working_doc.to_string(),
             &[],
             &overrides,
-            &env_snapshot,
+            env,
         );
 
         Ok(Self {
@@ -281,7 +279,7 @@ impl ConfigTuiApp {
             original_doc,
             working_doc,
             overrides,
-            env: env_snapshot,
+            env,
             selected_section: 0,
             selected_item: 0,
             focus: FocusPane::Sections,
@@ -616,7 +614,7 @@ impl ConfigTuiApp {
             name: name.to_owned(),
             variant_idx,
             field_values,
-            focus_idx: 2,
+            focus_idx: CRED_FIRST_FIELD_ROW,
             error: None,
         });
     }
@@ -629,11 +627,11 @@ impl ConfigTuiApp {
         "Discarded unsaved changes".clone_into(&mut self.status_message);
     }
 
-    fn try_save(&mut self) {
+    fn prepare_save(&mut self) -> SaveCheckResult {
         self.recompute_validation();
         if !self.validation.errors.is_empty() {
             "Save blocked: resolve validation errors first".clone_into(&mut self.status_message);
-            return;
+            return SaveCheckResult::Blocked;
         }
         let destructive: Vec<ConfigWarning> = self
             .validation
@@ -642,13 +640,23 @@ impl ConfigTuiApp {
             .filter(|w| w.destructive)
             .cloned()
             .collect();
-        if !destructive.is_empty() {
-            self.modal = ActiveModal::ConfirmDestructiveSave {
-                warnings: destructive,
-            };
-            return;
+        if destructive.is_empty() {
+            SaveCheckResult::Ready
+        } else {
+            SaveCheckResult::NeedsDestructiveConfirm(destructive)
         }
-        let _ = self.commit_save_to_disk();
+    }
+
+    fn try_save(&mut self) {
+        match self.prepare_save() {
+            SaveCheckResult::Blocked => {}
+            SaveCheckResult::NeedsDestructiveConfirm(warnings) => {
+                self.modal = ActiveModal::ConfirmDestructiveSave { warnings };
+            }
+            SaveCheckResult::Ready => {
+                let _ = self.commit_save_to_disk();
+            }
+        }
     }
 
     fn commit_save_to_disk(&mut self) -> bool {
@@ -685,7 +693,7 @@ impl ConfigTuiApp {
             &self.working_doc.to_string(),
             &keys,
             &self.overrides,
-            &self.env,
+            self.env,
         );
     }
 
@@ -824,30 +832,18 @@ impl ConfigTuiApp {
 
     fn handle_confirm_quit_key(&mut self, modal: ActiveModal, key: KeyEvent) -> TuiControlFlow {
         match key.code {
-            KeyCode::Char('s' | 'S') => {
-                self.recompute_validation();
-                if !self.validation.errors.is_empty() {
-                    "Save blocked: resolve validation errors first"
-                        .clone_into(&mut self.status_message);
+            KeyCode::Char('s' | 'S') => match self.prepare_save() {
+                SaveCheckResult::Blocked => return TuiControlFlow::Continue,
+                SaveCheckResult::NeedsDestructiveConfirm(warnings) => {
+                    self.modal = ActiveModal::ConfirmDestructiveSave { warnings };
                     return TuiControlFlow::Continue;
                 }
-                let destructive: Vec<ConfigWarning> = self
-                    .validation
-                    .warnings
-                    .iter()
-                    .filter(|w| w.destructive)
-                    .cloned()
-                    .collect();
-                if !destructive.is_empty() {
-                    self.modal = ActiveModal::ConfirmDestructiveSave {
-                        warnings: destructive,
-                    };
-                    return TuiControlFlow::Continue;
+                SaveCheckResult::Ready => {
+                    if self.commit_save_to_disk() {
+                        return TuiControlFlow::Quit;
+                    }
                 }
-                if self.commit_save_to_disk() {
-                    return TuiControlFlow::Quit;
-                }
-            }
+            },
             KeyCode::Char('d' | 'D') => return TuiControlFlow::Quit,
             KeyCode::Esc => return TuiControlFlow::Continue,
             _ => self.modal = modal,
@@ -875,29 +871,31 @@ impl ConfigTuiApp {
         match key.code {
             KeyCode::Tab | KeyCode::Down => {
                 form.focus_idx = (form.focus_idx + 1) % total_rows;
-                if !form.is_new && form.focus_idx == 0 {
-                    form.focus_idx = 1;
+                if !form.is_new && form.focus_idx == CRED_ROW_NAME {
+                    form.focus_idx = CRED_ROW_TYPE;
                 }
             }
             KeyCode::BackTab | KeyCode::Up => {
                 form.focus_idx = wrap_prev(form.focus_idx, total_rows);
-                if !form.is_new && form.focus_idx == 0 {
+                if !form.is_new && form.focus_idx == CRED_ROW_NAME {
                     form.focus_idx = total_rows - 1;
                 }
             }
             KeyCode::Enter if form.focus_idx == apply_idx => {
                 return self.submit_credential_form(form);
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 1 => {
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                if form.focus_idx == CRED_ROW_TYPE =>
+            {
                 let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                 form.variant_idx = shift_index(form.variant_idx, variants.len(), delta);
                 form.error = None;
             }
             _ => {
-                if form.focus_idx == 0 && form.is_new {
+                if form.focus_idx == CRED_ROW_NAME && form.is_new {
                     apply_text_key(&mut form.name, key);
                     form.error = None;
-                } else if let Some(field_idx) = form.focus_idx.checked_sub(2)
+                } else if let Some(field_idx) = form.focus_idx.checked_sub(CRED_FIRST_FIELD_ROW)
                     && let Some(sub) = variant.fields.get(field_idx)
                 {
                     if !sub.allowed_values.is_empty()
@@ -956,37 +954,26 @@ impl ConfigTuiApp {
                         return false;
                     }
                 },
-                ConfigValueKind::StringList => {
-                    let list: Vec<serde_json::Value> = if raw.starts_with('[') {
-                        match serde_json::from_str::<Vec<String>>(raw) {
-                            Ok(v) => v.into_iter().map(serde_json::Value::String).collect(),
-                            Err(err) => {
-                                form.error = Some(format!("Invalid list for '{}': {err}", sub.key));
-                                return false;
-                            }
-                        }
-                    } else {
-                        raw.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| serde_json::Value::String(s.to_owned()))
-                            .collect()
-                    };
-                    serde_json::Value::Array(list)
-                }
-                ConfigValueKind::StringMap => {
-                    match serde_json::from_str::<BTreeMap<String, String>>(raw) {
-                        Ok(m) => serde_json::Value::Object(
-                            m.into_iter()
-                                .map(|(k, v)| (k, serde_json::Value::String(v)))
-                                .collect(),
-                        ),
-                        Err(err) => {
-                            form.error = Some(format!("Invalid JSON map for '{}': {err}", sub.key));
-                            return false;
-                        }
+                ConfigValueKind::StringList => match parse_string_list_vec(raw) {
+                    Ok(items) => serde_json::Value::Array(
+                        items.into_iter().map(serde_json::Value::String).collect(),
+                    ),
+                    Err(err) => {
+                        form.error = Some(format!("Invalid list for '{}': {err}", sub.key));
+                        return false;
                     }
-                }
+                },
+                ConfigValueKind::StringMap => match parse_string_map_btree(raw) {
+                    Ok(m) => serde_json::Value::Object(
+                        m.into_iter()
+                            .map(|(k, v)| (k, serde_json::Value::String(v)))
+                            .collect(),
+                    ),
+                    Err(err) => {
+                        form.error = Some(format!("Invalid map for '{}': {err}", sub.key));
+                        return false;
+                    }
+                },
                 _ => {
                     let exact = form.field_values.get(sub.key).cloned().unwrap_or_default();
                     serde_json::Value::String(exact)
@@ -1154,9 +1141,9 @@ impl ConfigTuiApp {
         let root = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
-                Constraint::Min(10),
-                Constraint::Length(3),
+                Constraint::Length(BAR_HEIGHT),
+                Constraint::Min(BODY_MIN_HEIGHT),
+                Constraint::Length(BAR_HEIGHT),
             ])
             .split(frame.area());
 
@@ -1165,9 +1152,9 @@ impl ConfigTuiApp {
         let columns = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(24),
-                Constraint::Percentage(34),
-                Constraint::Min(30),
+                Constraint::Length(SECTIONS_PANE_WIDTH),
+                Constraint::Percentage(ITEMS_PANE_PERCENT),
+                Constraint::Min(RIGHT_PANE_MIN_WIDTH),
             ])
             .split(root[1]);
 
@@ -1176,7 +1163,10 @@ impl ConfigTuiApp {
 
         let right_panes = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .constraints([
+                Constraint::Percentage(INSPECTOR_HEIGHT_PERCENT),
+                Constraint::Percentage(VALIDATION_HEIGHT_PERCENT),
+            ])
             .split(columns[2]);
 
         self.render_inspector(frame, right_panes[0]);
@@ -1417,7 +1407,7 @@ impl ConfigTuiApp {
 }
 
 fn render_text_edit_modal(frame: &mut Frame<'_>, title: &str, buffer: &str, error: Option<&str>) {
-    let area = centered_rect(70, 35, frame.area());
+    let area = centered_rect(MODAL_TEXT_EDIT.0, MODAL_TEXT_EDIT.1, frame.area());
     frame.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(format!("Value: {buffer}_")),
@@ -1444,7 +1434,7 @@ fn render_choice_picker_modal(
     choices: &[String],
     selected: usize,
 ) {
-    let area = centered_rect(50, 40, frame.area());
+    let area = centered_rect(MODAL_CHOICE_PICKER.0, MODAL_CHOICE_PICKER.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = choices.iter().map(|c| ListItem::new(c.as_str())).collect();
     let list = List::new(items)
@@ -1464,7 +1454,11 @@ fn render_choice_picker_modal(
 }
 
 fn render_credential_form_modal(frame: &mut Frame<'_>, form: &CredentialFormState) {
-    let area = centered_rect(78, 70, frame.area());
+    let area = centered_rect(
+        MODAL_CREDENTIAL_FORM.0,
+        MODAL_CREDENTIAL_FORM.1,
+        frame.area(),
+    );
     frame.render_widget(Clear, area);
     let variants = credential_profile_variants();
     let variant = &variants[form.variant_idx];
@@ -1520,7 +1514,7 @@ fn render_credential_form_modal(frame: &mut Frame<'_>, form: &CredentialFormStat
 }
 
 fn render_token_list_modal(frame: &mut Frame<'_>, list_state: &TokenListState) {
-    let area = centered_rect(78, 68, frame.area());
+    let area = centered_rect(MODAL_TOKEN_LIST.0, MODAL_TOKEN_LIST.1, frame.area());
     frame.render_widget(Clear, area);
 
     if let Some(form) = &list_state.editing {
@@ -1595,7 +1589,11 @@ fn render_token_list_modal(frame: &mut Frame<'_>, list_state: &TokenListState) {
 }
 
 fn render_confirm_destructive_modal(frame: &mut Frame<'_>, warnings: &[ConfigWarning]) {
-    let area = centered_rect(72, 48, frame.area());
+    let area = centered_rect(
+        MODAL_CONFIRM_DESTRUCTIVE.0,
+        MODAL_CONFIRM_DESTRUCTIVE.1,
+        frame.area(),
+    );
     frame.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1620,7 +1618,7 @@ fn render_confirm_destructive_modal(frame: &mut Frame<'_>, warnings: &[ConfigWar
 }
 
 fn render_confirm_quit_modal(frame: &mut Frame<'_>) {
-    let area = centered_rect(58, 30, frame.area());
+    let area = centered_rect(MODAL_CONFIRM_QUIT.0, MODAL_CONFIRM_QUIT.1, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from("You have unsaved changes to runtime.toml."),

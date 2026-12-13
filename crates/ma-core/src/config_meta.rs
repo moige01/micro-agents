@@ -169,8 +169,9 @@ pub struct ConfigFieldMeta {
     pub env_var: Option<&'static str>,
 }
 
-/// Metadata describing a subfield inside a structured configuration entry such as
-/// [`super::CredentialProfile`] or [`super::OperatorTokenConfig`].
+/// Metadata for a subfield inside a structured configuration entry.
+///
+/// Used by [`super::CredentialProfile`] variants and [`super::OperatorTokenConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SubFieldMeta {
     /// Field name within the table.
