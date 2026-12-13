@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use ma_core::config::{
@@ -23,10 +22,10 @@ use ulid::Ulid;
 use crate::cli::config_tui;
 use crate::cli::context::{CliError, OutputStyle};
 use crate::cli::init::TargetPlatform;
+use crate::server::auth::validate_session_ttl;
 use crate::server::listeners::validate_operator_http_bind;
 
-const MAX_SESSION_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
-
+/// Keys whose mutation alters persistent state paths or secret storage backends.
 const DESTRUCTIVE_KEYS: &[&str] = &[
     "runtime_dir",
     "object_store.url",
@@ -332,8 +331,7 @@ pub fn execute_with_env(
     }
 }
 
-/// Resolves the target `runtime.toml` path from `--config`, `--runtime-dir`, `MICRO_AGENTS__RUNTIME_DIR`,
-/// or the compiled default `<runtime_dir>/runtime.toml`.
+/// Resolves the target `runtime.toml` path from CLI flags, env, or default.
 #[must_use]
 pub fn resolve_runtime_toml_path(
     config_path: Option<&Path>,
@@ -350,7 +348,7 @@ pub fn resolve_runtime_toml_path(
     runtime_dir.join("runtime.toml")
 }
 
-/// Reads an existing `runtime.toml`, failing with exit code `2` when missing and `1` on I/O errors.
+/// Reads an existing `runtime.toml`, distinguishing missing files from I/O errors.
 ///
 /// # Errors
 ///
@@ -1049,13 +1047,9 @@ pub(crate) fn validate_document_text(
         errors.push(err.to_string());
     }
     if let Some(ttl) = effective.listeners.operator.session_ttl
-        && (ttl.is_zero() || ttl > MAX_SESSION_TTL)
+        && let Err(err) = validate_session_ttl(ttl)
     {
-        errors.push(format!(
-            "listeners.operator.session_ttl must be > 0 and <= {}s, got {}s",
-            MAX_SESSION_TTL.as_secs(),
-            ttl.as_secs()
-        ));
+        errors.push(err.to_string());
     }
     if effective.vmm.isolation_mode.eq_ignore_ascii_case("jailer")
         && env.platform() == TargetPlatform::Linux

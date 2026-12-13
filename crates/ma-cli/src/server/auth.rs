@@ -58,6 +58,18 @@ const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
 /// Longest accepted `listeners.operator.session_ttl` (one year); longer sessions defeat expiry.
 const MAX_SESSION_TTL: Duration = Duration::from_secs(365 * 24 * 3600);
 
+/// Validates that `session_ttl` is strictly positive and does not exceed [`MAX_SESSION_TTL`].
+pub(crate) fn validate_session_ttl(session_ttl: Duration) -> anyhow::Result<()> {
+    if session_ttl.is_zero() || session_ttl_delta(session_ttl).is_none() {
+        anyhow::bail!(
+            "listeners.operator.session_ttl must be greater than zero and at most {} seconds, got {} seconds",
+            MAX_SESSION_TTL.as_secs(),
+            session_ttl.as_secs()
+        );
+    }
+    Ok(())
+}
+
 type HmacSha256 = Hmac<Sha256>;
 
 /// Converts a configured session TTL into a signed delta, or `None` above [`MAX_SESSION_TTL`].
@@ -149,13 +161,7 @@ impl OperatorAuthState {
         let allowed_hosts = build_allowed_hosts(bound_addr, &config.allowed_hosts);
         let secure_cookies = tls_enabled || config.trust_proxy_tls;
         let session_ttl = config.session_ttl.unwrap_or(DEFAULT_SESSION_TTL);
-        if session_ttl.is_zero() || session_ttl_delta(session_ttl).is_none() {
-            anyhow::bail!(
-                "listeners.operator.session_ttl must be greater than zero and at most {} seconds, got {} seconds",
-                MAX_SESSION_TTL.as_secs(),
-                session_ttl.as_secs()
-            );
-        }
+        validate_session_ttl(session_ttl)?;
 
         Ok(Self {
             tokens: Arc::new(records),

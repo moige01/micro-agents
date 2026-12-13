@@ -33,6 +33,7 @@ use crate::cli::config::{
 use crate::cli::context::CliError;
 use crate::cli::init::TargetPlatform;
 
+/// Terminal input poll interval; short enough for responsive keys without idle CPU spin.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const ADD_CREDENTIAL_LABEL: &str = "[+ Add Credential Profile]";
 const OPERATOR_ROLES: [OperatorRole; 4] = [
@@ -126,7 +127,7 @@ enum ActiveModal {
         selected: usize,
     },
     CredentialForm(CredentialFormState),
-    TokenManager(TokenManagerState),
+    TokenList(TokenListState),
     ConfirmDestructiveSave {
         warnings: Vec<ConfigWarning>,
     },
@@ -144,7 +145,7 @@ struct CredentialFormState {
 }
 
 #[derive(Debug, Clone)]
-struct TokenManagerState {
+struct TokenListState {
     tokens: Vec<OperatorTokenConfig>,
     selected: usize,
     editing: Option<TokenFormState>,
@@ -466,7 +467,7 @@ impl ConfigTuiApp {
             }
             ConfigValueKind::TokenList => {
                 let tokens = self.effective_or_default().listeners.operator.tokens;
-                self.modal = ActiveModal::TokenManager(TokenManagerState {
+                self.modal = ActiveModal::TokenList(TokenListState {
                     tokens,
                     selected: 0,
                     editing: None,
@@ -720,8 +721,8 @@ impl ConfigTuiApp {
                 }
                 self.modal = modal;
             }
-            ActiveModal::TokenManager(mgr) => {
-                if self.handle_token_manager_key(mgr, key) {
+            ActiveModal::TokenList(mgr) => {
+                if self.handle_token_list_key(mgr, key) {
                     return TuiControlFlow::Continue;
                 }
                 self.modal = modal;
@@ -879,7 +880,7 @@ impl ConfigTuiApp {
                 }
             }
             KeyCode::BackTab | KeyCode::Up => {
-                form.focus_idx = shift_index(form.focus_idx, total_rows, -1);
+                form.focus_idx = wrap_prev(form.focus_idx, total_rows);
                 if !form.is_new && form.focus_idx == 0 {
                     form.focus_idx = total_rows - 1;
                 }
@@ -1014,23 +1015,23 @@ impl ConfigTuiApp {
         }
     }
 
-    fn handle_token_manager_key(&mut self, mgr: &mut TokenManagerState, key: KeyEvent) -> bool {
-        if let Some(form) = &mut mgr.editing {
+    fn handle_token_list_key(&mut self, list_state: &mut TokenListState, key: KeyEvent) -> bool {
+        if let Some(form) = &mut list_state.editing {
             if key.code == KeyCode::Esc {
-                mgr.editing = None;
+                list_state.editing = None;
                 return false;
             }
             if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return self.commit_token_form(mgr);
+                return self.commit_token_form(list_state);
             }
             let total_rows = 5; // name, role, token_sha256, secret, [Apply]
             match key.code {
                 KeyCode::Tab | KeyCode::Down => form.focus_idx = (form.focus_idx + 1) % total_rows,
                 KeyCode::BackTab | KeyCode::Up => {
-                    form.focus_idx = shift_index(form.focus_idx, total_rows, -1);
+                    form.focus_idx = wrap_prev(form.focus_idx, total_rows);
                 }
                 KeyCode::Enter if form.focus_idx == 4 => {
-                    return self.commit_token_form(mgr);
+                    return self.commit_token_form(list_state);
                 }
                 KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 1 => {
                     let delta = if key.code == KeyCode::Left { -1 } else { 1 };
@@ -1052,13 +1053,13 @@ impl ConfigTuiApp {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return true,
             KeyCode::Up | KeyCode::Char('k') => {
-                mgr.selected = shift_index(mgr.selected, mgr.tokens.len(), -1);
+                list_state.selected = shift_index(list_state.selected, list_state.tokens.len(), -1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                mgr.selected = shift_index(mgr.selected, mgr.tokens.len(), 1);
+                list_state.selected = shift_index(list_state.selected, list_state.tokens.len(), 1);
             }
             KeyCode::Char('a') => {
-                mgr.editing = Some(TokenFormState {
+                list_state.editing = Some(TokenFormState {
                     edit_idx: None,
                     name: String::new(),
                     role_idx: 0,
@@ -1069,13 +1070,13 @@ impl ConfigTuiApp {
                 });
             }
             KeyCode::Char('e') | KeyCode::Enter => {
-                if let Some(tok) = mgr.tokens.get(mgr.selected) {
+                if let Some(tok) = list_state.tokens.get(list_state.selected) {
                     let role_idx = OPERATOR_ROLES
                         .iter()
                         .position(|r| *r == tok.role)
                         .unwrap_or(0);
-                    mgr.editing = Some(TokenFormState {
-                        edit_idx: Some(mgr.selected),
+                    list_state.editing = Some(TokenFormState {
+                        edit_idx: Some(list_state.selected),
                         name: tok.name.clone(),
                         role_idx,
                         token_sha256: tok.token_sha256.clone().unwrap_or_default(),
@@ -1085,20 +1086,22 @@ impl ConfigTuiApp {
                     });
                 }
             }
-            KeyCode::Char('d') | KeyCode::Backspace if mgr.selected < mgr.tokens.len() => {
-                mgr.tokens.remove(mgr.selected);
-                if mgr.selected >= mgr.tokens.len() && !mgr.tokens.is_empty() {
-                    mgr.selected = mgr.tokens.len() - 1;
+            KeyCode::Char('d') | KeyCode::Backspace
+                if list_state.selected < list_state.tokens.len() =>
+            {
+                list_state.tokens.remove(list_state.selected);
+                if list_state.selected >= list_state.tokens.len() && !list_state.tokens.is_empty() {
+                    list_state.selected = list_state.tokens.len() - 1;
                 }
-                self.sync_tokens_to_doc(&mgr.tokens);
+                self.sync_tokens_to_doc(&list_state.tokens);
             }
             _ => {}
         }
         false
     }
 
-    fn commit_token_form(&mut self, mgr: &mut TokenManagerState) -> bool {
-        let Some(form) = &mut mgr.editing else {
+    fn commit_token_form(&mut self, list_state: &mut TokenListState) -> bool {
+        let Some(form) = &mut list_state.editing else {
             return false;
         };
         let name = form.name.trim().to_owned();
@@ -1120,15 +1123,15 @@ impl ConfigTuiApp {
             secret,
         };
         if let Some(idx) = form.edit_idx {
-            if idx < mgr.tokens.len() {
-                mgr.tokens[idx] = entry;
+            if idx < list_state.tokens.len() {
+                list_state.tokens[idx] = entry;
             }
         } else {
-            mgr.tokens.push(entry);
-            mgr.selected = mgr.tokens.len() - 1;
+            list_state.tokens.push(entry);
+            list_state.selected = list_state.tokens.len() - 1;
         }
-        mgr.editing = None;
-        self.sync_tokens_to_doc(&mgr.tokens);
+        list_state.editing = None;
+        self.sync_tokens_to_doc(&list_state.tokens);
         false
     }
 
@@ -1195,7 +1198,7 @@ impl ConfigTuiApp {
                 ..
             } => render_choice_picker_modal(frame, title, choices, *selected),
             ActiveModal::CredentialForm(form) => render_credential_form_modal(frame, form),
-            ActiveModal::TokenManager(mgr) => render_token_manager_modal(frame, mgr),
+            ActiveModal::TokenList(list_state) => render_token_list_modal(frame, list_state),
             ActiveModal::ConfirmDestructiveSave { warnings } => {
                 render_confirm_destructive_modal(frame, warnings);
             }
@@ -1516,11 +1519,11 @@ fn render_credential_form_modal(frame: &mut Frame<'_>, form: &CredentialFormStat
     frame.render_widget(widget, area);
 }
 
-fn render_token_manager_modal(frame: &mut Frame<'_>, mgr: &TokenManagerState) {
+fn render_token_list_modal(frame: &mut Frame<'_>, list_state: &TokenListState) {
     let area = centered_rect(78, 68, frame.area());
     frame.render_widget(Clear, area);
 
-    if let Some(form) = &mgr.editing {
+    if let Some(form) = &list_state.editing {
         let marker = |idx: usize| if form.focus_idx == idx { "> " } else { "  " };
         let mut lines = vec![
             Line::from(format!("{}name:         {}", marker(0), form.name)),
@@ -1556,10 +1559,11 @@ fn render_token_manager_modal(frame: &mut Frame<'_>, mgr: &TokenManagerState) {
         return;
     }
 
-    let items: Vec<ListItem<'_>> = if mgr.tokens.is_empty() {
+    let items: Vec<ListItem<'_>> = if list_state.tokens.is_empty() {
         vec![ListItem::new("(no tokens configured; press 'a' to add)")]
     } else {
-        mgr.tokens
+        list_state
+            .tokens
             .iter()
             .map(|t| {
                 let auth = if t.token_sha256.is_some() {
@@ -1585,7 +1589,7 @@ fn render_token_manager_modal(frame: &mut Frame<'_>, mgr: &TokenManagerState) {
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         );
-    let selected = (!mgr.tokens.is_empty()).then_some(mgr.selected);
+    let selected = (!list_state.tokens.is_empty()).then_some(list_state.selected);
     let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
 }
@@ -1671,4 +1675,11 @@ fn shift_index(current: usize, len: usize, delta: isize) -> usize {
     } else {
         (current + delta.cast_unsigned()).min(len - 1)
     }
+}
+
+fn wrap_prev(current: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if current == 0 { len - 1 } else { current - 1 }
 }
