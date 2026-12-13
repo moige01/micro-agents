@@ -622,6 +622,13 @@ async fn selective_mitm_suppresses_benign_tls_shutdown_and_logs_errors() {
     );
 }
 
+async fn flush_spawned_tasks() {
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn upstream_http_client_suppresses_benign_shutdown_and_logs_errors() {
     let capture = LogCapture::default();
@@ -668,10 +675,7 @@ async fn upstream_http_client_suppresses_benign_shutdown_and_logs_errors() {
     assert_eq!(body, b"ok");
     drop(client_io);
     handle.await.expect("join").expect("handle_stream");
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    flush_spawned_tasks().await;
 
     assert!(
         !capture.has_debug_or_higher("upstream HTTP client connection ended"),
@@ -715,10 +719,7 @@ async fn upstream_http_client_suppresses_benign_shutdown_and_logs_errors() {
     let _ = client_io.read_to_end(&mut body).await;
     drop(client_io);
     handle.await.expect("join").expect("handle_stream");
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    flush_spawned_tasks().await;
 
     assert!(
         capture

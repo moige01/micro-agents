@@ -57,26 +57,6 @@ const HTTP_DEFAULT_PORT: u16 = 80;
 /// outstanding.
 const IN_FLIGHT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Returns `true` when `err` represents a benign HTTP/1.1 connection shutdown.
-///
-/// Hyper reports post-exchange `poll_shutdown` I/O failures through
-/// [`hyper::Error::is_shutdown`], such as when a peer closes both halves of a stream before TLS
-/// `close_notify` or socket shutdown completes.
-///
-/// # Examples
-///
-/// ```no_run
-/// # fn log_conn_error(err: &hyper::Error) {
-/// if !ma_proxy::proxy::is_benign_http_shutdown(err) {
-///     tracing::debug!(error = %err, "HTTP connection closed");
-/// }
-/// # }
-/// ```
-#[must_use]
-pub fn is_benign_http_shutdown(err: &hyper::Error) -> bool {
-    err.is_shutdown()
-}
-
 /// Reason recorded when the Credential Proxy triggers immediate Sandbox termination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxTermination {
@@ -346,7 +326,7 @@ impl CredentialProxy {
         tokio::select! {
             res = conn => {
                 if let Err(err) = res
-                    && !is_benign_http_shutdown(&err)
+                    && !err.is_shutdown()
                 {
                     tracing::debug!(error = %err, "Port 5002 proxy HTTP connection ended");
                 }
@@ -978,7 +958,7 @@ async fn run_selective_mitm<C>(
     tokio::select! {
         res = conn => {
             if let Err(err) = res
-                && !is_benign_http_shutdown(&err)
+                && !err.is_shutdown()
             {
                 tracing::debug!(host = %host, error = %err, "MITM HTTP connection closed");
             }
@@ -1318,7 +1298,7 @@ where
 
     tokio::spawn(async move {
         if let Err(err) = conn.await
-            && !is_benign_http_shutdown(&err)
+            && !err.is_shutdown()
         {
             tracing::debug!(error = %err, "upstream HTTP client connection ended");
         }

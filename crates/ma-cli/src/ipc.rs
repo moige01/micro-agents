@@ -225,7 +225,7 @@ where
         }
     });
     if let Err(err) = server_http1::Builder::new().serve_connection(io, svc).await
-        && !ma_proxy::proxy::is_benign_http_shutdown(&err)
+        && !err.is_shutdown()
     {
         tracing::debug!(%err, "Unix IPC connection closed");
     }
@@ -364,7 +364,9 @@ where
         )
     })??;
     tokio::spawn(async move {
-        if let Err(err) = conn.await {
+        if let Err(err) = conn.await
+            && !err.is_shutdown()
+        {
             tracing::debug!(%err, "local IPC client connection closed");
         }
     });
@@ -384,7 +386,7 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::io::AsyncWriteExt;
 
-    use super::{peer_is_authorized, serve_unix_ipc_stream};
+    use super::{handshake, peer_is_authorized, serve_unix_ipc_stream};
     use crate::test_util::{LogCapture, ShutdownFailStream};
 
     #[test]
@@ -453,6 +455,99 @@ mod tests {
                 .find_error_event("Unix IPC connection closed")
                 .is_some(),
             "genuine IPC HTTP failure must still log with err field: {:?}",
+            capture.events()
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unix_ipc_client_suppresses_benign_shutdown_and_logs_errors() {
+        use tokio::io::AsyncReadExt;
+
+        let capture = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        // 1. Benign shutdown on client IPC stream after completed exchange must not log.
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let fail_shutdown = Arc::new(AtomicBool::new(false));
+        let wrapped = ShutdownFailStream::new(client_io, Arc::clone(&fail_shutdown));
+        let mut sender = handshake(wrapped).await.expect("handshake");
+
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                if server_io.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                req_buf.push(byte[0]);
+            }
+            server_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+        });
+
+        fail_shutdown.store(true, Ordering::Release);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/ping")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("send_request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.expect("body");
+        drop(sender);
+        server_task.await.expect("server join");
+        tokio::task::yield_now().await;
+
+        assert!(
+            !capture.has_debug_or_higher("local IPC client connection closed"),
+            "benign IPC client shutdown must not log: {:?}",
+            capture.events()
+        );
+
+        // 2. Genuine write error while streaming request body after early 200 OK headers must log.
+        capture.clear();
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let mut sender = handshake(client_io).await.expect("handshake");
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = Vec::new();
+            let mut byte = [0_u8; 1];
+            while !req_buf.ends_with(b"\r\n\r\n") {
+                if server_io.read(&mut byte).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                req_buf.push(byte[0]);
+            }
+            server_io
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
+            drop(server_io);
+        });
+
+        // Send a 64 KiB body (larger than the 16 KiB duplex buffer) so the server sends early
+        // `200 OK` headers and drops the socket while the client connection task is still writing.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/upload")
+            .body(Full::new(Bytes::from(vec![b'x'; 64 * 1024])))
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("early 200 OK");
+        assert_eq!(resp.status(), StatusCode::OK);
+        drop(sender);
+        server_task.await.expect("server join");
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        assert!(
+            capture
+                .find_error_event("local IPC client connection closed")
+                .is_some(),
+            "genuine IPC client error must still log with err field: {:?}",
             capture.events()
         );
     }

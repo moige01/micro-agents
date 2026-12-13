@@ -692,7 +692,7 @@ async fn serve_http1_stream<S>(
         }
     };
     if let Err(err) = result
-        && !ma_proxy::proxy::is_benign_http_shutdown(&err)
+        && !err.is_shutdown()
     {
         tracing::debug!(%err, "HTTP connection closed");
     }
