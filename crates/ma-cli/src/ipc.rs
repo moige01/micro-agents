@@ -195,21 +195,7 @@ async fn bind_unix_ipc(
                         continue;
                     }
                     let router = app.clone();
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
-                            req.extensions_mut().insert(PeerIdentity { uid });
-                            let mut r = router.clone();
-                            async move {
-                                let (parts, body) = req.into_parts();
-                                let axum_req = Request::from_parts(parts, Body::new(body));
-                                r.call(axum_req).await
-                            }
-                        });
-                        if let Err(err) = server_http1::Builder::new().serve_connection(io, svc).await {
-                            tracing::debug!(%err, "Unix IPC connection closed");
-                        }
-                    });
+                    tokio::spawn(serve_unix_ipc_stream(stream, router, uid));
                 }
             }
         }
@@ -222,6 +208,27 @@ async fn bind_unix_ipc(
     });
 
     Ok(handle)
+}
+
+async fn serve_unix_ipc_stream<S>(stream: S, router: Router, uid: Option<u32>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let svc = hyper::service::service_fn(move |mut req: Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(PeerIdentity { uid });
+        let mut r = router.clone();
+        async move {
+            let (parts, body) = req.into_parts();
+            let axum_req = Request::from_parts(parts, Body::new(body));
+            r.call(axum_req).await
+        }
+    });
+    if let Err(err) = server_http1::Builder::new().serve_connection(io, svc).await
+        && !ma_proxy::proxy::is_benign_http_shutdown(&err)
+    {
+        tracing::debug!(%err, "Unix IPC connection closed");
+    }
 }
 
 /// Client for communicating with the local Operator API daemon over `runtime.sock`.
@@ -366,7 +373,19 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::peer_is_authorized;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::Router;
+    use axum::routing::get;
+    use bytes::Bytes;
+    use http::{Method, Request, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::io::AsyncWriteExt;
+
+    use super::{peer_is_authorized, serve_unix_ipc_stream};
+    use crate::test_util::{LogCapture, ShutdownFailStream};
 
     #[test]
     fn only_the_socket_owner_or_root_may_use_the_admin_socket() {
@@ -374,5 +393,67 @@ mod tests {
         assert!(peer_is_authorized(Some(0), 1000));
         assert!(!peer_is_authorized(Some(1001), 1000));
         assert!(!peer_is_authorized(None, 1000));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unix_ipc_suppresses_benign_shutdown_and_logs_errors() {
+        let capture = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        let router = Router::new().route("/ping", get(|| async { "pong" }));
+
+        // 1. Benign shutdown after completed exchange must not log.
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let fail_shutdown = Arc::new(AtomicBool::new(false));
+        let wrapped = ShutdownFailStream::new(server_io, Arc::clone(&fail_shutdown));
+        let server_task = tokio::spawn(serve_unix_ipc_stream(wrapped, router.clone(), Some(1000)));
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("handshake");
+        let conn_task = tokio::spawn(conn);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/ping")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("send_request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(body.as_ref(), b"pong");
+
+        fail_shutdown.store(true, Ordering::Release);
+        drop(sender);
+        let _ = conn_task.await;
+        server_task.await.expect("server join");
+
+        assert!(
+            !capture.has_debug_or_higher("Unix IPC connection closed"),
+            "benign IPC shutdown must not log: {:?}",
+            capture.events()
+        );
+        assert!(
+            !capture.has_debug_or_higher("error shutting down connection"),
+            "benign IPC shutdown error must be suppressed: {:?}",
+            capture.events()
+        );
+
+        // 2. Malformed HTTP on Unix IPC must still log with err field.
+        capture.clear();
+        let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(serve_unix_ipc_stream(server_io, router, Some(1000)));
+        client_io
+            .write_all(b"BAD_IPC_HTTP\r\n\r\n")
+            .await
+            .expect("write bad HTTP");
+        drop(client_io);
+        server_task.await.expect("server join");
+
+        assert!(
+            capture
+                .find_error_event("Unix IPC connection closed")
+                .is_some(),
+            "genuine IPC HTTP failure must still log with err field: {:?}",
+            capture.events()
+        );
     }
 }

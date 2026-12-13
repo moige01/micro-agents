@@ -4,3 +4,5 @@ pub mod cli;
 pub mod ipc;
 pub mod problem;
 pub mod server;
+#[cfg(test)]
+pub(crate) mod test_util;

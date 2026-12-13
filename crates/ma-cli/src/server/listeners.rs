@@ -691,7 +691,128 @@ async fn serve_http1_stream<S>(
             }
         }
     };
-    if let Err(err) = result {
+    if let Err(err) = result
+        && !ma_proxy::proxy::is_benign_http_shutdown(&err)
+    {
         tracing::debug!(%err, "HTTP connection closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::routing::get;
+    use bytes::Bytes;
+    use http::{Method, Request, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{ConnectionLimits, serve_http1_stream};
+    use crate::test_util::{LogCapture, ShutdownFailStream};
+
+    async fn send_ping_and_shut_down(
+        router: Router,
+        limits: ConnectionLimits,
+        cancel_for_drain: bool,
+    ) -> LogCapture {
+        let capture = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let fail_shutdown = Arc::new(AtomicBool::new(false));
+        let wrapped = ShutdownFailStream::new(server_io, Arc::clone(&fail_shutdown));
+        let shutdown = CancellationToken::new();
+        let server_task = tokio::spawn(serve_http1_stream(
+            wrapped,
+            router,
+            limits,
+            shutdown.clone(),
+        ));
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("handshake");
+        let conn_task = tokio::spawn(conn);
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/ping")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = sender.send_request(req).await.expect("send_request");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.expect("body");
+
+        fail_shutdown.store(true, Ordering::Release);
+        if cancel_for_drain {
+            shutdown.cancel();
+        }
+        drop(sender);
+        let _ = conn_task.await;
+        server_task.await.expect("server join");
+        capture
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_listener_suppresses_benign_shutdown_and_logs_errors() {
+        let router = Router::new().route("/ping", get(|| async { "pong" }));
+        let limits = ConnectionLimits::default();
+
+        let capture = send_ping_and_shut_down(router.clone(), limits, false).await;
+        assert!(
+            !capture.has_debug_or_higher("HTTP connection closed"),
+            "benign HTTP listener shutdown must not log: {:?}",
+            capture.events()
+        );
+        assert!(
+            !capture.has_debug_or_higher("error shutting down connection"),
+            "benign HTTP listener shutdown error must be suppressed: {:?}",
+            capture.events()
+        );
+
+        let drain_limits = ConnectionLimits {
+            drain_timeout: Duration::from_secs(2),
+            ..ConnectionLimits::default()
+        };
+        let drain_capture = send_ping_and_shut_down(router.clone(), drain_limits, true).await;
+        assert!(
+            !drain_capture.has_debug_or_higher("HTTP connection closed"),
+            "benign HTTP graceful drain shutdown must not log: {:?}",
+            drain_capture.events()
+        );
+        assert!(
+            !drain_capture.has_debug_or_higher("error shutting down connection"),
+            "benign HTTP graceful drain shutdown error must be suppressed: {:?}",
+            drain_capture.events()
+        );
+
+        let error_capture = LogCapture::default();
+        let _guard = tracing::subscriber::set_default(error_capture.clone());
+        let (mut client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(serve_http1_stream(
+            server_io,
+            router,
+            limits,
+            CancellationToken::new(),
+        ));
+        client_io
+            .write_all(b"NOT_HTTP\r\n\r\n")
+            .await
+            .expect("write bad HTTP");
+        drop(client_io);
+        server_task.await.expect("server join");
+
+        assert!(
+            error_capture
+                .find_error_event("HTTP connection closed")
+                .is_some(),
+            "genuine HTTP listener failure must still log with err field: {:?}",
+            error_capture.events()
+        );
     }
 }
