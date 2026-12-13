@@ -8,7 +8,7 @@ without ad-hoc PowerShell quoting.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("sync", "linux", "rebuild-cli", "rebuild-guest", "test-kvm", "miri")]
+    [ValidateSet("sync", "linux", "rebuild-cli", "rebuild-guest", "test-kvm", "test-kvm-jailer", "miri")]
     [string]$Action,
 
     [Parameter(Mandatory = $false)]
@@ -48,6 +48,18 @@ REPO_WSL="$HOME/src/micro-agents"
 ASSETS_STAGE="$HOME/assets"
 ARCH="$(uname -m)"
 MUSL_TARGET="${ARCH}-unknown-linux-musl"
+
+resolve_kvm_env() {
+  export MICRO_AGENTS_KVM_TESTS=1
+  export MICRO_AGENTS_KVM_ASSETS_DIR="${MICRO_AGENTS_KVM_ASSETS_DIR:-/var/lib/micro-agents/assets}"
+  if [[ -z "${MICRO_AGENTS_KVM_ROOTFS:-}" && ! -f "${MICRO_AGENTS_KVM_ASSETS_DIR}/rootfs.ext4" ]]; then
+    local discovered_rootfs
+    discovered_rootfs="$(find /var/lib/micro-agents/images -maxdepth 1 -type f -name '*.ext4' 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$discovered_rootfs" ]]; then
+      export MICRO_AGENTS_KVM_ROOTFS="$discovered_rootfs"
+    fi
+  fi
+}
 
 sync_workspace() {
   echo "==> Syncing workspace (Cargo.toml, Cargo.lock, rust-toolchain.toml, crates/, .agents/) to ${REPO_WSL}..."
@@ -124,7 +136,22 @@ case "$ACTION" in
     ;;
   test-kvm)
     echo "==> Running real Firecracker /dev/kvm integration tests..."
-    MICRO_AGENTS_KVM_TESTS=1 cargo test -p ma-vmm --test firecracker_kvm --all-features --locked -- --ignored --nocapture
+    resolve_kvm_env
+    cargo test -p ma-vmm --test firecracker_kvm --all-features --locked -- --ignored --nocapture
+    ;;
+  test-kvm-jailer)
+    echo "==> Running real Firecracker /dev/kvm jailer integration tests as root..."
+    resolve_kvm_env
+    KVM_ENV=(
+      "RUSTUP_HOME=$HOME/.rustup"
+      "CARGO_HOME=$HOME/.cargo"
+      "MICRO_AGENTS_KVM_TESTS=1"
+      "MICRO_AGENTS_KVM_ASSETS_DIR=$MICRO_AGENTS_KVM_ASSETS_DIR"
+    )
+    if [[ -n "${MICRO_AGENTS_KVM_ROOTFS:-}" ]]; then
+      KVM_ENV+=("MICRO_AGENTS_KVM_ROOTFS=$MICRO_AGENTS_KVM_ROOTFS")
+    fi
+    sudo env "${KVM_ENV[@]}" "$HOME/.cargo/bin/cargo" test -p ma-vmm --test firecracker_kvm --all-features --locked real_firecracker_jailer_ -- --ignored --nocapture
     ;;
   miri)
     if ! cargo "+${MIRI_TOOLCHAIN}" miri --version >/dev/null 2>&1; then

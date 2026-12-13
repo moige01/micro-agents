@@ -88,6 +88,11 @@ fmt-check:
 check:
     {{cargo}} check --workspace --all-targets --all-features --locked
 
+# Typecheck with default features only (catches missing `#[cfg(feature = "test-util")]` gates)
+check-default-features:
+    {{cargo}} check --workspace --all-targets --locked
+    {{ if os() != "linux" { cargo + " check --target " + target_linux + " --all-targets --locked " + pure_rust_crates } else { "true" } }}
+
 # Run Clippy with all warnings denied across the entire workspace
 clippy:
     {{cargo}} clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -161,8 +166,8 @@ check-linux:
 check-macos:
     @{{just_cmd}} {{ if os() == "macos" { "clippy" } else { "check-target " + target_macos } }}
 
-# Run fmt + clippy across Windows, Linux (gnu + musl), and macOS (use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
-check-all-os: fmt-check check-skills check-windows check-linux check-musl check-macos
+# Run fmt + clippy across Windows, Linux (gnu + musl), and macOS plus default-features check (use `just linux-wsl` on Windows for #[cfg(unix)] in ma-cli)
+check-all-os: fmt-check check-skills check-default-features check-windows check-linux check-musl check-macos
 
 # ---------------------------------------------------------------------------
 # Per-OS build, check, and test recipes
@@ -204,6 +209,11 @@ wsl-rebuild-guest distro=wsl_sandbox_distro:
 [windows]
 test-kvm-wsl distro=wsl_sandbox_distro:
     pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action test-kvm -Distro "{{distro}}"
+
+# Sync and run real Firecracker /dev/kvm jailer integration tests (as root) inside WSL2 ma-sandbox
+[windows]
+test-kvm-jailer-wsl distro=wsl_sandbox_distro:
+    pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/wsl-sandbox.ps1 -Action test-kvm-jailer -Distro "{{distro}}"
 
 # ---------------------------------------------------------------------------
 # Miri: undefined-behavior detection for unsafe code (nightly toolchain)
