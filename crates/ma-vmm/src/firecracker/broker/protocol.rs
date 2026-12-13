@@ -49,7 +49,7 @@ pub struct BrokerConfig {
 /// directory checks succeed even when `runtime_dir` defaults to `.micro-agents`.
 #[must_use]
 pub(crate) fn absolutize_host_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
+    if path.is_absolute() || path.has_root() {
         path.to_path_buf()
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
