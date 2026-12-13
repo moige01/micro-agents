@@ -68,23 +68,16 @@ pub fn mach_abs_to_ns(ticks: u64, numer: u32, denom: u32) -> u64 {
 /// Measures the host disk footprint of `<runtime_dir>/sandboxes/<sandbox_id>/scratch.ext4`.
 #[must_use]
 pub fn measure_scratch_disk_bytes(scratch_path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
     let Ok(meta) = fs::metadata(scratch_path) else {
         return 0;
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let allocated = meta.blocks().saturating_mul(512);
-        let logical = meta.len();
-        if allocated > 0 && allocated < logical {
-            return allocated;
-        }
-        logical
+    let allocated = meta.blocks().saturating_mul(512);
+    let logical = meta.len();
+    if allocated > 0 && allocated < logical {
+        return allocated;
     }
-    #[cfg(not(unix))]
-    {
-        meta.len()
-    }
+    logical
 }
 
 /// Queries live macOS `proc_pid_rusage(pid, RUSAGE_INFO_V6, ...)` for `pid`.

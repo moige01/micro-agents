@@ -192,7 +192,6 @@ fn jailer_cgroup_parent_dir_honours_mount_override_and_skips_v1() {
     assert_eq!(jailer_cgroup_parent_dir(fc, &jailer(None, 1)), None);
 }
 
-#[cfg(unix)]
 mod unix_staging {
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

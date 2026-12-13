@@ -144,7 +144,7 @@ A context with a token must use `https://`; plain `http://` is accepted only for
 
 ### Fast Local Testing (No Virtualization)
 
-Works natively on Linux, macOS, and Windows using the `fake` backend:
+Works on Linux, WSL 2, and macOS using the `fake` backend:
 
 ```bash
 # 1. Validate manifests (--dev relaxes @sha256 OCI digest pinning)
@@ -178,7 +178,7 @@ systemd-run --user --scope -- micro-agents dev --manifests ./my-project --backen
 micro-agents dev --manifests ./my-project --backend vz            # macOS
 ```
 
-> **Windows vs WSL 2 note**: `micro-agents` runs natively on Windows for `validate`, `dev --backend fake`, and managing remote daemons via `--context`. To run real **Firecracker** KVM **Sandboxes**, run `micro-agents` inside **WSL 2 (Linux)** with `--runtime-dir` on a native Linux filesystem (e.g., `~/.local/share/micro-agents` or `/var/lib/micro-agents`, never `/mnt/c/...`).
+> **Windows / WSL 2 note**: `micro-agents` targets Unix hosts (**Linux**, **WSL 2**, and **macOS**) exclusively. On Windows, run `micro-agents` (for `validate`, `dev --backend fake`, `--context`, and **Firecracker** KVM **Sandboxes**) inside **WSL 2 (Linux)** with `--runtime-dir` on a native Linux filesystem (e.g., `~/.local/share/micro-agents` or `/var/lib/micro-agents`, never `/mnt/c/...`).
 
 ### Production Deployment (`daemon`)
 

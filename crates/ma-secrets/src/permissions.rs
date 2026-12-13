@@ -1,33 +1,22 @@
-//! Cross-platform file permission helpers for secret material (`0600` on Unix).
+//! File permission helpers for secret material (`0600`).
 
 use std::fs;
 use std::io;
-#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rand::RngCore;
 
-/// Restricts `path` permissions to owner-read/write (`0600`) on Unix platforms.
-///
-/// On non-Unix platforms (such as Windows), this logs a debug trace and succeeds so
-/// cross-platform tests and local development remain functional.
+/// Restricts `path` permissions to owner-read/write (`0600`).
 ///
 /// # Errors
 ///
-/// Returns an I/O error if setting filesystem permissions fails on Unix.
+/// Returns an I/O error if setting filesystem permissions fails.
 pub fn set_owner_only_permissions(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    #[cfg(not(unix))]
-    tracing::debug!(
-        path = %path.display(),
-        "skipping POSIX 0600 chmod on non-Unix host"
-    );
-    Ok(())
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
-/// Atomically writes `bytes` to `path` with owner-only (`0600` on Unix) permissions.
+/// Atomically writes `bytes` to `path` with owner-only (`0600`) permissions.
 ///
 /// Writes into a unique temporary file in the same parent directory, applies `0600`
 /// permissions, syncs the file to disk, and atomically renames it into place.
@@ -72,8 +61,6 @@ pub fn atomic_write_owner_only(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn open_temp_file(path: &Path) -> io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
+    opts.write(true).create_new(true).mode(0o600);
     opts.open(path)
 }

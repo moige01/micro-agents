@@ -167,15 +167,8 @@ impl DoctorEnvironment for SystemDoctorEnvironment {
     }
 
     fn file_is_executable(&self, path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            path.is_file() && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            path.is_file()
-        }
+        use std::os::unix::fs::PermissionsExt;
+        path.is_file() && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
 }
 

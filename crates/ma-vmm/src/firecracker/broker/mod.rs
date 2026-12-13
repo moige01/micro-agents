@@ -5,7 +5,6 @@ mod pinning;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod server;
-#[cfg(unix)]
 mod transport;
 mod uid_pool;
 
@@ -28,7 +27,6 @@ pub use server::{
     JailBroker, JailBrokerServer, JailedSpawnRequest, JailedSpawnResponse, SocketJailBrokerClient,
     run_broker_loop,
 };
-#[cfg(unix)]
 #[doc(inline)]
 pub use transport::{create_unix_socketpair, recv_msg_with_fds, send_msg_with_fds};
 #[doc(inline)]

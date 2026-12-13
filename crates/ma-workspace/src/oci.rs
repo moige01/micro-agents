@@ -920,14 +920,7 @@ fn unpack_tar_reader<R: Read>(
                     fs::create_dir_all(parent)?;
                 }
                 remove_if_exists(&dest)?;
-                #[cfg(unix)]
                 std::os::unix::fs::symlink(&target, &dest)?;
-                #[cfg(windows)]
-                {
-                    if std::os::windows::fs::symlink_file(&target, &dest).is_err() {
-                        fs::write(&dest, target.to_string_lossy().as_bytes())?;
-                    }
-                }
             }
             tar::EntryType::Link => {
                 let target = entry.link_name()?.ok_or_else(|| {
@@ -1015,21 +1008,11 @@ fn ensure_no_symlink_below(
 ///
 /// The owner keeps read access (and traverse/write on directories) so the unpacker and the
 /// block image builder, both running as the daemon user, can still read the staged tree.
-#[cfg(unix)]
 fn apply_entry_mode(path: &Path, mode: u32, is_dir: bool) -> Result<(), WorkspaceError> {
     use std::os::unix::fs::PermissionsExt;
     let owner_floor = if is_dir { 0o700 } else { 0o400 };
     let mode = (mode & 0o777) | owner_floor;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "shares the unix signature, where setting permissions can fail"
-)]
-fn apply_entry_mode(_path: &Path, _mode: u32, _is_dir: bool) -> Result<(), WorkspaceError> {
     Ok(())
 }
 
@@ -1179,7 +1162,6 @@ mod tests {
         Ok(unpacked)
     }
 
-    #[cfg(unix)]
     #[test]
     fn chained_symlinks_cannot_redirect_writes_outside_rootfs() {
         let tmp = TempDir::new().unwrap();
@@ -1201,7 +1183,6 @@ mod tests {
         assert!(!tmp.path().join("escape.txt").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn whiteouts_and_hardlinks_never_traverse_symlinks() {
         let tmp = TempDir::new().unwrap();
@@ -1249,7 +1230,6 @@ mod tests {
         assert!(rootfs.join("keep").is_dir());
     }
 
-    #[cfg(unix)]
     #[test]
     fn absolute_symlinks_are_preserved_as_links() {
         let tmp = TempDir::new().unwrap();
@@ -1292,7 +1272,6 @@ mod tests {
         assert!(err.is_quota_exceeded(), "{err}");
     }
 
-    #[cfg(unix)]
     #[test]
     fn regular_file_modes_are_applied_without_setuid_bits() {
         use std::os::unix::fs::PermissionsExt;

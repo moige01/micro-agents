@@ -74,8 +74,8 @@ pub trait HostTransport: Send + Sync {
     fn connect_port(&self, port: u32) -> Result<Box<dyn HostStream>, SupervisorError>;
 }
 
-/// Cross-platform TCP transport mapping logical Guest-to-Host ports (`5001`–`5005`) to loopback
-/// socket addresses for deterministic tests on Windows, macOS, and Linux.
+/// TCP transport mapping logical Guest-to-Host ports (`5001`–`5005`) to loopback socket addresses
+/// for deterministic tests on Linux and macOS.
 #[derive(Debug, Clone, Default)]
 pub struct TcpHostTransport {
     ports: BTreeMap<u32, SocketAddr>,

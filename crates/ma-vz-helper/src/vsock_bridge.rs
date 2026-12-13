@@ -151,30 +151,20 @@ impl VsockBridgeRouter {
                     })?
             }
             VsockEndpoint::UnixSocket { path } => {
-                #[cfg(unix)]
-                {
-                    let mut host_stream =
-                        tokio::net::UnixStream::connect(path).await.map_err(|err| {
-                            VzHelperError::bridge(format!(
-                                "failed connecting host UDS '{}' for port {port}: {err}",
-                                path.display()
-                            ))
-                        })?;
-                    copy_bidirectional(&mut guest_stream, &mut host_stream)
-                        .await
-                        .map_err(|err| {
-                            VzHelperError::bridge(format!(
-                                "bidirectional stream copy failed on port {port}: {err}"
-                            ))
-                        })?
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = path;
-                    return Err(VzHelperError::unsupported(
-                        "Unix domain socket vsock bridge endpoints require Unix/macOS",
-                    ));
-                }
+                let mut host_stream =
+                    tokio::net::UnixStream::connect(path).await.map_err(|err| {
+                        VzHelperError::bridge(format!(
+                            "failed connecting host UDS '{}' for port {port}: {err}",
+                            path.display()
+                        ))
+                    })?;
+                copy_bidirectional(&mut guest_stream, &mut host_stream)
+                    .await
+                    .map_err(|err| {
+                        VzHelperError::bridge(format!(
+                            "bidirectional stream copy failed on port {port}: {err}"
+                        ))
+                    })?
             }
         };
 

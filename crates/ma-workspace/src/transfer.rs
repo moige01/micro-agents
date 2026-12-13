@@ -1150,40 +1150,21 @@ fn open_verified_harvest_file(path: &Path) -> Result<(File, u64), WorkspaceError
     Ok((file, opened.len()))
 }
 
-#[cfg(unix)]
 fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-#[cfg(not(unix))]
-fn same_inode(_a: &fs::Metadata, _b: &fs::Metadata) -> bool {
-    true
-}
-
-#[cfg(unix)]
 fn hard_link_count(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.nlink()
 }
 
-#[cfg(not(unix))]
-fn hard_link_count(_meta: &fs::Metadata) -> u64 {
-    1
-}
-
-#[cfg(unix)]
 fn metadata_dev_id(meta: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.dev()
 }
 
-#[cfg(not(unix))]
-fn metadata_dev_id(_meta: &fs::Metadata) -> u64 {
-    0
-}
-
-#[cfg(unix)]
 fn inspect_path_safety(
     path: &Path,
     root_dev_id: u64,
@@ -1195,21 +1176,6 @@ fn inspect_path_safety(
         is_regular_file: meta.file_type().is_file(),
         nlink: meta.nlink(),
         dev_id: meta.dev(),
-        root_dev_id,
-    })
-}
-
-#[cfg(not(unix))]
-fn inspect_path_safety(
-    path: &Path,
-    root_dev_id: u64,
-) -> Result<FileSafetyMetadata, WorkspaceError> {
-    let meta = fs::symlink_metadata(path)?;
-    Ok(FileSafetyMetadata {
-        is_symlink: meta.file_type().is_symlink(),
-        is_regular_file: meta.file_type().is_file(),
-        nlink: 1,
-        dev_id: root_dev_id,
         root_dev_id,
     })
 }
@@ -1228,7 +1194,6 @@ mod tests {
         assert_eq!(len, 11);
     }
 
-    #[cfg(unix)]
     #[test]
     fn harvest_files_swapped_for_symlinks_or_hardlinks_are_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -135,7 +135,6 @@ impl JailLayout {
 /// # Errors
 ///
 /// Returns an I/O error if linking, copying, or changing ownership fails.
-#[cfg(unix)]
 pub fn stage_read_only_input(
     source: &Path,
     destination: &Path,

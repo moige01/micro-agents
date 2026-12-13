@@ -93,11 +93,7 @@ fn find_git_http_backend() -> PathBuf {
         .expect("git --exec-path must execute");
     assert!(out.status.success());
     let exec_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let exe = if cfg!(windows) {
-        exec_dir.join("git-http-backend.exe")
-    } else {
-        exec_dir.join("git-http-backend")
-    };
+    let exe = exec_dir.join("git-http-backend");
     assert!(
         exe.exists(),
         "git-http-backend missing at {}",

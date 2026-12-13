@@ -337,7 +337,7 @@ pub struct OperatorTokenConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OperatorListenerConfig {
-    /// Local Unix domain socket path (or loopback rendezvous file on Windows).
+    /// Local Unix domain socket path.
     pub uds_path: Option<PathBuf>,
     /// Optional HTTP bind address (`host:port`).
     pub http_bind: Option<String>,

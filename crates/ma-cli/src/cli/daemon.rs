@@ -154,7 +154,6 @@ pub async fn execute_with_session(
         "micro-agents daemon listening"
     );
 
-    #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sighup = signal(SignalKind::hangup())?;
@@ -174,9 +173,6 @@ pub async fn execute_with_session(
             }
         }
     }
-
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
 
     handle.shutdown().await?;
     Ok("Daemon stopped cleanly.".to_owned())

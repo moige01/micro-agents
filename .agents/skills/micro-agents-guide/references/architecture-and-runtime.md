@@ -127,7 +127,7 @@ Default is `.micro-agents` (typical production: `/var/lib/micro-agents`; local L
 | --- | --- | --- | --- |
 | **`firecracker`** | Linux & WSL 2 (Tier 1) | Spawns one pinned Firecracker (`v1.10.1`) KVM process per **Sandbox** inside a delegated `cgroup v2` leaf (`memory.oom.group=1`) with default strict seccomp and `PR_SET_PDEATHSIG(SIGKILL)`. Supports `isolation_mode = "direct"` (rootless default) or `"jailer"` (hardened chroot/UID for Linux VPS). | `firecracker`, `vmlinux`, `initramfs.cpio.gz` (plus `jailer` for `jailer` mode). |
 | **`vz`** | macOS (Tier 2) | Uses Apple `Virtualization.framework` via dedicated `micro-agents-vz-helper` signed with `com.apple.security.virtualization`, parent-death watchdog, and `VZVirtioSocketDevice` Unix socket bridging. On `SIGTERM`/`SIGINT` the helper asks the guest to stop and forces the stop after `2s`; on parent death it forces the stop immediately. | `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`. |
-| **`fake`** | Any OS (Linux / macOS / Windows) | In-process simulated backend requiring no hypervisor. Default in `micro-agents dev` for fast local testing of **Flows** and manifests. | None. |
+| **`fake`** | Unix (Linux / WSL 2 / macOS) | In-process simulated backend requiring no hypervisor. Default in `micro-agents dev` for fast local testing of **Flows** and manifests. | None. |
 
 Both real backends create the sparse `ext4` scratch disk with `mke2fs` (e2fsprogs) at spawn; it must be on `PATH` (Homebrew `e2fsprogs` paths are also searched on macOS).
 

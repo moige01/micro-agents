@@ -124,7 +124,7 @@ Enforce all static invariants while writing:
   Append `--dev` only for a dev bundle (see above).
 
 - **Windows without `ma-sandbox`** (user declined in Step 1):
-  Validate locally if `micro-agents` is available, or verify every field manually against [`references/manifest-schemas.md`](./references/manifest-schemas.md) and note that full Linux runtime validation awaits `ma-sandbox`.
+  Verify every field manually against [`references/manifest-schemas.md`](./references/manifest-schemas.md) and note that `micro-agents validate` only runs on Unix (Linux / WSL 2 / macOS), so runtime validation awaits `ma-sandbox`.
 
 If validation reports any issue, fix the affected manifest(s), re-sync (on Windows), and re-run validation until exit code `0`.
 

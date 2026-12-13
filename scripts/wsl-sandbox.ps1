@@ -8,7 +8,7 @@ without ad-hoc PowerShell quoting.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("sync", "linux", "rebuild-cli", "rebuild-guest", "test-kvm", "test-kvm-jailer", "miri")]
+    [ValidateSet("sync", "linux", "check-all-os", "rebuild-cli", "rebuild-guest", "test-kvm", "test-kvm-jailer", "miri")]
     [string]$Action,
 
     [Parameter(Mandatory = $false)]
@@ -89,6 +89,22 @@ case "$ACTION" in
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
     echo "==> cargo test (Linux)"
     cargo test --workspace --all-features --locked
+    ;;
+  check-all-os)
+    rustup component add rustfmt clippy >/dev/null
+    rustup target add "${ARCH}-unknown-linux-musl" aarch64-apple-darwin >/dev/null
+    echo "==> cargo fmt --check"
+    cargo fmt --all -- --check
+    echo "==> cargo check (default features)"
+    cargo check --workspace --all-targets --locked
+    echo "==> cargo clippy (Linux, all targets and features)"
+    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    echo "==> cargo clippy (static Linux musl guest binaries)"
+    cargo clippy --target "${ARCH}-unknown-linux-musl" --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
+    cargo clippy --target "${ARCH}-unknown-linux-musl" --bins --all-features --locked -p ma-consult-bin -- -D warnings
+    echo "==> cargo clippy (macOS cross-check)"
+    cargo clippy --target aarch64-apple-darwin --all-targets --all-features --locked -p ma-proto -p ma-core -p ma-vmm -p ma-vz-helper -p ma-guest-supervisor -- -D warnings
+    cargo clippy --target aarch64-apple-darwin --bins --all-features --locked -p ma-consult-bin -- -D warnings
     ;;
   rebuild-cli)
     echo "==> Running Linux tests (ma-vmm, ma-scheduler, ma-guest-supervisor)..."

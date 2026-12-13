@@ -633,7 +633,6 @@ async fn fetch_asset_bytes(client: &reqwest::Client, source: &AssetSource) -> Re
     }
 }
 
-#[cfg(unix)]
 fn set_asset_permissions(path: &Path, executable: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = if executable { 0o755 } else { 0o644 };
@@ -644,15 +643,6 @@ fn set_asset_permissions(path: &Path, executable: bool) -> Result<()> {
             path.display()
         )
     })
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "matches the Unix signature where chmod returns Result"
-)]
-fn set_asset_permissions(_path: &Path, _executable: bool) -> Result<()> {
-    Ok(())
 }
 
 pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {

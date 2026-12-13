@@ -4,6 +4,11 @@
 //! port frames messages as `[u32_be length <= MAX_PORT_FRAME_LEN][CBOR payload]`,
 //! validating the declared frame length before allocating a receive buffer.
 
+#[cfg(not(unix))]
+compile_error!(
+    "micro-agents only supports Unix hosts (Linux and macOS); on Windows, build and run inside WSL 2 (`just linux-wsl`)."
+);
+
 use std::backtrace::Backtrace;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};

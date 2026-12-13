@@ -951,7 +951,6 @@ pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{}", handle.startup_banner()).and_then(|()| stdout.flush());
 
-    #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate())?;
@@ -960,8 +959,6 @@ pub async fn execute(args: &DevArgs, config: RuntimeConfig) -> Result<String> {
             _ = sigterm.recv() => {}
         }
     }
-    #[cfg(not(unix))]
-    tokio::signal::ctrl_c().await?;
 
     handle.shutdown().await?;
     Ok("Dev runtime stopped cleanly.".to_owned())

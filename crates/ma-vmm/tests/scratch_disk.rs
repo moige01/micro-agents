@@ -27,7 +27,6 @@ async fn scratch_file_is_sized_before_formatting() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn scratch_size_is_raised_to_the_minimum() {
     let tmp = tempfile::tempdir().unwrap();
@@ -43,7 +42,6 @@ async fn scratch_size_is_raised_to_the_minimum() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn failing_mke2fs_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();

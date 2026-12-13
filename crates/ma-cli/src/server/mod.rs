@@ -532,7 +532,7 @@ pub async fn start_daemon_with_options(
     let action_executor_handle = app_state.action_executor.clone();
     let audit_handle = Arc::clone(&app_state.audit);
 
-    // 1. Local Operator IPC (UDS on Unix; authenticated loopback rendezvous on Windows)
+    // 1. Local Operator IPC (Unix domain socket)
     let uds_router =
         build_operator_uds_router(app_state.clone(), idempotency.clone(), reload.clone());
     tasks.push(bind_local_ipc(sock_path.clone(), uds_router, shutdown.clone()).await?);

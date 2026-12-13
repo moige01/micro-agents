@@ -107,36 +107,3 @@ async fn shutdown_leaves_a_socket_path_that_now_belongs_to_someone_else() {
     handle.await.unwrap().unwrap();
     assert_eq!(fs::read(&sock).unwrap(), b"foreign daemon");
 }
-
-#[cfg(windows)]
-#[tokio::test]
-async fn windows_requests_without_the_rendezvous_token_are_unauthorized() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let tmp = TempDir::new().unwrap();
-    let sock = tmp.path().join("run").join("runtime.sock");
-    let shutdown = CancellationToken::new();
-    let handle = bind_local_ipc(sock.clone(), echo_router(), shutdown.clone())
-        .await
-        .unwrap();
-
-    let rendezvous: serde_json::Value = serde_json::from_slice(&fs::read(&sock).unwrap()).unwrap();
-    let addr = rendezvous["addr"].as_str().unwrap();
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            b"GET /echo-idempotency HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let text = String::from_utf8_lossy(&raw);
-    assert!(
-        text.starts_with("HTTP/1.1 401"),
-        "unexpected response: {text}"
-    );
-
-    shutdown.cancel();
-    handle.await.unwrap().unwrap();
-}

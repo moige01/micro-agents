@@ -335,7 +335,7 @@ pub fn load_cli_config(path: &Path, must_exist: bool) -> Result<CliConfig, CliEr
 /// Concrete transport resolved for an Operator API CLI invocation.
 #[derive(Clone)]
 pub enum OperatorClient {
-    /// Local Unix domain socket (or Windows loopback rendezvous file).
+    /// Local Unix domain socket.
     LocalUds(PathBuf),
     /// Remote authenticated Operator HTTP/HTTPS endpoint.
     RemoteHttp {

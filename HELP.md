@@ -306,7 +306,7 @@ Los manifiestos nunca contienen claves ni tokens; solo referencian el nombre de 
 | --- | --- | --- | --- |
 | **`firecracker`** | Linux y WSL 2 (Tier 1) | Lanza un proceso Firecracker KVM por Sandbox. Asigna una hoja de `cgroup v2` (`memory.oom.group=1`), `PR_SET_PDEATHSIG(SIGKILL)` y soporta `isolation_mode = "direct"` (rootless con seccomp) o `"jailer"` (chroot/UID endurecido para VPS Linux). | `firecracker`, `vmlinux`, `initramfs.cpio.gz` (y `jailer` si se usa modo `jailer`). |
 | **`vz`** | macOS (Tier 2) | Usa Apple `Virtualization.framework` a través de un subproceso auxiliar dedicado (`micro-agents-vz-helper`) firmado con el entitlement `com.apple.security.virtualization` (verificado con `codesign`), monitor de muerte del padre y puente `VZVirtioSocketDevice` hacia sockets Unix locales. | `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`. |
-| **`fake`** | Cualquier OS (Linux/macOS/Windows) | Backend simulado en proceso (`FakeSandboxBackend`) que ejecuta sin hypervisor. Es el valor por defecto en `micro-agents dev` para pruebas rápidas de Flows y manifiestos. | Ninguno. |
+| **`fake`** | Unix (Linux / WSL 2 / macOS) | Backend simulado en proceso (`FakeSandboxBackend`) que ejecuta sin hypervisor. Es el valor por defecto en `micro-agents dev` para pruebas rápidas de Flows y manifiestos. | Ninguno. |
 
 ### Contrato de los 5 puertos `virtio-vsock` (100% Guest → Host)
 
@@ -945,8 +945,7 @@ cargo build --release --workspace
 
 El ejecutable resultante queda en:
 
-- **Linux / macOS**: `./target/release/micro-agents` (o `./target/debug/micro-agents`)
-- **Windows**: `.\target\release\micro-agents.exe` (o `.\target\debug\micro-agents.exe`)
+- **Linux / WSL 2 / macOS**: `./target/release/micro-agents` (o `./target/debug/micro-agents`)
 
 ### 3. Compilar los binarios auxiliares (Guest `initramfs` y macOS `vz`)
 
@@ -990,10 +989,6 @@ Tienes tres formas de usar el ejecutable:
    # Linux / macOS / WSL 2
    ./target/release/micro-agents --help
    ./target/release/micro-agents validate examples/v1-reference-scenario
-
-   # Windows (PowerShell)
-   .\target\release\micro-agents.exe --help
-   .\target\release\micro-agents.exe validate examples/v1-reference-scenario
    ```
 
 3. **Ejecutar sin instalar vía `cargo run`** (útil durante el desarrollo):
@@ -1003,7 +998,7 @@ Tienes tres formas de usar el ejecutable:
    cargo run -p ma-cli -- dev --manifests examples/v1-reference-scenario --backend fake
    ```
 
-> **Nota para Windows**: `micro-agents.exe` funciona de forma nativa para validar manifiestos, correr `dev --backend fake` o administrar daemons remotos con `--context`. Para ejecutar Sandboxes reales con **Firecracker KVM**, compila y ejecuta `micro-agents` dentro de **WSL 2 (Linux)** apuntando `runtime_dir` a un sistema de archivos Linux nativo (por ejemplo `~/.local/share/micro-agents` o `/var/lib/micro-agents`, nunca `/mnt/c/...`).
+> **Nota para Windows (WSL 2)**: `micro-agents` solo compila y se ejecuta en entornos Unix (**Linux**, **WSL 2** y **macOS**). En Windows, compila y ejecuta `micro-agents` dentro de **WSL 2 (Linux)** apuntando `runtime_dir` a un sistema de archivos Linux nativo (por ejemplo `~/.local/share/micro-agents` o `/var/lib/micro-agents`, nunca `/mnt/c/...`).
 
 ### 5. Ejecutar pruebas
 

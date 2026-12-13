@@ -60,7 +60,7 @@ pub trait BlockImageBuilder: Send + Sync + std::fmt::Debug {
 
 /// Pure-Rust deterministic UID-normalized tar archive block builder.
 ///
-/// Works natively across Windows, Linux, and macOS for `FakeSandboxBackend` and tests.
+/// Works across Linux and macOS for `FakeSandboxBackend` and tests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ArchiveBlockBuilder;
 
@@ -435,10 +435,6 @@ fn write_deterministic_tar(
 }
 
 fn atomic_replace(tmp_path: &Path, dest: &Path) -> Result<(), WorkspaceError> {
-    #[cfg(windows)]
-    if dest.exists() {
-        fs::remove_file(dest)?;
-    }
     fs::rename(tmp_path, dest)?;
     Ok(())
 }
@@ -533,7 +529,6 @@ fn validate_relative_symlink_within_root(
     Ok(())
 }
 
-#[cfg(unix)]
 fn normalized_file_mode(meta: &fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     if meta.permissions().mode() & 0o111 != 0 {
@@ -543,25 +538,8 @@ fn normalized_file_mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
-#[cfg(not(unix))]
-fn normalized_file_mode(_meta: &fs::Metadata) -> u32 {
-    0o644
-}
-
-#[cfg(unix)]
 fn create_symlink(target: &Path, link_path: &Path) -> Result<(), WorkspaceError> {
     std::os::unix::fs::symlink(target, link_path)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, link_path: &Path) -> Result<(), WorkspaceError> {
-    // On Windows without Developer Mode, symlink creation may fail with ERROR_PRIVILEGE_NOT_HELD;
-    // try file symlink first and fall back to copying target content only when unavailable.
-    if std::os::windows::fs::symlink_file(target, link_path).is_ok() {
-        return Ok(());
-    }
-    fs::write(link_path, target.to_string_lossy().as_bytes())?;
     Ok(())
 }
 

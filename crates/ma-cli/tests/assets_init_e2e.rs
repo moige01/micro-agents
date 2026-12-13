@@ -929,7 +929,6 @@ async fn binary_assets_init_uses_cwd_defaults_and_returns_semantic_exit_codes() 
     assert!(!empty_dir.join("assets.json").exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn auto_url_mode_preserves_colocated_symlink_filename_without_resolving_target_dir() {
     use std::os::unix::fs::symlink;

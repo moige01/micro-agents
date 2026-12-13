@@ -607,15 +607,7 @@ fn send_sigkill_to_cgroup_procs(path: &Path) -> io::Result<()> {
 }
 
 fn is_ebusy(err: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(libc::EBUSY)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = err;
-        false
-    }
+    err.raw_os_error() == Some(libc::EBUSY)
 }
 
 fn retry_remove_dir_with(
