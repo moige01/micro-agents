@@ -26,7 +26,6 @@ use super::protocol::{
 };
 use super::transport::{recv_msg_with_fds, send_msg_with_fds};
 use super::uid_pool::UidPool;
-use crate::firecracker::api::VmPlanInput;
 use crate::firecracker::backend::{
     ALL_VSOCK_PORTS, reap_stale_jailer_cgroups, reap_stale_jails, vsock_port_socket_path,
 };
@@ -349,6 +348,58 @@ struct TrackedJailedSandbox {
     jailer_cgroup: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+struct SpawnSourcePaths<'a> {
+    raw_sandbox_id: &'a str,
+    kernel_image_path: &'a Path,
+    initramfs_path: &'a Path,
+    rootfs_path: &'a Path,
+    workspace_path: Option<&'a Path>,
+}
+
+struct SpawnContext<'a> {
+    sandbox_id: &'a SandboxId,
+    jailer_id: &'a str,
+    uid: u32,
+    gid: u32,
+    sources: &'a SpawnSourcePaths<'a>,
+}
+
+struct PreparedSpawnPaths {
+    launch: LaunchSpec,
+    layout: JailLayout,
+    chroot_root: PathBuf,
+    instance_dir: PathBuf,
+    jailer_cgroup: Option<PathBuf>,
+}
+
+struct SpawnFailure {
+    kind: BrokerErrorKind,
+    message: String,
+    instance_dir: Option<PathBuf>,
+    jailer_cgroup: Option<PathBuf>,
+}
+
+impl SpawnFailure {
+    const fn early(kind: BrokerErrorKind, message: String) -> Self {
+        Self {
+            kind,
+            message,
+            instance_dir: None,
+            jailer_cgroup: None,
+        }
+    }
+
+    fn with_paths(kind: BrokerErrorKind, message: String, paths: &PreparedSpawnPaths) -> Self {
+        Self {
+            kind,
+            message,
+            instance_dir: Some(paths.instance_dir.clone()),
+            jailer_cgroup: paths.jailer_cgroup.clone(),
+        }
+    }
+}
+
 /// Stateful, single-threaded **Jail Broker** server owning all privileged chroot, `jailer`,
 /// signaling, and cgroup cleanup operations.
 pub struct JailBrokerServer {
@@ -463,11 +514,13 @@ impl JailBrokerServer {
                 workspace_path,
             } => self.handle_spawn(
                 sock_fd,
-                &sandbox_id,
-                &kernel_image_path,
-                &initramfs_path,
-                &rootfs_path,
-                workspace_path.as_deref(),
+                SpawnSourcePaths {
+                    raw_sandbox_id: &sandbox_id,
+                    kernel_image_path: &kernel_image_path,
+                    initramfs_path: &initramfs_path,
+                    rootfs_path: &rootfs_path,
+                    workspace_path: workspace_path.as_deref(),
+                },
                 fds,
                 spawner,
             ),
@@ -481,25 +534,17 @@ impl JailBrokerServer {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal broker Spawn handler maps wire fields and passed FDs into a jailed VMM"
-    )]
     fn handle_spawn<F>(
         &mut self,
         sock_fd: RawFd,
-        raw_sandbox_id: &str,
-        kernel_image_path: &Path,
-        initramfs_path: &Path,
-        rootfs_path: &Path,
-        workspace_path: Option<&Path>,
+        sources: SpawnSourcePaths<'_>,
         mut fds: Vec<OwnedFd>,
         spawner: &mut F,
     ) -> (BrokerWireResponse, Vec<OwnedFd>)
     where
         F: FnMut(&LaunchSpec, File, File) -> Result<Child, VmmError>,
     {
-        let (sandbox_id, jailer_id) = match validate_broker_sandbox_id(raw_sandbox_id) {
+        let (sandbox_id, jailer_id) = match validate_broker_sandbox_id(sources.raw_sandbox_id) {
             Ok(pair) => pair,
             Err(err) => {
                 return (
@@ -548,174 +593,113 @@ impl JailBrokerServer {
                 return (err_resp(kind, err.to_string()), Vec::new());
             }
         };
-        let gid = uid;
 
+        let ctx = SpawnContext {
+            sandbox_id: &sandbox_id,
+            jailer_id: &jailer_id,
+            uid,
+            gid: uid,
+            sources: &sources,
+        };
         let attempt = self.prepare_and_spawn_inner(
             sock_fd,
-            &sandbox_id,
-            &jailer_id,
-            uid,
-            gid,
-            kernel_image_path,
-            initramfs_path,
-            rootfs_path,
-            workspace_path,
+            &ctx,
             &mut scratch_file,
-            console_stdout,
-            console_stderr,
+            (console_stdout, console_stderr),
             spawner,
         );
 
         match attempt {
             Ok((resp, listener_fds)) => (resp, listener_fds),
-            Err((kind, msg, instance_dir, jailer_cgroup)) => {
-                if let Some(cg) = jailer_cgroup {
+            Err(failure) => {
+                if let Some(cg) = failure.jailer_cgroup {
                     let _ = kill_and_remove_cgroup_dir(&cg);
                 }
-                if let Some(dir) = instance_dir {
+                if let Some(dir) = failure.instance_dir {
                     let _ = remove_jail_instance_dir(&dir);
                 }
                 let _ = self.uid_pool.release(&sandbox_id);
-                (err_resp(kind, msg), Vec::new())
+                (err_resp(failure.kind, failure.message), Vec::new())
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper separating rollback cleanup from spawn steps"
-    )]
-    #[expect(
-        clippy::type_complexity,
-        reason = "private rollback tuple carries optional cleanup paths on spawn failure"
-    )]
     fn prepare_and_spawn_inner<F>(
         &mut self,
         sock_fd: RawFd,
-        sandbox_id: &SandboxId,
-        jailer_id: &str,
-        uid: u32,
-        gid: u32,
-        kernel_image_path: &Path,
-        initramfs_path: &Path,
-        rootfs_path: &Path,
-        workspace_path: Option<&Path>,
+        ctx: &SpawnContext<'_>,
         scratch_file: &mut File,
-        console_stdout: File,
-        console_stderr: File,
+        console_streams: (File, File),
         spawner: &mut F,
-    ) -> Result<
-        (BrokerWireResponse, Vec<OwnedFd>),
-        (BrokerErrorKind, String, Option<PathBuf>, Option<PathBuf>),
-    >
+    ) -> Result<(BrokerWireResponse, Vec<OwnedFd>), SpawnFailure>
     where
         F: FnMut(&LaunchSpec, File, File) -> Result<Child, VmmError>,
     {
-        let (launch, layout, instance_dir, jailer_cgroup) =
-            self.build_spawn_paths(sandbox_id, uid, gid)?;
-        let chroot_root = launch.chroot_root.clone().ok_or_else(|| {
-            (
-                BrokerErrorKind::Backend,
-                "jailer launch spec missing chroot_root".to_owned(),
-                None,
-                None,
-            )
-        })?;
-
+        let paths = self.build_spawn_paths(ctx.sandbox_id, ctx.uid, ctx.gid)?;
         let exec_dir = jail_exec_dir(&self.config.firecracker_binary, &self.jailer_template);
         prepare_jail_directories(
             &exec_dir,
-            &instance_dir,
-            &chroot_root,
-            &layout.run_dir_host_path(),
-            uid,
-            gid,
+            &paths.instance_dir,
+            &paths.chroot_root,
+            &paths.layout.run_dir_host_path(),
+            ctx.uid,
+            ctx.gid,
             self.use_chown,
         )
-        .map_err(|msg| {
-            (
-                BrokerErrorKind::Backend,
-                msg,
-                Some(instance_dir.clone()),
-                jailer_cgroup.clone(),
-            )
-        })?;
+        .map_err(|msg| SpawnFailure::with_paths(BrokerErrorKind::Backend, msg, &paths))?;
 
         let listener_fds = self
-            .stage_jail_inputs_and_vsock(
-                &layout,
-                uid,
-                gid,
-                kernel_image_path,
-                initramfs_path,
-                rootfs_path,
-                workspace_path,
-                scratch_file,
-            )
-            .map_err(|(kind, msg)| {
-                (kind, msg, Some(instance_dir.clone()), jailer_cgroup.clone())
-            })?;
+            .stage_jail_inputs_and_vsock(ctx, &paths.layout, scratch_file)
+            .map_err(|(kind, msg)| SpawnFailure::with_paths(kind, msg, &paths))?;
 
-        let mut child = spawner(&launch, console_stdout, console_stderr).map_err(|err| {
-            (
-                BrokerErrorKind::Backend,
-                err.to_string(),
-                Some(instance_dir.clone()),
-                jailer_cgroup.clone(),
-            )
+        let (console_stdout, console_stderr) = console_streams;
+        let mut child = spawner(&paths.launch, console_stdout, console_stderr).map_err(|err| {
+            SpawnFailure::with_paths(BrokerErrorKind::Backend, err.to_string(), &paths)
         })?;
         let pid = child.id();
 
         if let Err(err) = wait_for_api_socket_sync(
             sock_fd,
-            &launch.effective_api_sock,
+            &paths.launch.effective_api_sock,
             &mut child,
             self.config.api_socket_timeout,
         ) {
-            kill_and_wait_child(&mut child, jailer_cgroup.as_deref());
-            return Err((
+            kill_and_wait_child(&mut child, paths.jailer_cgroup.as_deref());
+            return Err(SpawnFailure::with_paths(
                 BrokerErrorKind::Backend,
                 err.to_string(),
-                Some(instance_dir),
-                jailer_cgroup,
+                &paths,
             ));
         }
 
         self.live.insert(
-            sandbox_id.clone(),
+            ctx.sandbox_id.clone(),
             TrackedJailedSandbox {
-                jailer_id: jailer_id.to_owned(),
+                jailer_id: ctx.jailer_id.to_owned(),
                 child,
-                instance_dir,
-                api_sock: launch.effective_api_sock,
-                jailer_cgroup: jailer_cgroup.clone(),
+                instance_dir: paths.instance_dir,
+                api_sock: paths.launch.effective_api_sock,
+                jailer_cgroup: paths.jailer_cgroup.clone(),
             },
         );
 
         Ok((
             BrokerWireResponse::Spawned {
                 pid,
-                uid,
-                gid,
-                jailer_cgroup,
+                uid: ctx.uid,
+                gid: ctx.gid,
+                jailer_cgroup: paths.jailer_cgroup,
             },
             listener_fds,
         ))
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "private helper returning spawn paths or rollback error tuple"
-    )]
     fn build_spawn_paths(
         &self,
         sandbox_id: &SandboxId,
         uid: u32,
         gid: u32,
-    ) -> Result<
-        (LaunchSpec, JailLayout, PathBuf, Option<PathBuf>),
-        (BrokerErrorKind, String, Option<PathBuf>, Option<PathBuf>),
-    > {
+    ) -> Result<PreparedSpawnPaths, SpawnFailure> {
         let launch = build_jailer_launch_spec(
             &self.config.firecracker_binary,
             sandbox_id,
@@ -723,56 +707,46 @@ impl JailBrokerServer {
             uid,
             gid,
         )
-        .map_err(|err| (BrokerErrorKind::InvalidInput, err.to_string(), None, None))?;
-        let chroot_root = launch.chroot_root.as_deref().ok_or_else(|| {
-            (
+        .map_err(|err| SpawnFailure::early(BrokerErrorKind::InvalidInput, err.to_string()))?;
+        let Some(chroot_root) = launch.chroot_root.clone() else {
+            return Err(SpawnFailure::early(
                 BrokerErrorKind::Backend,
                 "jailer launch spec missing chroot_root".to_owned(),
-                None,
-                None,
-            )
-        })?;
-        let layout = JailLayout::new(chroot_root);
-        let instance_dir = layout
-            .instance_dir()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| {
-                (
-                    BrokerErrorKind::Backend,
-                    "jail layout missing instance_dir".to_owned(),
-                    None,
-                    None,
-                )
-            })?;
+            ));
+        };
+        let layout = JailLayout::new(&chroot_root);
+        let Some(instance_dir) = layout.instance_dir().map(Path::to_path_buf) else {
+            return Err(SpawnFailure::early(
+                BrokerErrorKind::Backend,
+                "jail layout missing instance_dir".to_owned(),
+            ));
+        };
         let jailer_cgroup = jailer_cgroup_dir(
             &self.config.firecracker_binary,
             sandbox_id,
             &self.jailer_template,
         )
-        .map_err(|err| (BrokerErrorKind::InvalidInput, err.to_string(), None, None))?;
-        Ok((launch, layout, instance_dir, jailer_cgroup))
+        .map_err(|err| SpawnFailure::early(BrokerErrorKind::InvalidInput, err.to_string()))?;
+        Ok(PreparedSpawnPaths {
+            launch,
+            layout,
+            chroot_root,
+            instance_dir,
+            jailer_cgroup,
+        })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal helper staging pinned inputs, scratch FD, and 5 pre-bound vsock listeners"
-    )]
     fn stage_jail_inputs_and_vsock(
         &self,
+        ctx: &SpawnContext<'_>,
         layout: &JailLayout,
-        uid: u32,
-        gid: u32,
-        kernel_image_path: &Path,
-        initramfs_path: &Path,
-        rootfs_path: &Path,
-        workspace_path: Option<&Path>,
         scratch_file: &mut File,
     ) -> Result<Vec<OwnedFd>, (BrokerErrorKind, String)> {
         copy_sparse_fd_to_jail(
             scratch_file,
             &layout.scratch_host_path(),
-            uid,
-            gid,
+            ctx.uid,
+            ctx.gid,
             self.use_chown,
         )
         .map_err(|err| {
@@ -782,25 +756,18 @@ impl JailBrokerServer {
             )
         })?;
 
-        let dummy_plan = VmPlanInput {
-            vcpus: 1,
-            memory_mib: 128,
-            kernel_image_path: kernel_image_path.to_path_buf(),
-            initramfs_path: initramfs_path.to_path_buf(),
-            boot_args: String::new(),
-            rootfs_path: rootfs_path.to_path_buf(),
-            scratch_path: layout.scratch_host_path(),
-            workspace_path: workspace_path.map(Path::to_path_buf),
-            vsock_uds_path: layout.vsock_host_path(),
-            guest_cid: 3,
-        };
-        for input in layout.read_only_inputs(&dummy_plan) {
+        for input in layout.read_only_input_paths(
+            ctx.sources.kernel_image_path,
+            ctx.sources.initramfs_path,
+            ctx.sources.rootfs_path,
+            ctx.sources.workspace_path,
+        ) {
             stage_pinned_input_into_jail(
                 &self.config.allowed_source_dirs,
                 &input.source,
                 &input.destination,
-                uid,
-                gid,
+                ctx.uid,
+                ctx.gid,
                 self.use_chown,
             )
             .map_err(|err| {
@@ -828,7 +795,7 @@ impl JailBrokerServer {
                     ),
                 )
             })?;
-            maybe_chown(&sock_path, uid, gid, self.use_chown).map_err(|err| {
+            maybe_chown(&sock_path, ctx.uid, ctx.gid, self.use_chown).map_err(|err| {
                 (
                     BrokerErrorKind::Backend,
                     format!(

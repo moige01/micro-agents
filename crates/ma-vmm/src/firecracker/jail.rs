@@ -64,18 +64,33 @@ impl JailLayout {
     /// Lists the read-only boot inputs (kernel, initramfs, rootfs, optional workspace) to stage.
     #[must_use]
     pub fn read_only_inputs(&self, plan: &VmPlanInput) -> Vec<StagedInput> {
+        self.read_only_input_paths(
+            &plan.kernel_image_path,
+            &plan.initramfs_path,
+            &plan.rootfs_path,
+            plan.workspace_path.as_deref(),
+        )
+    }
+
+    /// Lists read-only boot inputs from raw host paths without needing a full [`VmPlanInput`].
+    #[must_use]
+    pub fn read_only_input_paths(
+        &self,
+        kernel_image_path: &Path,
+        initramfs_path: &Path,
+        rootfs_path: &Path,
+        workspace_path: Option<&Path>,
+    ) -> Vec<StagedInput> {
         [
-            Some((&plan.kernel_image_path, JAIL_KERNEL_PATH)),
-            Some((&plan.initramfs_path, JAIL_INITRAMFS_PATH)),
-            Some((&plan.rootfs_path, JAIL_ROOTFS_PATH)),
-            plan.workspace_path
-                .as_ref()
-                .map(|ws| (ws, JAIL_WORKSPACE_PATH)),
+            Some((kernel_image_path, JAIL_KERNEL_PATH)),
+            Some((initramfs_path, JAIL_INITRAMFS_PATH)),
+            Some((rootfs_path, JAIL_ROOTFS_PATH)),
+            workspace_path.map(|ws| (ws, JAIL_WORKSPACE_PATH)),
         ]
         .into_iter()
         .flatten()
         .map(|(source, jail_path)| StagedInput {
-            source: source.clone(),
+            source: source.to_path_buf(),
             destination: self.host_path(jail_path),
         })
         .collect()

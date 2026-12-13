@@ -15,7 +15,7 @@ use parking_lot::Mutex as SyncMutex;
 
 use crate::firecracker::api::{DEFAULT_BOOT_ARGS, DEFAULT_GUEST_VSOCK_CID};
 #[cfg(target_os = "linux")]
-use crate::firecracker::broker::JailBroker;
+use crate::firecracker::broker::{JailBroker, absolutize_host_path};
 use crate::firecracker::cgroup::{
     DEFAULT_VMM_MEMORY_OVERHEAD_MIB, detect_delegated_cgroup_root, kill_and_remove_cgroup_dir,
 };
@@ -73,7 +73,11 @@ impl FirecrackerConfig {
     /// Derives default Firecracker asset and isolation paths from `<runtime_dir>` and [`RuntimeConfig`].
     #[must_use]
     pub fn from_runtime_config(config: &RuntimeConfig) -> Self {
-        let assets = config.runtime_dir.join("assets");
+        #[cfg(target_os = "linux")]
+        let runtime_dir = absolutize_host_path(&config.runtime_dir);
+        #[cfg(not(target_os = "linux"))]
+        let runtime_dir = config.runtime_dir.clone();
+        let assets = runtime_dir.join("assets");
         let isolation = if config.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
             IsolationMode::Jailer(JailerConfig {
                 jailer_binary: assets.join("jailer"),
@@ -91,7 +95,7 @@ impl FirecrackerConfig {
             firecracker_binary: assets.join("firecracker"),
             kernel_image_path: assets.join("vmlinux"),
             initramfs_path: assets.join("initramfs.cpio.gz"),
-            images_dir: config.runtime_dir.join("images"),
+            images_dir: runtime_dir.join("images"),
             isolation,
             cgroup_root: detect_delegated_cgroup_root(),
             vmm_memory_overhead_mib: DEFAULT_VMM_MEMORY_OVERHEAD_MIB,
@@ -409,7 +413,7 @@ mod linux_backend {
         ApiCall, InstanceAction, VmPlanInput, build_vm_boot_plan, firecracker_put_uds,
         send_put_json_async,
     };
-    use crate::firecracker::broker::{JailBroker, JailedSpawnRequest};
+    use crate::firecracker::broker::{JailBroker, JailedSpawnRequest, absolutize_host_path};
     use crate::firecracker::cgroup::{CgroupLeaf, compute_cgroup_memory_max_bytes};
     use crate::firecracker::isolation::{
         IsolationMode, build_direct_launch_spec, check_kvm_device, pre_exec_set_pdeathsig_sigkill,
@@ -524,10 +528,6 @@ mod linux_backend {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "orchestrates direct Firecracker scratch creation, 5-port vsock pre-bind, cgroup leaf enrollment, spawn, and API boot plan"
-    )]
     async fn spawn_direct(
         config: &FirecrackerConfig,
         spec: SandboxSpec,
@@ -549,21 +549,7 @@ mod linux_backend {
         .await?;
 
         let _ = fs::remove_file(&vsock_base);
-
-        // CRITICAL WSL 2 / Linux Firecracker invariant: bind & listen on ALL 5 Guest-to-Host
-        // `vsock.sock_<port>` sockets BEFORE spawning Firecracker so PID 1 never races on connect.
-        let mut listeners = BTreeMap::new();
-        for port in ALL_VSOCK_PORTS {
-            let sock_path = vsock_port_socket_path(&vsock_base, port);
-            let _ = fs::remove_file(&sock_path);
-            let listener = UnixListener::bind(&sock_path).map_err(|err| {
-                VmmError::backend(format!(
-                    "failed pre-binding vsock listener '{}': {err}",
-                    sock_path.display()
-                ))
-            })?;
-            listeners.insert(port, Arc::new(listener));
-        }
+        let listeners = bind_direct_vsock_listeners(&vsock_base)?;
 
         let plan = build_vm_boot_plan(&VmPlanInput {
             vcpus: spec.vcpus,
@@ -578,32 +564,12 @@ mod linux_backend {
             guest_cid: config.guest_cid,
         })?;
 
-        let cgroup = if let Some(cg_root) = &config.cgroup_root {
-            let mem_max =
-                compute_cgroup_memory_max_bytes(spec.memory_mib, config.vmm_memory_overhead_mib);
-            match CgroupLeaf::create(cg_root, &spec.sandbox_id, mem_max) {
-                Ok(leaf) => {
-                    tracing::debug!(
-                        sandbox_id = %spec.sandbox_id,
-                        cgroup_leaf = %leaf.path().display(),
-                        memory_max_bytes = mem_max,
-                        "created delegated cgroup v2 leaf for sandbox"
-                    );
-                    Some(leaf)
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        sandbox_id = %spec.sandbox_id,
-                        %err,
-                        "delegated cgroup v2 leaf unavailable; continuing without cgroup limit"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
+        let cgroup = create_direct_cgroup_leaf(
+            config.cgroup_root.as_deref(),
+            &spec.sandbox_id,
+            spec.memory_mib,
+            config.vmm_memory_overhead_mib,
+        );
         let (console_file, console_err) = create_console_files(&spec.sandbox_dir)?;
 
         // SAFETY: `getpid` is always safe and returns the current daemon PID.
@@ -636,21 +602,12 @@ mod linux_backend {
         );
 
         if let Some(raw_pid) = pid {
-            if let Some(record) = PidRecord::capture(raw_pid) {
-                let _ = record.write_to(spec.sandbox_dir.join(PID_FILE_NAME));
-            }
-            if let Some(leaf) = &cgroup {
-                if let Err(err) = leaf.add_pid(raw_pid) {
-                    tracing::warn!(sandbox_id = %spec.sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
-                } else {
-                    tracing::debug!(
-                        sandbox_id = %spec.sandbox_id,
-                        pid = raw_pid,
-                        cgroup_leaf = %leaf.path().display(),
-                        "enrolled Firecracker PID into cgroup v2 leaf"
-                    );
-                }
-            }
+            record_pid_and_enroll_cgroup(
+                &spec.sandbox_id,
+                &spec.sandbox_dir,
+                raw_pid,
+                cgroup.as_ref(),
+            );
         }
 
         wait_for_api_socket(
@@ -665,23 +622,7 @@ mod linux_backend {
             "Firecracker API socket ready"
         );
 
-        let mut api_stream = tokio::time::timeout(
-            API_REQUEST_TIMEOUT,
-            UnixStream::connect(&launch.effective_api_sock),
-        )
-        .await
-        .map_err(|elapsed| {
-            VmmError::backend(format!(
-                "timed out connecting to Firecracker API '{}': {elapsed}",
-                launch.effective_api_sock.display()
-            ))
-        })?
-        .map_err(|err| {
-            VmmError::backend(format!(
-                "failed connecting to Firecracker API '{}': {err}",
-                launch.effective_api_sock.display()
-            ))
-        })?;
+        let mut api_stream = connect_direct_api_stream(&launch.effective_api_sock).await?;
 
         apply_boot_plan(&spec.sandbox_id, &mut api_stream, &plan).await?;
 
@@ -742,10 +683,13 @@ mod linux_backend {
         let spawned = broker
             .spawn_jailed(JailedSpawnRequest {
                 sandbox_id: spec.sandbox_id.clone(),
-                kernel_image_path: config.kernel_image_path.clone(),
-                initramfs_path: config.initramfs_path.clone(),
-                rootfs_path,
-                workspace_path: spec.workspace_block_path,
+                kernel_image_path: absolutize_host_path(&config.kernel_image_path),
+                initramfs_path: absolutize_host_path(&config.initramfs_path),
+                rootfs_path: absolutize_host_path(&rootfs_path),
+                workspace_path: spec
+                    .workspace_block_path
+                    .as_deref()
+                    .map(absolutize_host_path),
                 scratch_file,
                 console_file,
             })
@@ -802,6 +746,95 @@ mod linux_backend {
             .try_clone()
             .map_err(|err| VmmError::backend(format!("failed cloning console.log fd: {err}")))?;
         Ok((console_file, console_err))
+    }
+
+    fn bind_direct_vsock_listeners(
+        vsock_base: &Path,
+    ) -> Result<BTreeMap<u32, Arc<UnixListener>>, VmmError> {
+        // CRITICAL WSL 2 / Linux Firecracker invariant: bind & listen on ALL 5 Guest-to-Host
+        // `vsock.sock_<port>` sockets BEFORE spawning Firecracker so PID 1 never races on connect.
+        let mut listeners = BTreeMap::new();
+        for port in ALL_VSOCK_PORTS {
+            let sock_path = vsock_port_socket_path(vsock_base, port);
+            let _ = fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).map_err(|err| {
+                VmmError::backend(format!(
+                    "failed pre-binding vsock listener '{}': {err}",
+                    sock_path.display()
+                ))
+            })?;
+            listeners.insert(port, Arc::new(listener));
+        }
+        Ok(listeners)
+    }
+
+    fn create_direct_cgroup_leaf(
+        cgroup_root: Option<&Path>,
+        sandbox_id: &SandboxId,
+        guest_memory_mib: u64,
+        overhead_mib: u64,
+    ) -> Option<CgroupLeaf> {
+        let cg_root = cgroup_root?;
+        let mem_max = compute_cgroup_memory_max_bytes(guest_memory_mib, overhead_mib);
+        match CgroupLeaf::create(cg_root, sandbox_id, mem_max) {
+            Ok(leaf) => {
+                tracing::debug!(
+                    sandbox_id = %sandbox_id,
+                    cgroup_leaf = %leaf.path().display(),
+                    memory_max_bytes = mem_max,
+                    "created delegated cgroup v2 leaf for sandbox"
+                );
+                Some(leaf)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    %err,
+                    "delegated cgroup v2 leaf unavailable; continuing without cgroup limit"
+                );
+                None
+            }
+        }
+    }
+
+    async fn connect_direct_api_stream(api_sock: &Path) -> Result<UnixStream, VmmError> {
+        tokio::time::timeout(API_REQUEST_TIMEOUT, UnixStream::connect(api_sock))
+            .await
+            .map_err(|elapsed| {
+                VmmError::backend(format!(
+                    "timed out connecting to Firecracker API '{}': {elapsed}",
+                    api_sock.display()
+                ))
+            })?
+            .map_err(|err| {
+                VmmError::backend(format!(
+                    "failed connecting to Firecracker API '{}': {err}",
+                    api_sock.display()
+                ))
+            })
+    }
+
+    fn record_pid_and_enroll_cgroup(
+        sandbox_id: &SandboxId,
+        sandbox_dir: &Path,
+        raw_pid: u32,
+        cgroup: Option<&CgroupLeaf>,
+    ) {
+        if let Some(record) = PidRecord::capture(raw_pid) {
+            let _ = record.write_to(sandbox_dir.join(PID_FILE_NAME));
+        }
+        if let Some(leaf) = cgroup {
+            if let Err(err) = leaf.add_pid(raw_pid) {
+                tracing::warn!(sandbox_id = %sandbox_id, %err, "failed enrolling Firecracker PID in cgroup");
+            } else {
+                tracing::debug!(
+                    sandbox_id = %sandbox_id,
+                    pid = raw_pid,
+                    cgroup_leaf = %leaf.path().display(),
+                    "enrolled Firecracker PID into cgroup v2 leaf"
+                );
+            }
+        }
     }
 
     async fn apply_boot_plan(

@@ -49,6 +49,7 @@ impl BrokerSession {
 }
 
 /// Startup privilege decision for `micro-agents daemon` under the `firecracker` backend.
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonPrivilegePlan {
     /// `direct` mode running unprivileged: no broker needed.
@@ -62,6 +63,7 @@ pub enum DaemonPrivilegePlan {
 }
 
 /// Pure decision function mapping `(backend, isolation_mode, is_root)` to the startup action.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn decide_daemon_privilege_plan(
     backend: BackendKind,
@@ -86,6 +88,7 @@ pub fn decide_daemon_privilege_plan(
 
 /// Parses Linux `/proc/self/status` capability hex bitmasks and returns `true` only when all four
 /// capability sets (`CapInh`, `CapPrm`, `CapEff`, `CapAmb`) are present and zero.
+#[cfg(any(target_os = "linux", test))]
 #[must_use]
 pub fn proc_status_capabilities_are_zero(status_text: &str) -> bool {
     let mut seen = [false; 4];
@@ -177,68 +180,80 @@ fn prepare_for_daemon(
     Ok(BrokerSession::default())
 }
 
+/// Initial scratch buffer size for reentrant glibc NSS queries (`sysconf(_SC_GETPW_R_SIZE_MAX)` is typically 1024).
+#[cfg(target_os = "linux")]
+const NSS_INITIAL_BUF_BYTES: usize = 4096;
+/// Upper bound on NSS scratch buffer growth for large group member lists before failing lookup.
+#[cfg(target_os = "linux")]
+const NSS_MAX_BUF_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+fn lookup_nss_record<Rec, F>(name: &str, mut query: F) -> Option<Rec>
+where
+    F: FnMut(
+        *const libc::c_char,
+        &mut std::mem::MaybeUninit<Rec>,
+        &mut [u8],
+    ) -> (libc::c_int, bool),
+{
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let mut rec = std::mem::MaybeUninit::<Rec>::uninit();
+    let mut buf = vec![0_u8; NSS_INITIAL_BUF_BYTES];
+
+    loop {
+        let (rc, found) = query(c_name.as_ptr(), &mut rec, &mut buf);
+        if rc == libc::ERANGE && buf.len() < NSS_MAX_BUF_BYTES {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || !found {
+            return None;
+        }
+        // SAFETY: `query` reported `rc == 0` and non-null `result` initializing `rec`.
+        return Some(unsafe { rec.assume_init() });
+    }
+}
+
 /// Resolves an OS user name to its numeric UID via `getpwnam_r`.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn lookup_user_uid(username: &str) -> Option<u32> {
-    let c_name = std::ffi::CString::new(username).ok()?;
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buf = vec![0_u8; 4096];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-
-    loop {
+    let pwd = lookup_nss_record::<libc::passwd, _>(username, |c_name, pwd, buf| {
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
         // SAFETY: `c_name` is NUL-terminated, `pwd` and `buf` are valid writable buffers.
         let rc = unsafe {
             libc::getpwnam_r(
-                c_name.as_ptr(),
+                c_name,
                 pwd.as_mut_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 &raw mut result,
             )
         };
-        if rc == libc::ERANGE && buf.len() < 64 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        // SAFETY: `getpwnam_r` returned 0 with non-null `result` pointing to initialized `pwd`.
-        return Some(unsafe { pwd.assume_init() }.pw_uid);
-    }
+        (rc, !result.is_null())
+    })?;
+    Some(pwd.pw_uid)
 }
 
 /// Resolves an OS group name to its numeric GID via `getgrnam_r`.
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn lookup_group_gid(groupname: &str) -> Option<u32> {
-    let c_name = std::ffi::CString::new(groupname).ok()?;
-    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
-    let mut buf = vec![0_u8; 4096];
-    let mut result: *mut libc::group = std::ptr::null_mut();
-
-    loop {
+    let grp = lookup_nss_record::<libc::group, _>(groupname, |c_name, grp, buf| {
+        let mut result: *mut libc::group = std::ptr::null_mut();
         // SAFETY: `c_name` is NUL-terminated, `grp` and `buf` are valid writable buffers.
         let rc = unsafe {
             libc::getgrnam_r(
-                c_name.as_ptr(),
+                c_name,
                 grp.as_mut_ptr(),
                 buf.as_mut_ptr().cast(),
                 buf.len(),
                 &raw mut result,
             )
         };
-        if rc == libc::ERANGE && buf.len() < 64 * 1024 {
-            buf.resize(buf.len() * 2, 0);
-            continue;
-        }
-        if rc != 0 || result.is_null() {
-            return None;
-        }
-        // SAFETY: `getgrnam_r` returned 0 with non-null `result` pointing to initialized `grp`.
-        return Some(unsafe { grp.assume_init() }.gr_gid);
-    }
+        (rc, !result.is_null())
+    })?;
+    Some(grp.gr_gid)
 }
 
 #[cfg(target_os = "linux")]

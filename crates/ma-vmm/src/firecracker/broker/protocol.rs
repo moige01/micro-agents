@@ -1,7 +1,7 @@
 //! Closed, `SandboxId`-validated wire protocol and startup-pinned configuration for the
 //! privilege-separated Firecracker **Jail Broker**.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ma_core::config::RuntimeConfig;
@@ -45,15 +45,27 @@ pub struct BrokerConfig {
     pub allowed_source_dirs: Vec<PathBuf>,
 }
 
+/// Resolves a configured host path against `current_dir` when relative so startup-pinned
+/// directory checks succeed even when `runtime_dir` defaults to `.micro-agents`.
+#[must_use]
+pub(crate) fn absolutize_host_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    }
+}
+
 impl BrokerConfig {
     /// Builds a [`BrokerConfig`] from [`RuntimeConfig`] and the resolved `daemon_uid`.
     #[must_use]
     pub fn from_runtime_config(config: &RuntimeConfig, daemon_uid: u32) -> Self {
-        let assets_dir = config.runtime_dir.join("assets");
+        let runtime_dir = absolutize_host_path(&config.runtime_dir);
+        let assets_dir = runtime_dir.join("assets");
         Self {
             firecracker_binary: assets_dir.join("firecracker"),
             jailer_binary: assets_dir.join("jailer"),
-            chroot_base_dir: config.vmm.jailer.chroot_base_dir.clone(),
+            chroot_base_dir: absolutize_host_path(&config.vmm.jailer.chroot_base_dir),
             cgroup_v2_mount: PathBuf::from(CGROUP_V2_ROOT),
             parent_cgroup: config.vmm.jailer.parent_cgroup.clone(),
             cgroup_version: 2,
@@ -64,9 +76,9 @@ impl BrokerConfig {
             api_socket_timeout: Duration::from_secs(DEFAULT_API_SOCKET_TIMEOUT_SECS),
             allowed_source_dirs: vec![
                 assets_dir,
-                config.runtime_dir.join("images"),
-                config.runtime_dir.join("workspaces"),
-                config.runtime_dir.join("sandboxes"),
+                runtime_dir.join("images"),
+                runtime_dir.join("workspaces"),
+                runtime_dir.join("sandboxes"),
             ],
         }
     }

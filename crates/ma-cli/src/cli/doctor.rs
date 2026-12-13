@@ -799,22 +799,19 @@ fn check_jailer_daemon_user(env: &dyn DoctorEnvironment, config: &RuntimeConfig)
 
 fn check_jailer_uid_range(config: &RuntimeConfig) -> DoctorCheck {
     let j = &config.vmm.jailer;
-    let pool_size = u64::from(j.uid_range_end.saturating_sub(j.uid_range_start)) + 1;
-    let required = u64::from(config.scheduler.max_sandboxes);
-    if j.uid_range_start == 0 || j.uid_range_start > j.uid_range_end || pool_size < required {
+    let required = config.scheduler.max_sandboxes;
+    if let Err(err) = ma_core::config::validate_jailer_uid_range(j, Some(required)) {
         DoctorCheck {
             id: "jailer.uid_range".to_owned(),
             status: CheckStatus::Fail,
-            summary: format!(
-                "invalid jailer UID range {}..={} for max_sandboxes={required}",
-                j.uid_range_start, j.uid_range_end
-            ),
+            summary: format!("invalid jailer UID range ({err})"),
             remediation: Some(
                 "Set `[vmm.jailer].uid_range_start` (>= 1) and `uid_range_end` to cover at least `scheduler.max_sandboxes`."
                     .to_owned(),
             ),
         }
     } else {
+        let pool_size = u64::from(j.uid_range_end - j.uid_range_start) + 1;
         DoctorCheck {
             id: "jailer.uid_range".to_owned(),
             status: CheckStatus::Pass,

@@ -645,7 +645,10 @@ mod tests {
     use std::cell::Cell;
     use std::io;
 
-    use super::{kill_and_remove_cgroup_dir, retry_remove_dir_with};
+    use ma_core::ids::SandboxId;
+    use ma_core::traits::ResourceProbe;
+
+    use super::{CgroupResourceProbe, kill_and_remove_cgroup_dir, retry_remove_dir_with};
 
     #[test]
     fn retry_remove_dir_retries_transient_busy_then_succeeds() {
@@ -729,5 +732,36 @@ mod tests {
             std::fs::read_to_string(with_kill_cg.join("cgroup.kill")).unwrap(),
             "1"
         );
+    }
+
+    #[test]
+    fn cgroup_resource_probe_reads_jailer_cgroup_parent_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("rt");
+        let jailer_parent = tmp.path().join("jailer-cgroups");
+        let sbx_id = SandboxId::new();
+        let jailer_id = crate::firecracker::isolation::sanitize_jailer_id(&sbx_id).unwrap();
+
+        let scratch_dir = rt_dir.join("sandboxes").join(sbx_id.as_str());
+        std::fs::create_dir_all(&scratch_dir).unwrap();
+        std::fs::write(scratch_dir.join("scratch.ext4"), vec![0_u8; 2048]).unwrap();
+
+        let cg_leaf = jailer_parent.join(&jailer_id);
+        std::fs::create_dir_all(&cg_leaf).unwrap();
+        std::fs::write(cg_leaf.join("memory.current"), "4096\n").unwrap();
+        std::fs::write(cg_leaf.join("memory.peak"), "8192\n").unwrap();
+        std::fs::write(cg_leaf.join("memory.events"), "oom_kill 0\n").unwrap();
+        std::fs::write(cg_leaf.join("cpu.stat"), "usage_usec 12345\n").unwrap();
+
+        let probe =
+            CgroupResourceProbe::new(&rt_dir, None).with_jailer_cgroup_parent(Some(jailer_parent));
+        let snap = probe
+            .sandbox_snapshot(&sbx_id, None)
+            .expect("jailer cgroup fallback should return snapshot");
+        assert_eq!(snap.memory_current_bytes, 4096);
+        assert_eq!(snap.memory_peak_bytes, 8192);
+        assert_eq!(snap.cpu_time_ms, 12);
+        assert!(!snap.oom_killed);
+        assert_eq!(snap.scratch_bytes, 2048);
     }
 }

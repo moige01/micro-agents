@@ -711,6 +711,26 @@ fn validate_jailer_settings(cfg: &RuntimeConfig) -> Result<(), ConfigError> {
             reason: "must be a non-empty directory path".to_owned(),
         }));
     }
+    let pool_required = cfg
+        .vmm
+        .isolation_mode
+        .eq_ignore_ascii_case("jailer")
+        .then_some(cfg.scheduler.max_sandboxes);
+    validate_jailer_uid_range(jailer, pool_required)?;
+    Ok(())
+}
+
+/// Validates `[vmm.jailer]` UID pool bounds (`uid_range_start >= 1`, `start <= end`) and
+/// optionally checks that the pool capacity covers `required_sandboxes`.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] when the UID range starts at `0`, is inverted, or has fewer UIDs than
+/// `required_sandboxes`.
+pub fn validate_jailer_uid_range(
+    jailer: &JailerVmmConfig,
+    required_sandboxes: Option<u32>,
+) -> Result<(), ConfigError> {
     if jailer.uid_range_start == 0 {
         return Err(ConfigError::new(ErrorKind::InvalidSetting {
             key: "vmm.jailer.uid_range_start".to_owned(),
@@ -726,14 +746,14 @@ fn validate_jailer_settings(cfg: &RuntimeConfig) -> Result<(), ConfigError> {
             ),
         }));
     }
-    if cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+    if let Some(required) = required_sandboxes {
         let pool_size = u64::from(jailer.uid_range_end - jailer.uid_range_start) + 1;
-        let required = u64::from(cfg.scheduler.max_sandboxes);
-        if pool_size < required {
+        let required_u64 = u64::from(required);
+        if pool_size < required_u64 {
             return Err(ConfigError::new(ErrorKind::InvalidSetting {
                 key: "vmm.jailer.uid_range_end".to_owned(),
                 reason: format!(
-                    "UID range {}..={} provides {pool_size} UID(s), fewer than scheduler.max_sandboxes ({required})",
+                    "UID range {}..={} provides {pool_size} UID(s), fewer than scheduler.max_sandboxes ({required_u64})",
                     jailer.uid_range_start, jailer.uid_range_end
                 ),
             }));

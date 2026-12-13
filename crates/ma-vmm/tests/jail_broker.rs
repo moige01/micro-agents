@@ -109,6 +109,23 @@ fn broker_config_pins_runtime_source_subdirectories() {
     }
 }
 
+#[test]
+fn broker_config_absolutizes_relative_runtime_dir() {
+    let cfg = ma_core::config::RuntimeConfig {
+        runtime_dir: PathBuf::from(".micro-agents"),
+        ..Default::default()
+    };
+    let broker_cfg = BrokerConfig::from_runtime_config(&cfg, 999);
+    assert!(broker_cfg.firecracker_binary.is_absolute());
+    assert!(broker_cfg.jailer_binary.is_absolute());
+    assert!(
+        broker_cfg
+            .allowed_source_dirs
+            .iter()
+            .all(|d| d.is_absolute())
+    );
+}
+
 #[cfg(target_os = "linux")]
 mod linux_broker_tests {
     use std::fs;
@@ -172,8 +189,16 @@ mod linux_broker_tests {
     }
 
     #[cfg(feature = "test-util")]
-    #[tokio::test]
-    async fn socketpair_broker_passes_fds_and_eof_kills_jailed_vmm_and_cleans_jail() {
+    async fn start_mock_broker_and_spawn(
+        keep_api_listener: bool,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        SocketJailBrokerClient,
+        std::thread::JoinHandle<()>,
+        SandboxId,
+        JailedSpawnResponse,
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         let rt_dir = tmp.path().join("runtime");
         let chroot_base = tmp.path().join("jailer");
@@ -192,7 +217,7 @@ mod linux_broker_tests {
             firecracker_binary: rt_dir.join("assets").join("firecracker"),
             jailer_binary: rt_dir.join("assets").join("jailer"),
             chroot_base_dir: chroot_base.clone(),
-            cgroup_v2_mount: cg_mount.clone(),
+            cgroup_v2_mount: cg_mount,
             parent_cgroup: None,
             cgroup_version: 2,
             numa_node: None,
@@ -209,21 +234,20 @@ mod linux_broker_tests {
         };
 
         let (client_fd, broker_fd) = create_unix_socketpair().unwrap();
-
-        // Spawn broker server on a dedicated OS thread with a mock spawner that creates the
-        // expected API socket in chroot_root/run/firecracker.socket and sleeps so we can verify
-        // socketpair EOF teardown kills the child PID and cleans the jail & cgroup.
         let broker_handle = std::thread::spawn(move || {
             let mut server = JailBrokerServer::new_unprivileged_for_test(broker_cfg);
+            let mut kept_listeners = Vec::new();
             run_broker_loop_with_spawner(
                 &mut server,
                 broker_fd,
-                |launch: &LaunchSpec,
-                 console_stdout: std::fs::File,
-                 console_stderr: std::fs::File| {
+                move |launch: &LaunchSpec,
+                      console_stdout: std::fs::File,
+                      console_stderr: std::fs::File| {
                     let api_listener = StdUnixListener::bind(&launch.effective_api_sock)
                         .map_err(|e| VmmError::backend(format!("mock api bind: {e}")))?;
-                    drop(api_listener);
+                    if keep_api_listener {
+                        kept_listeners.push(api_listener);
+                    }
                     Command::new("sleep")
                         .arg("60")
                         .stdin(Stdio::null())
@@ -267,6 +291,15 @@ mod linux_broker_tests {
             .await
             .unwrap();
 
+        (tmp, chroot_base, client, broker_handle, sbx_id, spawned)
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    async fn socketpair_broker_passes_fds_and_eof_kills_jailed_vmm_and_cleans_jail() {
+        let (_tmp, chroot_base, client, broker_handle, sbx_id, spawned) =
+            start_mock_broker_and_spawn(false).await;
+
         assert!((60_000..=60_010).contains(&spawned.uid));
         assert_eq!(spawned.uid, spawned.gid);
         assert_eq!(spawned.listeners.len(), ALL_VSOCK_PORTS.len());
@@ -288,6 +321,37 @@ mod linux_broker_tests {
             !chroot_base.join("firecracker").join(&jail_id).exists(),
             "broker must clean up jail dir on socketpair EOF"
         );
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    async fn socketpair_broker_connect_api_stop_destroy_and_reap_work() {
+        let (_tmp, chroot_base, client, broker_handle, sbx_id, spawned) =
+            start_mock_broker_and_spawn(true).await;
+
+        // `connect_api` returns a connected UnixStream via SCM_RIGHTS.
+        let _api_stream = client.connect_api(&sbx_id).await.unwrap();
+
+        // `reap_orphans` preserves the live jail and removes any stale sibling `sbx-*` dir.
+        let orphan_dir = chroot_base.join("firecracker").join("sbx-ORPHAN");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let reaped = client.reap_orphans().await.unwrap();
+        assert_eq!(reaped, 1);
+        assert!(!orphan_dir.exists());
+
+        // `stop_jailed` terminates the child process; `destroy_jailed` removes its jail dir.
+        let _exit = client
+            .stop_jailed(&sbx_id, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(!PathBuf::from(format!("/proc/{}", spawned.pid)).exists());
+
+        client.destroy_jailed(&sbx_id).await.unwrap();
+        let jail_id = ma_vmm::firecracker::isolation::sanitize_jailer_id(&sbx_id).unwrap();
+        assert!(!chroot_base.join("firecracker").join(&jail_id).exists());
+
+        drop(client);
+        broker_handle.join().unwrap();
     }
 
     #[derive(Debug)]

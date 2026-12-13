@@ -11,7 +11,7 @@ pub mod dlq;
 pub mod doctor;
 pub mod init;
 pub mod logs;
-pub mod privilege;
+pub(crate) mod privilege;
 pub mod runs;
 pub mod secrets;
 pub mod triggers;
@@ -29,6 +29,7 @@ use http::Method;
 use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
 
 use crate::cli::context::{CliError, OperatorClient, OutputStyle};
+#[doc(inline)]
 pub use privilege::{BrokerSession, prepare_daemon_privileges_before_tokio};
 
 use crate::server::status::StatusResponse;
