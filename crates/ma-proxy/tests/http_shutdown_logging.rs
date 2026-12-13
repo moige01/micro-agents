@@ -131,8 +131,7 @@ impl Subscriber for LogCapture {
 
 struct ClientShutdownHook {
     inner: DuplexStream,
-    on_shutdown_write: Arc<AtomicBool>,
-    on_shutdown_eof: Arc<AtomicBool>,
+    on_shutdown: Arc<AtomicBool>,
 }
 
 impl AsyncRead for ClientShutdownHook {
@@ -159,27 +158,20 @@ impl AsyncWrite for ClientShutdownHook {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.on_shutdown_write.store(true, Ordering::Release);
-        self.on_shutdown_eof.store(true, Ordering::Release);
+        self.on_shutdown.store(true, Ordering::Release);
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 struct ShutdownFailStream {
     inner: DuplexStream,
-    fail_write: Arc<AtomicBool>,
     fail_shutdown: Arc<AtomicBool>,
 }
 
 impl ShutdownFailStream {
-    fn new(
-        inner: DuplexStream,
-        fail_write: Arc<AtomicBool>,
-        fail_shutdown: Arc<AtomicBool>,
-    ) -> Self {
+    fn new(inner: DuplexStream, fail_shutdown: Arc<AtomicBool>) -> Self {
         Self {
             inner,
-            fail_write,
             fail_shutdown,
         }
     }
@@ -201,22 +193,10 @@ impl AsyncWrite for ShutdownFailStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.fail_write.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "peer closed both halves",
-            )));
-        }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.fail_write.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::new(
-                ErrorKind::BrokenPipe,
-                "peer closed both halves",
-            )));
-        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -298,7 +278,6 @@ struct ScriptedDialer {
 impl Dialer for ScriptedDialer {
     async fn connect(&self, _host: &str, _port: u16) -> Result<Box<dyn AsyncStream>, ProxyError> {
         let (proxy_end, mut upstream_end) = tokio::io::duplex(64 * 1024);
-        let fail_write = Arc::new(AtomicBool::new(false));
         let fail_shutdown = Arc::new(AtomicBool::new(self.fail_shutdown_after_write));
         let response_bytes = self.response_bytes.clone();
 
@@ -316,11 +295,7 @@ impl Dialer for ScriptedDialer {
             drop(upstream_end);
         });
 
-        Ok(Box::new(ShutdownFailStream::new(
-            proxy_end,
-            fail_write,
-            fail_shutdown,
-        )))
+        Ok(Box::new(ShutdownFailStream::new(proxy_end, fail_shutdown)))
     }
 }
 
@@ -425,10 +400,8 @@ async fn port_5002_handle_stream_suppresses_benign_shutdown_and_logs_errors() {
 
     // 1. Benign shutdown after completed Port 5002 HTTP/1.1 exchange must not emit any log line.
     let (client_io, host_io) = tokio::io::duplex(64 * 1024);
-    let fail_write = Arc::new(AtomicBool::new(false));
     let fail_shutdown = Arc::new(AtomicBool::new(false));
-    let wrapped_host =
-        ShutdownFailStream::new(host_io, Arc::clone(&fail_write), Arc::clone(&fail_shutdown));
+    let wrapped_host = ShutdownFailStream::new(host_io, Arc::clone(&fail_shutdown));
     let handle = tokio::spawn({
         let proxy = proxy.clone();
         async move { proxy.handle_stream(Box::new(wrapped_host)).await }
@@ -512,8 +485,7 @@ async fn open_mitm_tls(
     let server_name = ServerName::try_from("api.anthropic.com".to_owned()).unwrap();
     let hooked_client = ClientShutdownHook {
         inner: client_io,
-        on_shutdown_write: Arc::new(AtomicBool::new(false)),
-        on_shutdown_eof,
+        on_shutdown: on_shutdown_eof,
     };
     let tls = TlsConnector::from(Arc::clone(client_tls_cfg))
         .connect(server_name, hooked_client)
@@ -575,10 +547,8 @@ async fn selective_mitm_suppresses_benign_tls_shutdown_and_logs_errors() {
 
     // 1. Reproduce post-response guest shutdown_both() over Selective-MITM TLS.
     let (client_io, host_io) = tokio::io::duplex(64 * 1024);
-    let fail_write = Arc::new(AtomicBool::new(false));
     let fail_shutdown = Arc::new(AtomicBool::new(false));
-    let wrapped_host =
-        ShutdownFailStream::new(host_io, Arc::clone(&fail_write), Arc::clone(&fail_shutdown));
+    let wrapped_host = ShutdownFailStream::new(host_io, Arc::clone(&fail_shutdown));
     let (handle, tls) = open_mitm_tls(
         &proxy,
         Box::new(wrapped_host),
