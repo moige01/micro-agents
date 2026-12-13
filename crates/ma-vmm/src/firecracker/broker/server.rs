@@ -37,11 +37,17 @@ use crate::firecracker::isolation::{
 };
 use crate::firecracker::jail::JailLayout;
 
+/// Interval between probes waiting for Firecracker to bind `run/firecracker.socket` inside the jail.
 const API_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Grace window after `SIGTERM` before escalating to `SIGKILL` during synchronous shutdown/cleanup.
 const SIGTERM_GRACE: Duration = Duration::from_millis(250);
+/// Mode for `jailer` exec base directory (`<chroot>/<exec_file>`): broker-only traversal.
 const JAIL_EXEC_DIR_MODE: u32 = 0o700;
+/// Mode for per-instance jail directory (`<chroot>/<exec_file>/<id>`): inaccessible to unprivileged Runtime.
 const JAIL_INSTANCE_DIR_MODE: u32 = 0o700;
+/// Mode for Firecracker chroot root (`.../root`), pre-created before `jailer` drops privileges.
 const JAIL_ROOT_MODE: u32 = 0o700;
+/// Mode for copied per-Sandbox images (`vmlinux`, `initramfs`, `rootfs`, `workspace`) inside the jail.
 const JAIL_PRIVATE_FILE_MODE: u32 = 0o600;
 
 /// Inputs sent by the unprivileged Runtime to spawn one jailed Firecracker microVM.
@@ -82,12 +88,25 @@ pub struct JailedSpawnResponse {
 #[async_trait]
 pub trait JailBroker: Send + Sync + std::fmt::Debug {
     /// Prepares the jail, stages inputs, binds 5 vsock listeners, and spawns `jailer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] if validation, pinning, jail staging, socket passing, or `jailer`
+    /// startup fails.
     async fn spawn_jailed(&self, req: JailedSpawnRequest) -> Result<JailedSpawnResponse, VmmError>;
 
     /// Opens a Firecracker API `UnixStream` inside the inaccessible chroot for `sandbox_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] if `sandbox_id` is invalid, not live, or the API socket connect fails.
     async fn connect_api(&self, sandbox_id: &SandboxId) -> Result<UnixStream, VmmError>;
 
     /// Waits for or escalates termination (`SIGTERM` -> `SIGKILL`) of a tracked jailed VMM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] if `sandbox_id` is invalid, not live, or broker IPC fails.
     async fn stop_jailed(
         &self,
         sandbox_id: &SandboxId,
@@ -95,9 +114,17 @@ pub trait JailBroker: Send + Sync + std::fmt::Debug {
     ) -> Result<VmmExitStatus, VmmError>;
 
     /// Ensures the jailed VMM is dead, deletes its jail dir and cgroup, and releases its UID/GID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] if `sandbox_id` is invalid or broker IPC fails.
     async fn destroy_jailed(&self, sandbox_id: &SandboxId) -> Result<(), VmmError>;
 
     /// Reaps orphaned `sbx-*` jails and `jailer` cgroups belonging to no live broker Sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmmError`] if broker IPC fails.
     async fn reap_orphans(&self) -> Result<u32, VmmError>;
 }
 
@@ -359,6 +386,7 @@ impl JailBrokerServer {
     /// # Panics
     ///
     /// Panics if `config` has an invalid UID range.
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub fn new_unprivileged_for_test(config: BrokerConfig) -> Self {
         Self::with_chown(config, false).expect("test BrokerConfig must have valid UID pool")
@@ -481,8 +509,15 @@ impl JailBrokerServer {
             }
         };
 
-        let console_fd = fds.pop().expect("validated 2 FDs");
-        let scratch_fd = fds.pop().expect("validated 2 FDs");
+        let (Some(console_fd), Some(scratch_fd)) = (fds.pop(), fds.pop()) else {
+            return (
+                err_resp(
+                    BrokerErrorKind::InvalidInput,
+                    "Spawn request requires exactly 2 FDs (scratch.ext4, console.log)".to_owned(),
+                ),
+                Vec::new(),
+            );
+        };
         let mut scratch_file = File::from(scratch_fd);
         let console_stdout = File::from(console_fd);
         let console_stderr = match console_stdout.try_clone() {
@@ -978,10 +1013,12 @@ impl JailBrokerServer {
 /// Runs the production **Jail Broker** loop on `sock_fd` until `socketpair` EOF, then cleans up
 /// every live jailed VMM and jail before returning.
 pub fn run_broker_loop(server: &mut JailBrokerServer, sock_fd: OwnedFd) {
-    run_broker_loop_with_spawner(server, sock_fd, spawn_jailer_process);
+    let mut spawner = spawn_jailer_process;
+    run_broker_loop_inner(server, sock_fd, &mut spawner);
 }
 
 /// Variant of [`run_broker_loop`] accepting a custom child spawner for non-root/non-KVM tests.
+#[cfg(feature = "test-util")]
 pub fn run_broker_loop_with_spawner<F>(
     server: &mut JailBrokerServer,
     sock_fd: OwnedFd,
@@ -989,12 +1026,19 @@ pub fn run_broker_loop_with_spawner<F>(
 ) where
     F: FnMut(&LaunchSpec, File, File) -> Result<Child, VmmError>,
 {
+    run_broker_loop_inner(server, sock_fd, &mut spawner);
+}
+
+fn run_broker_loop_inner<F>(server: &mut JailBrokerServer, sock_fd: OwnedFd, spawner: &mut F)
+where
+    F: FnMut(&LaunchSpec, File, File) -> Result<Child, VmmError>,
+{
     let raw_fd = sock_fd.as_raw_fd();
     let _ = set_nonblocking(raw_fd, false);
 
     while let Ok(Some((payload, fds))) = recv_msg_with_fds(raw_fd, 2) {
         let (resp, reply_fds) = match decode_broker_frame::<BrokerWireRequest>(&payload) {
-            Ok(req) => server.handle_request(raw_fd, req, fds, &mut spawner),
+            Ok(req) => server.handle_request(raw_fd, req, fds, spawner),
             Err(err) => (
                 err_resp(BrokerErrorKind::InvalidInput, err.to_string()),
                 Vec::new(),

@@ -114,20 +114,25 @@ mod linux_broker_tests {
     use std::fs;
     use std::io::Read;
     use std::os::unix::fs::symlink;
-    use std::os::unix::net::UnixListener as StdUnixListener;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use ma_core::ids::SandboxId;
     use ma_core::traits::VmmError;
     use ma_vmm::firecracker::backend::ALL_VSOCK_PORTS;
     use ma_vmm::firecracker::broker::{
-        BrokerConfig, JailBroker, JailBrokerServer, JailedSpawnRequest, JailedSpawnResponse,
-        SocketJailBrokerClient, create_unix_socketpair, open_pinned_regular_file,
-        run_broker_loop_with_spawner,
+        JailBroker, JailedSpawnRequest, JailedSpawnResponse, open_pinned_regular_file,
     };
-    use ma_vmm::firecracker::isolation::LaunchSpec;
+    #[cfg(feature = "test-util")]
+    use {
+        ma_vmm::firecracker::broker::{
+            BrokerConfig, JailBrokerServer, SocketJailBrokerClient, create_unix_socketpair,
+            run_broker_loop_with_spawner,
+        },
+        ma_vmm::firecracker::isolation::LaunchSpec,
+        std::os::unix::net::UnixListener as StdUnixListener,
+        std::process::{Command, Stdio},
+    };
 
     #[test]
     fn open_pinned_regular_file_rejects_symlinks_traversal_and_outside_dirs() {
@@ -166,6 +171,7 @@ mod linux_broker_tests {
         open_pinned_regular_file(&allowed, &assets.join("../outside/master.key")).unwrap_err();
     }
 
+    #[cfg(feature = "test-util")]
     #[tokio::test]
     async fn socketpair_broker_passes_fds_and_eof_kills_jailed_vmm_and_cleans_jail() {
         let tmp = tempfile::tempdir().unwrap();
