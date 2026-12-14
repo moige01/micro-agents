@@ -46,7 +46,7 @@ pub struct BrokerConfig {
 }
 
 /// Resolves a configured host path against `current_dir` when relative so startup-pinned
-/// directory checks succeed even when `runtime_dir` defaults to `.micro-agents`.
+/// directory checks succeed even when `runtime_dir` is configured as a relative path such as `.micro-agents`.
 #[must_use]
 pub(crate) fn absolutize_host_path(path: &Path) -> PathBuf {
     if path.is_absolute() {

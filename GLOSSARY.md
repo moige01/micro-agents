@@ -20,6 +20,10 @@ _Avoid_: Listener, hook, event source
 A declarative specification connecting a **Trigger** to one or more **Micro Agents**, defining how inputs, outputs, and resulting actions are routed.
 _Avoid_: Pipeline, workflow, job
 
+**Manifest Bundle**:
+A versioned directory or immutable snapshot of declarative YAML definitions for **Triggers**, **Micro Agents**, and **Flows** validated and published together for the **Runtime**.
+_Avoid_: Config pack, agent bundle, workflow package
+
 **Runtime**:
 The host service that ingests **Triggers**, executes **Flows**, manages **Sandbox** lifecycles, mediates communication between **Micro Agents**, and tracks operational metrics.
 _Avoid_: Swarm, control plane, orchestrator

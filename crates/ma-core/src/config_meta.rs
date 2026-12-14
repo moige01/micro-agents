@@ -220,7 +220,7 @@ static RUNTIME_CONFIG_FIELDS: &[ConfigFieldMeta] = &[
         value_kind: ConfigValueKind::Path,
         units: Some("directory path"),
         allowed_values: &[],
-        default_value: Some(".micro-agents"),
+        default_value: Some("$HOME/.micro-agents"),
         restart_required: true,
         destructive_on_change: true,
         env_var: Some("MICRO_AGENTS__RUNTIME_DIR"),

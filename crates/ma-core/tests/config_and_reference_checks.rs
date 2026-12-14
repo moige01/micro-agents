@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
+use ma_core::config::{
+    ConfigOverrides, RuntimeConfig, load_runtime_config, lookup_config_field, resolve_runtime_dir,
+    runtime_dir_from_env,
+};
 use ma_core::domain::scrub_sentinel_tokens_in_json;
 use ma_core::ids::FlowRunId;
 use ma_core::manifest::{ManifestBundle, StepKind, load_bundle_from_dir};
@@ -333,4 +336,64 @@ fn vmm_jailer_config_rejects_daemon_uid_colliding_with_uid_range() {
     let err_overlap =
         ma_core::config::validate_jailer_daemon_uid(&cfg.vmm.jailer, 60_050).unwrap_err();
     assert!(err_overlap.is_invalid_setting());
+}
+
+#[test]
+fn default_runtime_dir_resolves_home_env_and_respects_overrides() {
+    let mut env_with_home = BTreeMap::new();
+    env_with_home.insert("HOME".to_owned(), "/home/alice".to_owned());
+    assert_eq!(
+        runtime_dir_from_env(&env_with_home),
+        PathBuf::from("/home/alice/.micro-agents")
+    );
+
+    let mut env_empty_home = BTreeMap::new();
+    env_empty_home.insert("HOME".to_owned(), String::new());
+    assert_eq!(
+        runtime_dir_from_env(&env_empty_home),
+        PathBuf::from(".micro-agents")
+    );
+    assert_eq!(
+        runtime_dir_from_env(&BTreeMap::new()),
+        PathBuf::from(".micro-agents")
+    );
+
+    let cfg_none = load_runtime_config(None, &env_with_home, &ConfigOverrides::default()).unwrap();
+    assert_eq!(
+        cfg_none.runtime_dir,
+        PathBuf::from("/home/alice/.micro-agents")
+    );
+
+    let cfg_toml_omitted = load_runtime_config(
+        Some("schema_version = \"v1\"\n"),
+        &env_with_home,
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_toml_omitted.runtime_dir,
+        PathBuf::from("/home/alice/.micro-agents")
+    );
+
+    assert_eq!(
+        resolve_runtime_dir(None, &env_with_home),
+        PathBuf::from("/home/alice/.micro-agents")
+    );
+
+    let mut env_override = env_with_home.clone();
+    env_override.insert(
+        "MICRO_AGENTS__RUNTIME_DIR".to_owned(),
+        "/srv/from-env".to_owned(),
+    );
+    assert_eq!(
+        resolve_runtime_dir(None, &env_override),
+        PathBuf::from("/srv/from-env")
+    );
+    assert_eq!(
+        resolve_runtime_dir(Some(std::path::Path::new("/srv/from-flag")), &env_override),
+        PathBuf::from("/srv/from-flag")
+    );
+
+    let meta = lookup_config_field("runtime_dir").expect("runtime_dir metadata exists");
+    assert_eq!(meta.default_value, Some("$HOME/.micro-agents"));
 }

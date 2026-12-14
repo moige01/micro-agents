@@ -27,7 +27,7 @@ Mode strings are checked at load time, after environment and CLI overrides are a
 
 ```toml
 schema_version = "v1"
-runtime_dir = ".micro-agents"           # Prod typical: "/var/lib/micro-agents"
+runtime_dir = "$HOME/.micro-agents"     # Prod typical: "/var/lib/micro-agents"
 
 [vmm]
 backend = "firecracker"                 # "firecracker" (Linux/WSL 2) | "vz" (macOS) | "fake"

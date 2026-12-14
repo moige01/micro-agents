@@ -11,8 +11,8 @@ use clap::{Args, Subcommand};
 use ma_core::config::{
     ConfigFieldMeta, ConfigOverrides, ConfigSection, ConfigValueKind, CredentialProfile,
     OperatorTokenConfig, RuntimeConfig, SubFieldMeta, load_runtime_config, lookup_config_field,
-    lookup_credential_variant, runtime_config_metadata, validate_jailer_daemon_uid,
-    validate_runtime_dir_not_drvfs,
+    lookup_credential_variant, resolve_runtime_dir, runtime_config_metadata,
+    validate_jailer_daemon_uid, validate_runtime_dir_not_drvfs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -346,10 +346,7 @@ pub fn resolve_runtime_toml_path(
     if let Some(path) = config_path {
         return path.to_path_buf();
     }
-    let runtime_dir = runtime_dir_override
-        .map(Path::to_path_buf)
-        .or_else(|| env_vars.get("MICRO_AGENTS__RUNTIME_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| RuntimeConfig::default().runtime_dir);
+    let runtime_dir = resolve_runtime_dir(runtime_dir_override, env_vars);
     runtime_dir.join("runtime.toml")
 }
 

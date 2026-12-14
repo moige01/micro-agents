@@ -143,6 +143,128 @@ async fn failed_asset_commit_leaves_no_staged_files_behind() {
     );
 }
 
+async fn run_bin_in_with_home(
+    cwd: &Path,
+    home: Option<&Path>,
+    args: &[&str],
+) -> (i32, String, String) {
+    let mut cmd = common::micro_agents_command();
+    cmd.current_dir(cwd)
+        .env_remove("MICRO_AGENTS__RUNTIME_DIR")
+        .args(args);
+    match home {
+        Some(dir) => {
+            cmd.env("HOME", dir);
+        }
+        None => {
+            cmd.env_remove("HOME");
+        }
+    }
+    let output = cmd
+        .output()
+        .await
+        .expect("failed spawning micro-agents binary");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn cli_defaults_runtime_dir_to_home_dot_micro_agents_regardless_of_cwd() {
+    let tmp = TempDir::new().unwrap();
+    let cwd = tmp.path().join("invocation-cwd");
+    let home = tmp.path().join("user-home");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let expected_rt = home.join(".micro-agents");
+    let expected_toml = expected_rt.join("runtime.toml");
+
+    // 1. `doctor` without --runtime-dir or --config resolves $HOME/.micro-agents, not cwd/.micro-agents.
+    let (code, stdout, stderr) =
+        run_bin_in_with_home(&cwd, Some(&home), &["--json", "doctor"]).await;
+    assert!(
+        code == 0 || code == 1,
+        "unexpected exit {code}; stderr: {stderr}"
+    );
+    let doctor: Value = serde_json::from_str(&stdout).unwrap();
+    let checks = doctor["checks"].as_array().unwrap();
+    let cfg_summary = checks
+        .iter()
+        .find(|c| c["id"] == "runtime_config")
+        .and_then(|c| c["summary"].as_str())
+        .unwrap();
+    assert!(
+        cfg_summary.contains(expected_toml.to_str().unwrap()),
+        "expected doctor runtime_config summary to reference '{}', got: {cfg_summary}",
+        expected_toml.display()
+    );
+
+    // 2. `config get` before `init` reports missing $HOME/.micro-agents/runtime.toml.
+    let (code, _stdout, stderr) = run_bin_in_with_home(
+        &cwd,
+        Some(&home),
+        &["--json", "config", "get", "runtime_dir"],
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains(expected_toml.to_str().unwrap()),
+        "expected config error to reference '{}', got: {stderr}",
+        expected_toml.display()
+    );
+
+    // 3. `init` without --runtime-dir initializes $HOME/.micro-agents and leaves cwd untouched.
+    let (code, stdout, stderr) = run_bin_in_with_home(&cwd, Some(&home), &["--json", "init"]).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        PathBuf::from(report["runtime_dir"].as_str().unwrap()),
+        expected_rt
+    );
+    assert_eq!(
+        PathBuf::from(report["runtime_toml_path"].as_str().unwrap()),
+        expected_toml
+    );
+    assert!(expected_toml.is_file());
+    assert!(!cwd.join(".micro-agents").exists());
+
+    // 4. `config get runtime_dir` from another cwd reads $HOME/.micro-agents/runtime.toml.
+    let (code, stdout, stderr) = run_bin_in_with_home(
+        &cwd,
+        Some(&home),
+        &["--json", "config", "get", "runtime_dir"],
+    )
+    .await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let entry: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        PathBuf::from(entry["effective"].as_str().unwrap()),
+        expected_rt
+    );
+    assert_eq!(entry["default"], "$HOME/.micro-agents");
+
+    // 5. `doctor` with `HOME` unset falls back to relative `.micro-agents`.
+    let (code, stdout, stderr) = run_bin_in_with_home(&cwd, None, &["--json", "doctor"]).await;
+    assert!(
+        code == 0 || code == 1,
+        "unexpected exit {code}; stderr: {stderr}"
+    );
+    let unset_doctor: Value = serde_json::from_str(&stdout).unwrap();
+    let unset_summary = unset_doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "runtime_config")
+        .and_then(|c| c["summary"].as_str())
+        .unwrap();
+    assert!(
+        unset_summary.contains("at '.micro-agents/runtime.toml'"),
+        "expected relative fallback \"at '.micro-agents/runtime.toml'\", got: {unset_summary}"
+    );
+}
+
 fn hex_sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

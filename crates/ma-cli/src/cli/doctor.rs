@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 use ma_core::config::{
-    ConfigOverrides, RuntimeConfig, load_runtime_config, validate_jailer_daemon_uid,
-    validate_runtime_dir_not_drvfs,
+    ConfigOverrides, RuntimeConfig, load_runtime_config, resolve_runtime_dir,
+    validate_jailer_daemon_uid, validate_runtime_dir_not_drvfs,
 };
 use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, format_kvm_error_message};
 use serde::{Deserialize, Serialize};
@@ -300,8 +300,7 @@ fn check_runtime_config(
     runtime_dir_override: Option<&Path>,
     env_vars: &BTreeMap<String, String>,
 ) -> (RuntimeConfig, DoctorCheck) {
-    let default_runtime_dir = runtime_dir_override
-        .map_or_else(|| RuntimeConfig::default().runtime_dir, Path::to_path_buf);
+    let default_runtime_dir = resolve_runtime_dir(runtime_dir_override, env_vars);
     let candidate = config_path.map_or_else(
         || default_runtime_dir.join("runtime.toml"),
         Path::to_path_buf,
@@ -313,13 +312,10 @@ fn check_runtime_config(
     };
 
     if !candidate.exists() {
-        let mut fallback = RuntimeConfig {
+        let fallback = RuntimeConfig {
             runtime_dir: default_runtime_dir,
             ..RuntimeConfig::default()
         };
-        if let Some(rt) = runtime_dir_override {
-            fallback.runtime_dir = rt.to_path_buf();
-        }
         if config_path.is_some() {
             return (
                 fallback,

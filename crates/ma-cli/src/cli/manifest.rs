@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Args;
-use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config};
+use ma_core::config::{ConfigOverrides, RuntimeConfig, load_runtime_config, resolve_runtime_dir};
 use ma_core::ids::is_valid_sha256_hex;
 use ma_core::manifest::{
     AgentManifest, CliConfig, CliProfile, EgressPolicy, FlowManifest, FlowStep,
@@ -355,10 +355,7 @@ pub fn probe_runtime_context(
                         candidate_cfg.display()
                     )));
                 }
-                let fallback_dir = runtime_dir_override
-                    .map(Path::to_path_buf)
-                    .or_else(|| env_vars.get("MICRO_AGENTS__RUNTIME_DIR").map(PathBuf::from))
-                    .unwrap_or_else(|| RuntimeConfig::default().runtime_dir);
+                let fallback_dir = resolve_runtime_dir(runtime_dir_override, env_vars);
                 (None, fallback_dir, Some(candidate_cfg))
             }
             Err(err) => {

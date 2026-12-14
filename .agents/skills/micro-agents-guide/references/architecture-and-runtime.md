@@ -81,7 +81,7 @@ Every TCP listener applies the same connection limits: a TLS handshake must fini
 
 ### Canonical `<runtime_dir>` Directory Layout
 
-Default is `.micro-agents` (typical production: `/var/lib/micro-agents`; local Linux/WSL 2: `~/.local/share/micro-agents`). Created by `micro-agents init`:
+Default is `$HOME/.micro-agents` (falling back to `.micro-agents` when `HOME` is unset; typical production: `/var/lib/micro-agents`). Created by `micro-agents init`:
 
 ```text
 <runtime_dir>/

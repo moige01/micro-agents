@@ -137,18 +137,22 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
-        Self {
-            schema_version: default_schema_version(),
-            runtime_dir: default_runtime_dir(),
-            vmm: VmmConfig::default(),
-            listeners: ListenersConfig::default(),
-            object_store: ObjectStoreConfig::default(),
-            secrets: SecretsConfig::default(),
-            scheduler: SchedulerConfig::default(),
-            workspaces: WorkspacesConfig::default(),
-            egress: EgressConfig::default(),
-            credentials: BTreeMap::new(),
-        }
+        default_config_with_runtime_dir(default_runtime_dir())
+    }
+}
+
+fn default_config_with_runtime_dir(runtime_dir: PathBuf) -> RuntimeConfig {
+    RuntimeConfig {
+        schema_version: default_schema_version(),
+        runtime_dir,
+        vmm: VmmConfig::default(),
+        listeners: ListenersConfig::default(),
+        object_store: ObjectStoreConfig::default(),
+        secrets: SecretsConfig::default(),
+        scheduler: SchedulerConfig::default(),
+        workspaces: WorkspacesConfig::default(),
+        egress: EgressConfig::default(),
+        credentials: BTreeMap::new(),
     }
 }
 
@@ -619,9 +623,19 @@ pub fn load_runtime_config(
     overrides: &ConfigOverrides,
 ) -> Result<RuntimeConfig, ConfigError> {
     let mut cfg: RuntimeConfig = match toml_content {
-        Some(content) => toml::from_str(content)
-            .map_err(|err| ConfigError::new(ErrorKind::Parse(err.to_string())))?,
-        None => RuntimeConfig::default(),
+        Some(content) => {
+            let table: toml::Table = toml::from_str(content)
+                .map_err(|err| ConfigError::new(ErrorKind::Parse(err.to_string())))?;
+            let has_explicit_runtime_dir = table.contains_key("runtime_dir");
+            let mut parsed: RuntimeConfig = table.try_into().map_err(|err: toml::de::Error| {
+                ConfigError::new(ErrorKind::Parse(err.to_string()))
+            })?;
+            if !has_explicit_runtime_dir {
+                parsed.runtime_dir = runtime_dir_from_env(env_vars);
+            }
+            parsed
+        }
+        None => default_config_with_runtime_dir(runtime_dir_from_env(env_vars)),
     };
 
     if cfg.schema_version != CONFIG_SCHEMA_VERSION {
@@ -1005,12 +1019,73 @@ fn is_wsl_drvfs_path(path: &str) -> bool {
     matches!(chars.next(), None | Some('/'))
 }
 
+// Default leaf directory under `$HOME` for Runtime state, images, and sockets.
+// Changing this value orphans existing initialized runtimes under `~/.micro-agents`.
+const DEFAULT_RUNTIME_DIR_NAME: &str = ".micro-agents";
+
 fn default_schema_version() -> String {
     CONFIG_SCHEMA_VERSION.to_owned()
 }
 
+fn runtime_dir_for_home(home: Option<&std::ffi::OsStr>) -> PathBuf {
+    match home {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(DEFAULT_RUNTIME_DIR_NAME),
+        _ => PathBuf::from(DEFAULT_RUNTIME_DIR_NAME),
+    }
+}
+
 fn default_runtime_dir() -> PathBuf {
-    PathBuf::from(".micro-agents")
+    runtime_dir_for_home(std::env::var_os("HOME").as_deref())
+}
+
+/// Resolves the default `<runtime_dir>` from `env_vars`.
+///
+/// Uses `$HOME/.micro-agents` when `HOME` in `env_vars` is non-empty, or falls back to
+/// `.micro-agents` when `HOME` is unset or empty.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::path::PathBuf;
+/// use ma_core::config::runtime_dir_from_env;
+///
+/// let env = BTreeMap::from([("HOME".to_owned(), "/home/alice".to_owned())]);
+/// assert_eq!(runtime_dir_from_env(&env), PathBuf::from("/home/alice/.micro-agents"));
+/// ```
+#[must_use]
+pub fn runtime_dir_from_env(env_vars: &BTreeMap<String, String>) -> PathBuf {
+    runtime_dir_for_home(env_vars.get("HOME").map(std::ffi::OsStr::new))
+}
+
+/// Resolves `<runtime_dir>` from `runtime_dir_override` or `env_vars`.
+///
+/// Precedence matches `load_runtime_config`: `runtime_dir_override`, then
+/// `MICRO_AGENTS__RUNTIME_DIR` from `env_vars`, then `runtime_dir_from_env(env_vars)`.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::path::{Path, PathBuf};
+/// use ma_core::config::resolve_runtime_dir;
+///
+/// let env = BTreeMap::from([("HOME".to_owned(), "/home/alice".to_owned())]);
+/// assert_eq!(resolve_runtime_dir(None, &env), PathBuf::from("/home/alice/.micro-agents"));
+/// assert_eq!(
+///     resolve_runtime_dir(Some(Path::new("/srv/ma")), &env),
+///     PathBuf::from("/srv/ma")
+/// );
+/// ```
+#[must_use]
+pub fn resolve_runtime_dir(
+    runtime_dir_override: Option<&Path>,
+    env_vars: &BTreeMap<String, String>,
+) -> PathBuf {
+    runtime_dir_override
+        .map(Path::to_path_buf)
+        .or_else(|| env_vars.get("MICRO_AGENTS__RUNTIME_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| runtime_dir_from_env(env_vars))
 }
 
 fn default_vmm_backend() -> String {
