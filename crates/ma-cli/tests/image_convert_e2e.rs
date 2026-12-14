@@ -12,7 +12,7 @@ use ma_cli::cli::run_cli_with_exit;
 use ma_workspace::block_builder::{
     ArchiveBlockBuilder, E2fsckStatus, extract_archive_image, find_mke2fs_binary,
 };
-use ma_workspace::oci::{OciCacheConfig, OciImageCache};
+use ma_workspace::oci::{OciCacheConfig, OciImageCache, OciPlatformSpec};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,13 +72,13 @@ impl ContainerRunner for FakeContainerRunner {
         _context_dir: &Path,
         _dockerfile: Option<&Path>,
         tag: &str,
-        platform: &str,
+        platform: &OciPlatformSpec,
     ) -> Result<(), CliError> {
         self.build_calls.lock().unwrap().push(BuildCall {
             engine,
             engine_bin: engine_bin.to_path_buf(),
             tag: tag.to_owned(),
-            platform: platform.to_owned(),
+            platform: platform.to_string(),
         });
         Ok(())
     }
@@ -88,14 +88,14 @@ impl ContainerRunner for FakeContainerRunner {
         engine: ContainerEngine,
         engine_bin: &Path,
         image_ref: &str,
-        platform: Option<&str>,
+        platform: Option<&OciPlatformSpec>,
         dest_tar: &Path,
     ) -> Result<(), CliError> {
         self.export_calls.lock().unwrap().push(ExportCall {
             engine,
             engine_bin: engine_bin.to_path_buf(),
             image_ref: image_ref.to_owned(),
-            platform: platform.map(ToOwned::to_owned),
+            platform: platform.map(ToString::to_string),
         });
         fs::write(dest_tar, &*self.tar_payload.lock().unwrap())
             .map_err(|err| CliError::operational(format!("fake export write failed: {err}")))?;
@@ -112,6 +112,7 @@ impl ContainerRunner for FakeContainerRunner {
 
 enum TarEntrySpec<'a> {
     File(&'a str, &'a [u8], u32),
+    Symlink(&'a str, &'a str),
     CharDev(&'a str),
 }
 
@@ -126,6 +127,12 @@ fn make_rootfs_tar(entries: &[TarEntrySpec<'_>]) -> Vec<u8> {
                 header.set_mode(*mode);
                 header.set_size(data.len() as u64);
                 builder.append_data(&mut header, path, *data).unwrap();
+            }
+            TarEntrySpec::Symlink(path, target) => {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_mode(0o777);
+                header.set_size(0);
+                builder.append_link(&mut header, path, target).unwrap();
             }
             TarEntrySpec::CharDev(path) => {
                 header.set_entry_type(tar::EntryType::Char);
@@ -375,6 +382,21 @@ async fn cli_rejects_context_and_integrates_with_oci_image_cache_when_mke2fs_ava
     .await
     .unwrap_err();
     assert_eq!(ctx_err.exit_code(), CliExitCode::Validation);
+
+    // Existing --output without --force must exit 4 early (regardless of mke2fs availability).
+    let existing_out = tmp.path().join("existing.ext4");
+    fs::write(&existing_out, b"keep").unwrap();
+    let overwrite_err = run_cli_with_exit([
+        "micro-agents",
+        "image",
+        "convert",
+        "--output",
+        existing_out.to_str().unwrap(),
+        tar_path.to_str().unwrap(),
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(overwrite_err.exit_code(), CliExitCode::AuthOrPolicy);
 
     if find_mke2fs_binary().is_none() {
         return;
@@ -685,5 +707,67 @@ fn warns_when_ca_certs_or_path_binary_are_not_world_accessible() {
             .any(|w| w.contains("no non-root executable")),
         "{:?}",
         report.warnings
+    );
+
+    // A dangling symlink in /usr/local/bin must NOT satisfy the PATH executable check,
+    // whereas a valid guest-absolute symlink to a 0o755 target must pass.
+    let dangling_tar = tmp.path().join("dangling.tar");
+    fs::write(
+        &dangling_tar,
+        make_rootfs_tar(&[
+            TarEntrySpec::File("etc/ssl/certs/ca-certificates.crt", b"PEM\n", 0o644),
+            TarEntrySpec::File(
+                "etc/passwd",
+                b"root:x:0:0:root:/root:/sbin/nologin\n",
+                0o644,
+            ),
+            TarEntrySpec::Symlink("usr/local/bin/agent", "../../../opt/missing/agent"),
+        ]),
+    )
+    .unwrap();
+    let dangling_report = convert_image_with_deps(
+        &default_convert_args(dangling_tar.to_string_lossy().into_owned()),
+        &runtime_dir,
+        &runner,
+        &ArchiveBlockBuilder,
+        None,
+    )
+    .unwrap();
+    assert!(
+        dangling_report
+            .warnings
+            .iter()
+            .any(|w| w.contains("no non-root executable")),
+        "{:?}",
+        dangling_report.warnings
+    );
+
+    let linked_tar = tmp.path().join("linked.tar");
+    fs::write(
+        &linked_tar,
+        make_rootfs_tar(&[
+            TarEntrySpec::File("etc/ssl/certs/ca-certificates.crt", b"PEM\n", 0o644),
+            TarEntrySpec::File(
+                "etc/passwd",
+                b"root:x:0:0:root:/root:/sbin/nologin\n",
+                0o644,
+            ),
+            TarEntrySpec::File("opt/agent/bin/agent", b"#!/bin/sh\n", 0o755),
+            TarEntrySpec::Symlink("usr/local/bin/agent", "../../../opt/agent/bin/agent"),
+        ]),
+    )
+    .unwrap();
+    let linked_report = convert_image_with_deps(
+        &default_convert_args(linked_tar.to_string_lossy().into_owned()),
+        &runtime_dir,
+        &runner,
+        &ArchiveBlockBuilder,
+        None,
+    )
+    .unwrap();
+    assert!(
+        linked_report.warnings.is_empty(),
+        "{:?}",
+        linked_report.warnings
     );
 }

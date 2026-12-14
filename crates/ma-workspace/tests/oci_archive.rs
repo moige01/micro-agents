@@ -210,7 +210,7 @@ fn unpacks_docker_save_archives_with_whiteouts_and_tag_disambiguation() {
     // Multiple RepoTags entries without `--tag` must fail clearly.
     let err = unpack_local_archive(
         &save_tar,
-        &tmp.path().join("ambiguous-rootfs"),
+        tmp.path().join("ambiguous-rootfs"),
         &platform,
         None,
         16 * 1024 * 1024,
@@ -394,7 +394,7 @@ fn unpacks_flattened_rootfs_tar_and_verifies_oci_digest_mismatches() {
     }
     let err = unpack_oci_layout_dir(
         &layout_dir,
-        &tmp.path().join("corrupt-out"),
+        tmp.path().join("corrupt-out"),
         &OciPlatformSpec::host_linux(),
         None,
         16 * 1024 * 1024,
@@ -402,4 +402,80 @@ fn unpacks_flattened_rootfs_tar_and_verifies_oci_digest_mismatches() {
     )
     .unwrap_err();
     assert!(err.is_oci_digest_mismatch() || err.is_oci(), "{err}");
+}
+
+#[test]
+fn oci_layout_requires_tag_when_multiple_ref_names_exist() {
+    let tmp = TempDir::new().unwrap();
+    let l1 = build_tar_bytes(&[FixtureEntry::File("etc/one", b"1", 0o644)]);
+    let l2 = build_tar_bytes(&[FixtureEntry::File("etc/two", b"2", 0o644)]);
+    let (l1_d, l1_h) = sha256_prefixed(&l1);
+    let (l2_d, l2_h) = sha256_prefixed(&l2);
+
+    let m1 = serde_json::json!({"schemaVersion": 2, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": l1_d, "size": l1.len()}]})
+        .to_string()
+        .into_bytes();
+    let m2 = serde_json::json!({"schemaVersion": 2, "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": l2_d, "size": l2.len()}]})
+        .to_string()
+        .into_bytes();
+    let (m1_d, m1_h) = sha256_prefixed(&m1);
+    let (m2_d, m2_h) = sha256_prefixed(&m2);
+
+    let layout = tmp.path().join("multi-tag-layout");
+    let blobs = layout.join("blobs/sha256");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(
+        layout.join("oci-layout"),
+        r#"{"imageLayoutVersion":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(blobs.join(l1_h), l1).unwrap();
+    fs::write(blobs.join(l2_h), l2).unwrap();
+    fs::write(blobs.join(m1_h), m1).unwrap();
+    fs::write(blobs.join(m2_h), m2).unwrap();
+    fs::write(
+        layout.join("index.json"),
+        serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {
+                    "digest": m1_d,
+                    "platform": { "os": "linux", "architecture": "amd64" },
+                    "annotations": { "org.opencontainers.image.ref.name": "local/one:v1" }
+                },
+                {
+                    "digest": m2_d,
+                    "platform": { "os": "linux", "architecture": "amd64" },
+                    "annotations": { "org.opencontainers.image.ref.name": "local/two:v1" }
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let amd64 = OciPlatformSpec::parse("linux/amd64").unwrap();
+    let err = unpack_oci_layout_dir(
+        &layout,
+        tmp.path().join("ambiguous"),
+        &amd64,
+        None,
+        16 * 1024 * 1024,
+        SpecialEntryPolicy::Skip,
+    )
+    .unwrap_err();
+    assert!(err.is_invalid_input(), "expected invalid_input: {err}");
+
+    let out = tmp.path().join("selected");
+    let res = unpack_oci_layout_dir(
+        &layout,
+        &out,
+        &amd64,
+        Some("local/two:v1"),
+        16 * 1024 * 1024,
+        SpecialEntryPolicy::Skip,
+    )
+    .unwrap();
+    assert_eq!(res.repo_tag_hint.as_deref(), Some("local/two:v1"));
+    assert_eq!(fs::read(out.join("etc/two")).unwrap(), b"2");
 }

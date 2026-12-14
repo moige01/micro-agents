@@ -199,7 +199,7 @@ pub trait ContainerRunner: Send + Sync {
         context_dir: &Path,
         dockerfile: Option<&Path>,
         tag: &str,
-        platform: &str,
+        platform: &OciPlatformSpec,
     ) -> std::result::Result<(), CliError>;
 
     /// Exports the flattened filesystem of `image_ref` into `dest_tar`.
@@ -212,7 +212,7 @@ pub trait ContainerRunner: Send + Sync {
         engine: ContainerEngine,
         engine_bin: &Path,
         image_ref: &str,
-        platform: Option<&str>,
+        platform: Option<&OciPlatformSpec>,
         dest_tar: &Path,
     ) -> std::result::Result<(), CliError>;
 
@@ -242,10 +242,11 @@ impl ContainerRunner for SystemContainerRunner {
         context_dir: &Path,
         dockerfile: Option<&Path>,
         tag: &str,
-        platform: &str,
+        platform: &OciPlatformSpec,
     ) -> std::result::Result<(), CliError> {
+        let platform_str = platform.to_string();
         let mut cmd = Command::new(engine_bin);
-        cmd.arg("build").arg("--platform").arg(platform);
+        cmd.arg("build").arg("--platform").arg(&platform_str);
         if let Some(df) = dockerfile {
             cmd.arg("-f").arg(df);
         }
@@ -278,7 +279,7 @@ impl ContainerRunner for SystemContainerRunner {
         engine: ContainerEngine,
         engine_bin: &Path,
         image_ref: &str,
-        platform: Option<&str>,
+        platform: Option<&OciPlatformSpec>,
         dest_tar: &Path,
     ) -> std::result::Result<(), CliError> {
         let cid = create_export_container(engine, engine_bin, image_ref, platform)?;
@@ -343,13 +344,14 @@ fn create_export_container(
     engine: ContainerEngine,
     engine_bin: &Path,
     image_ref: &str,
-    platform: Option<&str>,
+    platform: Option<&OciPlatformSpec>,
 ) -> std::result::Result<String, CliError> {
+    let platform_str = platform.map(ToString::to_string);
     let run_create =
         |with_fallback_cmd: bool| -> std::result::Result<std::process::Output, CliError> {
             let mut cmd = Command::new(engine_bin);
             cmd.arg("create");
-            if let Some(plat) = platform {
+            if let Some(plat) = &platform_str {
                 cmd.arg("--platform").arg(plat);
             }
             cmd.arg(image_ref);
@@ -404,6 +406,12 @@ pub async fn execute(
     match &args.command {
         ImageCommand::Convert(convert_args) => {
             let runtime_dir = resolve_runtime_dir(config_path, runtime_dir_override)?;
+            validate_output_destination(convert_args.output.as_deref(), convert_args.force)?;
+            if let Some(raw_platform) = &convert_args.platform {
+                let _ = OciPlatformSpec::parse(raw_platform)
+                    .map_err(|err| map_workspace_error(&err))?;
+            }
+            let _ = classify_input(convert_args)?;
             let args_cloned = convert_args.clone();
             let report = tokio::task::spawn_blocking(move || {
                 let runner = SystemContainerRunner;
@@ -586,10 +594,7 @@ fn classify_input(args: &ImageConvertArgs) -> std::result::Result<ClassifiedInpu
             .and_then(|n| n.to_str())
             .is_some_and(|name| name == "Dockerfile" || name.starts_with("Dockerfile."));
         if is_dockerfile {
-            let context_dir = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+            let context_dir = effective_parent_dir(path);
             return Ok(ClassifiedInput::Dockerfile {
                 context_dir,
                 dockerfile: Some(path.to_path_buf()),
@@ -647,8 +652,14 @@ fn unpack_classified_source(
         ClassifiedInput::ImageRef(image_ref) => {
             let (engine, engine_bin) = resolve_container_engine(args.engine, runner)?;
             let export_tar = staging_dir.join("export.tar");
-            let platform_str = args.platform.as_deref();
-            runner.export_image_tar(engine, &engine_bin, &image_ref, platform_str, &export_tar)?;
+            let explicit_platform = args.platform.as_ref().map(|_| platform);
+            runner.export_image_tar(
+                engine,
+                &engine_bin,
+                &image_ref,
+                explicit_platform,
+                &export_tar,
+            )?;
             unpack_flattened_rootfs_tar(
                 &export_tar,
                 rootfs_dir,
@@ -710,7 +721,6 @@ fn unpack_dockerfile_source(
     rootfs_dir: &Path,
 ) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
     let (engine, engine_bin) = resolve_container_engine(args.engine, runner)?;
-    let platform_str = platform.to_string();
     let (effective_tag, temporary_tag) = match &args.tag {
         Some(explicit) => (explicit.clone(), false),
         None => (
@@ -727,14 +737,14 @@ fn unpack_dockerfile_source(
         context_dir,
         dockerfile,
         &effective_tag,
-        &platform_str,
+        platform,
     )?;
     let export_tar = staging_dir.join("export.tar");
     let export_res = runner.export_image_tar(
         engine,
         &engine_bin,
         &effective_tag,
-        Some(&platform_str),
+        Some(platform),
         &export_tar,
     );
     if temporary_tag {
@@ -912,13 +922,16 @@ fn validate_guest_rootfs(rootfs_dir: &Path) -> std::result::Result<Vec<String>, 
     Ok(warnings)
 }
 
+/// Maximum symlink resolution hops inside the guest rootfs before giving up.
+const MAX_SYMLINK_HOPS: usize = 8;
+
 fn has_non_root_path_executable(rootfs_dir: &Path) -> std::result::Result<bool, CliError> {
     for rel_dir in GUEST_PATH_DIRS {
         let dir = rootfs_dir.join(rel_dir);
         let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
             continue;
         };
-        if !dir_meta.is_dir() {
+        if !dir_meta.is_dir() || (dir_meta.permissions().mode() & 0o001 == 0) {
             continue;
         }
         let entries = fs::read_dir(&dir).map_err(|err| {
@@ -928,18 +941,71 @@ fn has_non_root_path_executable(rootfs_dir: &Path) -> std::result::Result<bool, 
             let entry = entry_res.map_err(|err| {
                 CliError::operational(format!("failed iterating '/{rel_dir}': {err}"))
             })?;
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            let Ok(rel_entry) = entry.path().strip_prefix(rootfs_dir).map(Path::to_path_buf) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
-                return Ok(true);
-            }
-            if meta.is_file() && (meta.permissions().mode() & 0o001 != 0) {
+            if is_non_root_executable_in_rootfs(rootfs_dir, &rel_entry) {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn is_non_root_executable_in_rootfs(rootfs_dir: &Path, initial_rel: &Path) -> bool {
+    let mut current_rel = initial_rel.to_path_buf();
+    for _ in 0..=MAX_SYMLINK_HOPS {
+        let candidate = rootfs_dir.join(&current_rel);
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            return false;
+        };
+        if meta.is_file() {
+            return meta.permissions().mode() & 0o001 != 0;
+        }
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(target) = fs::read_link(&candidate) else {
+            return false;
+        };
+        let Some(next_rel) = resolve_guest_symlink_rel(&current_rel, &target) else {
+            return false;
+        };
+        current_rel = next_rel;
+    }
+    false
+}
+
+fn resolve_guest_symlink_rel(link_rel: &Path, target: &Path) -> Option<PathBuf> {
+    let mut stack: Vec<std::ffi::OsString> = if target.is_absolute() {
+        Vec::new()
+    } else {
+        link_rel
+            .parent()
+            .into_iter()
+            .flat_map(Path::components)
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_os_string()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    for comp in target.components() {
+        match comp {
+            std::path::Component::Normal(s) => stack.push(s.to_os_string()),
+            std::path::Component::ParentDir => {
+                let _ = stack.pop();
+            }
+            std::path::Component::CurDir | std::path::Component::RootDir => {}
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.into_iter().collect())
 }
 
 fn validate_output_destination(
@@ -955,6 +1021,10 @@ fn validate_output_destination(
             out.display()
         )));
     }
+    ensure_output_writable(out, force)
+}
+
+fn ensure_output_writable(out: &Path, force: bool) -> std::result::Result<(), CliError> {
     if !force && fs::symlink_metadata(out).is_ok() {
         return Err(CliError::auth_or_policy(format!(
             "output file '{}' already exists (pass --force to overwrite)",
@@ -972,12 +1042,9 @@ fn install_built_image(
     force: bool,
 ) -> std::result::Result<PathBuf, CliError> {
     if let Some(out) = explicit_output {
-        if !force && fs::symlink_metadata(out).is_ok() {
+        if let Err(err) = ensure_output_writable(out, force) {
             let _ = fs::remove_file(tmp_image);
-            return Err(CliError::auth_or_policy(format!(
-                "output file '{}' already exists (pass --force to overwrite)",
-                out.display()
-            )));
+            return Err(err);
         }
         if let Err(err) = atomic_replace_file(tmp_image, out) {
             let _ = fs::remove_file(tmp_image);

@@ -83,12 +83,9 @@ pub enum SpecialEntryPolicy {
 /// Target OCI platform (`os/architecture[/variant]`, for example `linux/amd64` or `linux/arm64`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OciPlatformSpec {
-    /// Operating system (typically `"linux"`).
-    pub os: String,
-    /// CPU architecture in OCI naming (`"amd64"`, `"arm64"`, etc.).
-    pub architecture: String,
-    /// Optional CPU variant (for example `"v8"` or `"v7"`).
-    pub variant: Option<String>,
+    os: String,
+    architecture: String,
+    variant: Option<String>,
 }
 
 impl OciPlatformSpec {
@@ -128,6 +125,24 @@ impl OciPlatformSpec {
                 "invalid OCI platform '{raw}'; expected '<os>/<arch>[/<variant>]' (for example 'linux/amd64')"
             ))),
         }
+    }
+
+    /// Operating system component (typically `"linux"`).
+    #[must_use]
+    pub fn os(&self) -> &str {
+        &self.os
+    }
+
+    /// CPU architecture component in OCI naming (for example `"amd64"` or `"arm64"`).
+    #[must_use]
+    pub fn architecture(&self) -> &str {
+        &self.architecture
+    }
+
+    /// Optional CPU variant component (for example `"v8"` or `"v7"`).
+    #[must_use]
+    pub fn variant(&self) -> Option<&str> {
+        self.variant.as_deref()
     }
 }
 
@@ -625,13 +640,12 @@ impl OciImageCache {
             let mut unpacked_bytes: u64 = 0;
             for (media_type, layer_path) in &layer_files {
                 let reader = BufReader::new(File::open(layer_path)?);
-                unpack_oci_layer_with_policy(
+                unpack_remote_oci_layer(
                     &rootfs_dir,
                     media_type,
                     reader,
                     max_bytes,
                     &mut unpacked_bytes,
-                    SpecialEntryPolicy::Reject,
                 )?;
                 fs::remove_file(layer_path)?;
             }
@@ -757,11 +771,7 @@ impl OciImageCache {
             )));
         }
 
-        let Some(expected_hex) = expected_digest.strip_prefix("sha256:") else {
-            return Err(WorkspaceError::oci(format!(
-                "unsupported digest algorithm in '{expected_digest}'"
-            )));
-        };
+        let expected_hex = strip_sha256_hex(expected_digest)?;
         let mut resp = resp;
         let mut out = tokio::fs::File::create(dest).await?;
         let mut hasher = Sha256::new();
@@ -908,12 +918,14 @@ struct OciImageManifest {
     layers: Vec<OciDescriptor>,
 }
 
+fn strip_sha256_hex(expected: &str) -> Result<&str, WorkspaceError> {
+    expected
+        .strip_prefix("sha256:")
+        .ok_or_else(|| WorkspaceError::oci(format!("unsupported digest algorithm in '{expected}'")))
+}
+
 fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), WorkspaceError> {
-    let Some(expected_hex) = expected.strip_prefix("sha256:") else {
-        return Err(WorkspaceError::oci(format!(
-            "unsupported digest algorithm in '{expected}'"
-        )));
-    };
+    let expected_hex = strip_sha256_hex(expected)?;
     let actual_hex = hex::encode(Sha256::digest(bytes));
     if actual_hex != expected_hex {
         return Err(WorkspaceError::oci_digest_mismatch(
@@ -934,17 +946,61 @@ enum TarCompression {
 fn sniff_compression<R: Read + Seek>(
     reader: &mut R,
     media_type: &str,
+    allow_zstd: bool,
 ) -> Result<TarCompression, WorkspaceError> {
     let mut magic = [0_u8; 4];
     let sniffed = read_up_to(reader, &mut magic)?;
     reader.seek(SeekFrom::Start(0))?;
     if media_type.contains("gzip") || (sniffed >= 2 && magic[..2] == GZIP_MAGIC) {
         Ok(TarCompression::Gzip)
-    } else if media_type.contains("zstd") || (sniffed >= 4 && magic == ZSTD_MAGIC) {
+    } else if allow_zstd && (media_type.contains("zstd") || (sniffed >= 4 && magic == ZSTD_MAGIC)) {
         Ok(TarCompression::Zstd)
     } else {
         Ok(TarCompression::None)
     }
+}
+
+fn with_decompressed_tar_reader<R, T, F>(
+    mut reader: R,
+    media_type: &str,
+    allow_zstd: bool,
+    op: F,
+) -> Result<T, WorkspaceError>
+where
+    R: Read + Seek,
+    F: FnOnce(&mut dyn Read) -> Result<T, WorkspaceError>,
+{
+    match sniff_compression(&mut reader, media_type, allow_zstd)? {
+        TarCompression::Gzip => {
+            let mut decoder = GzDecoder::new(reader);
+            op(&mut decoder)
+        }
+        TarCompression::Zstd => {
+            let mut decoder = StreamingDecoder::new(reader).map_err(|err| {
+                WorkspaceError::oci(format!("failed initializing zstd archive decoder: {err}"))
+            })?;
+            op(&mut decoder)
+        }
+        TarCompression::None => op(&mut reader),
+    }
+}
+
+fn unpack_remote_oci_layer<R: Read + Seek>(
+    rootfs_dir: &Path,
+    media_type: &str,
+    reader: R,
+    max_bytes: u64,
+    unpacked_bytes: &mut u64,
+) -> Result<(), WorkspaceError> {
+    with_decompressed_tar_reader(reader, media_type, false, |stream| {
+        unpack_tar_reader(
+            rootfs_dir,
+            stream,
+            max_bytes,
+            unpacked_bytes,
+            SpecialEntryPolicy::Reject,
+        )
+    })
 }
 
 /// Unpacks a single OCI/Docker tar layer (raw, gzip, or zstd) into `rootfs_dir`.
@@ -956,29 +1012,14 @@ fn sniff_compression<R: Read + Seek>(
 pub fn unpack_oci_layer_with_policy<R: Read + Seek>(
     rootfs_dir: &Path,
     media_type: &str,
-    mut reader: R,
+    reader: R,
     max_bytes: u64,
     unpacked_bytes: &mut u64,
     policy: SpecialEntryPolicy,
 ) -> Result<(), WorkspaceError> {
-    match sniff_compression(&mut reader, media_type)? {
-        TarCompression::Gzip => unpack_tar_reader(
-            rootfs_dir,
-            GzDecoder::new(reader),
-            max_bytes,
-            unpacked_bytes,
-            policy,
-        ),
-        TarCompression::Zstd => {
-            let decoder = StreamingDecoder::new(reader).map_err(|err| {
-                WorkspaceError::oci(format!("failed initializing zstd layer decoder: {err}"))
-            })?;
-            unpack_tar_reader(rootfs_dir, decoder, max_bytes, unpacked_bytes, policy)
-        }
-        TarCompression::None => {
-            unpack_tar_reader(rootfs_dir, reader, max_bytes, unpacked_bytes, policy)
-        }
-    }
+    with_decompressed_tar_reader(reader, media_type, true, |stream| {
+        unpack_tar_reader(rootfs_dir, stream, max_bytes, unpacked_bytes, policy)
+    })
 }
 
 /// Unpacks a pre-flattened rootfs tarball (`.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`) into `rootfs_dir`.
@@ -987,11 +1028,13 @@ pub fn unpack_oci_layer_with_policy<R: Read + Seek>(
 ///
 /// Returns [`WorkspaceError`] when opening, decompressing, or safely extracting the archive fails.
 pub fn unpack_flattened_rootfs_tar(
-    archive_path: &Path,
-    rootfs_dir: &Path,
+    archive_path: impl AsRef<Path>,
+    rootfs_dir: impl AsRef<Path>,
     max_bytes: u64,
     policy: SpecialEntryPolicy,
 ) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let archive_path = archive_path.as_ref();
+    let rootfs_dir = rootfs_dir.as_ref();
     fs::create_dir_all(rootfs_dir)?;
     let reader = BufReader::new(File::open(archive_path)?);
     let mut unpacked_bytes = 0_u64;
@@ -1018,13 +1061,15 @@ pub fn unpack_flattened_rootfs_tar(
 /// Returns [`WorkspaceError`] when the archive format is invalid, `--tag` disambiguation fails,
 /// a blob digest mismatches, or unsafe entries are encountered.
 pub fn unpack_local_archive(
-    archive_path: &Path,
-    rootfs_dir: &Path,
+    archive_path: impl AsRef<Path>,
+    rootfs_dir: impl AsRef<Path>,
     platform: &OciPlatformSpec,
     tag: Option<&str>,
     max_bytes: u64,
     policy: SpecialEntryPolicy,
 ) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let archive_path = archive_path.as_ref();
+    let rootfs_dir = rootfs_dir.as_ref();
     let detected = detect_archive_format(archive_path)?;
     if detected == LocalArchiveFormat::FlattenedRootfs {
         return unpack_flattened_rootfs_tar(archive_path, rootfs_dir, max_bytes, policy);
@@ -1051,13 +1096,15 @@ pub fn unpack_local_archive(
 /// Returns [`WorkspaceError`] if layout metadata is malformed, the target platform is missing,
 /// any SHA-256 digest verification fails, or layer unpacking fails.
 pub fn unpack_oci_layout_dir(
-    layout_dir: &Path,
-    rootfs_dir: &Path,
+    layout_dir: impl AsRef<Path>,
+    rootfs_dir: impl AsRef<Path>,
     platform: &OciPlatformSpec,
     tag: Option<&str>,
     max_bytes: u64,
     policy: SpecialEntryPolicy,
 ) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let layout_dir = layout_dir.as_ref();
+    let rootfs_dir = rootfs_dir.as_ref();
     let marker_raw = fs::read(layout_dir.join("oci-layout")).map_err(|err| {
         WorkspaceError::oci(format!(
             "failed reading oci-layout in '{}': {err}",
@@ -1113,21 +1160,11 @@ pub fn unpack_oci_layout_dir(
 }
 
 fn detect_archive_format(archive_path: &Path) -> Result<LocalArchiveFormat, WorkspaceError> {
-    let mut file = BufReader::new(File::open(archive_path)?);
-    let compression = sniff_compression(&mut file, "")?;
-    match compression {
-        TarCompression::Gzip => scan_archive_format(GzDecoder::new(file)),
-        TarCompression::Zstd => {
-            let decoder = StreamingDecoder::new(file).map_err(|err| {
-                WorkspaceError::oci(format!("failed initializing zstd archive decoder: {err}"))
-            })?;
-            scan_archive_format(decoder)
-        }
-        TarCompression::None => scan_archive_format(file),
-    }
+    let file = BufReader::new(File::open(archive_path)?);
+    with_decompressed_tar_reader(file, "", true, scan_archive_format)
 }
 
-fn scan_archive_format<R: Read>(reader: R) -> Result<LocalArchiveFormat, WorkspaceError> {
+fn scan_archive_format(reader: &mut dyn Read) -> Result<LocalArchiveFormat, WorkspaceError> {
     let mut archive = tar::Archive::new(reader);
     let mut has_manifest_json = false;
     let mut has_oci_layout = false;
@@ -1161,26 +1198,11 @@ fn extract_outer_archive_entries(
     dest_dir: &Path,
     max_bytes: u64,
 ) -> Result<(), WorkspaceError> {
-    let mut file = BufReader::new(File::open(archive_path)?);
-    let compression = sniff_compression(&mut file, "")?;
+    let file = BufReader::new(File::open(archive_path)?);
     let mut extracted_bytes = 0_u64;
-    match compression {
-        TarCompression::Gzip => extract_outer_tar_reader(
-            GzDecoder::new(file),
-            dest_dir,
-            max_bytes,
-            &mut extracted_bytes,
-        ),
-        TarCompression::Zstd => {
-            let decoder = StreamingDecoder::new(file).map_err(|err| {
-                WorkspaceError::oci(format!("failed initializing zstd archive decoder: {err}"))
-            })?;
-            extract_outer_tar_reader(decoder, dest_dir, max_bytes, &mut extracted_bytes)
-        }
-        TarCompression::None => {
-            extract_outer_tar_reader(file, dest_dir, max_bytes, &mut extracted_bytes)
-        }
-    }
+    with_decompressed_tar_reader(file, "", true, |stream| {
+        extract_outer_tar_reader(stream, dest_dir, max_bytes, &mut extracted_bytes)
+    })
 }
 
 fn extract_outer_tar_reader<R: Read>(
@@ -1364,6 +1386,24 @@ fn resolve_layout_manifest(
             }
             matching
         }
+        None if depth == 0 => {
+            let distinct_tags: std::collections::BTreeSet<&str> = descriptors
+                .iter()
+                .filter_map(|d| {
+                    d.annotations
+                        .get("org.opencontainers.image.ref.name")
+                        .map(String::as_str)
+                })
+                .collect();
+            if distinct_tags.len() > 1 {
+                let listed: Vec<&str> = distinct_tags.into_iter().collect();
+                return Err(WorkspaceError::invalid_input(format!(
+                    "OCI image index contains multiple tagged entries; pass --tag to select one (available: [{}])",
+                    listed.join(", ")
+                )));
+            }
+            descriptors.iter().collect()
+        }
         _ => descriptors.iter().collect(),
     };
 
@@ -1431,11 +1471,7 @@ fn oci_blob_path(layout_dir: &Path, digest: &str) -> Result<PathBuf, WorkspaceEr
 }
 
 fn verify_sha256_file(path: &Path, expected: &str) -> Result<(), WorkspaceError> {
-    let Some(expected_hex) = expected.strip_prefix("sha256:") else {
-        return Err(WorkspaceError::oci(format!(
-            "unsupported digest algorithm in '{expected}'"
-        )));
-    };
+    let expected_hex = strip_sha256_hex(expected)?;
     let mut file = File::open(path).map_err(|err| {
         WorkspaceError::oci(format!(
             "failed opening OCI blob '{}' for verification: {err}",
@@ -1477,10 +1513,6 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
 /// Every write, whiteout and hardlink source is resolved component by component below
 /// `rootfs_dir`; an existing symlink on that path rejects the entry, so link targets (absolute or
 /// relative) are stored verbatim and only ever resolved inside the guest.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential OCI tar layer unpacker handling device rejection, whiteouts, symlinks, hardlinks, and quota caps"
-)]
 fn unpack_tar_reader<R: Read>(
     rootfs_dir: &Path,
     reader: R,
@@ -1494,7 +1526,6 @@ fn unpack_tar_reader<R: Read>(
         let raw_path = entry.path()?.into_owned();
         let entry_type = entry.header().entry_type();
 
-        // Handle device nodes and FIFOs according to policy.
         if matches!(
             entry_type,
             tar::EntryType::Block | tar::EntryType::Char | tar::EntryType::Fifo
@@ -1511,33 +1542,11 @@ fn unpack_tar_reader<R: Read>(
         }
 
         let Some(rel_path) = sanitize_tar_entry_path(&raw_path)? else {
-            // Root "." directory entry.
             continue;
         };
 
-        // Handle OCI layer whiteouts (.wh..wh..opq and .wh.<name>).
-        if let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) {
-            if file_name == OCI_OPAQUE_WHITEOUT {
-                let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
-                ensure_no_symlink_below(rootfs_dir, parent_rel, true)?;
-                let target_dir = rootfs_dir.join(parent_rel);
-                if target_dir.is_dir() {
-                    clear_dir_contents(&target_dir)?;
-                }
-                continue;
-            }
-            if let Some(deleted_name) = file_name.strip_prefix(OCI_WHITEOUT_PREFIX) {
-                if deleted_name.is_empty() || deleted_name == "." || deleted_name == ".." {
-                    return Err(WorkspaceError::policy_violation(format!(
-                        "invalid OCI whiteout entry '{}'",
-                        rel_path.display()
-                    )));
-                }
-                let target_rel = rel_path.with_file_name(deleted_name);
-                ensure_no_symlink_below(rootfs_dir, &target_rel, false)?;
-                remove_if_exists(&rootfs_dir.join(target_rel))?;
-                continue;
-            }
+        if handle_whiteout_entry(rootfs_dir, &rel_path)? {
+            continue;
         }
 
         ensure_no_symlink_below(rootfs_dir, &rel_path, false)?;
@@ -1551,78 +1560,143 @@ fn unpack_tar_reader<R: Read>(
                 apply_entry_mode(&dest, entry.header().mode()?, true)?;
             }
             tar::EntryType::Regular | tar::EntryType::Continuous => {
-                let declared_size = entry.header().size()?;
-                charge_unpacked(unpacked_bytes, declared_size, max_bytes)?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                remove_if_exists(&dest)?;
-                let mut out = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&dest)?;
-                let mut copied: u64 = 0;
-                let mut buf = vec![0_u8; LAYER_COPY_BUF_BYTES];
-                loop {
-                    let n = entry.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    copied = copied.saturating_add(n as u64);
-                    if copied > declared_size
-                        && unpacked_bytes.saturating_add(copied - declared_size) > max_bytes
-                    {
-                        return Err(WorkspaceError::quota_exceeded(format!(
-                            "unpacked OCI layer entry exceeded max_image_size_bytes ({max_bytes})"
-                        )));
-                    }
-                    io::Write::write_all(&mut out, &buf[..n])?;
-                }
-                drop(out);
-                apply_entry_mode(&dest, entry.header().mode()?, false)?;
+                unpack_regular_entry(&mut entry, &dest, max_bytes, unpacked_bytes)?;
             }
             tar::EntryType::Symlink => {
-                let target = entry.link_name()?.ok_or_else(|| {
-                    WorkspaceError::policy_violation("OCI symlink entry missing target")
-                })?;
-                validate_symlink_target(&rel_path, &target)?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                remove_if_exists(&dest)?;
-                std::os::unix::fs::symlink(&target, &dest)?;
+                unpack_symlink_entry(&mut entry, &rel_path, &dest)?;
             }
             tar::EntryType::Link => {
-                let target = entry.link_name()?.ok_or_else(|| {
-                    WorkspaceError::policy_violation("OCI hardlink entry missing target")
-                })?;
-                let Some(safe_target) = sanitize_tar_entry_path(&target)? else {
-                    return Err(WorkspaceError::policy_violation(
-                        "OCI hardlink target resolves to root directory",
-                    ));
-                };
-                ensure_no_symlink_below(rootfs_dir, &safe_target, true)?;
-                let src = rootfs_dir.join(&safe_target);
-                let src_meta = fs::symlink_metadata(&src)
-                    .ok()
-                    .filter(fs::Metadata::is_file);
-                let Some(src_meta) = src_meta else {
-                    return Err(WorkspaceError::policy_violation(format!(
-                        "OCI hardlink '{}' references missing regular file '{}'",
-                        rel_path.display(),
-                        safe_target.display()
-                    )));
-                };
-                charge_unpacked(unpacked_bytes, src_meta.len(), max_bytes)?;
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                remove_if_exists(&dest)?;
-                fs::copy(&src, &dest)?;
+                unpack_hardlink_entry(
+                    rootfs_dir,
+                    &mut entry,
+                    &rel_path,
+                    &dest,
+                    max_bytes,
+                    unpacked_bytes,
+                )?;
             }
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn handle_whiteout_entry(rootfs_dir: &Path, rel_path: &Path) -> Result<bool, WorkspaceError> {
+    let Some(file_name) = rel_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    if file_name == OCI_OPAQUE_WHITEOUT {
+        let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+        ensure_no_symlink_below(rootfs_dir, parent_rel, true)?;
+        let target_dir = rootfs_dir.join(parent_rel);
+        if target_dir.is_dir() {
+            clear_dir_contents(&target_dir)?;
+        }
+        return Ok(true);
+    }
+    if let Some(deleted_name) = file_name.strip_prefix(OCI_WHITEOUT_PREFIX) {
+        if deleted_name.is_empty() || deleted_name == "." || deleted_name == ".." {
+            return Err(WorkspaceError::policy_violation(format!(
+                "invalid OCI whiteout entry '{}'",
+                rel_path.display()
+            )));
+        }
+        let target_rel = rel_path.with_file_name(deleted_name);
+        ensure_no_symlink_below(rootfs_dir, &target_rel, false)?;
+        remove_if_exists(&rootfs_dir.join(target_rel))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn unpack_regular_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    dest: &Path,
+    max_bytes: u64,
+    unpacked_bytes: &mut u64,
+) -> Result<(), WorkspaceError> {
+    let declared_size = entry.header().size()?;
+    charge_unpacked(unpacked_bytes, declared_size, max_bytes)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    remove_if_exists(dest)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let mut copied: u64 = 0;
+    let mut buf = vec![0_u8; LAYER_COPY_BUF_BYTES];
+    loop {
+        let n = entry.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        copied = copied.saturating_add(n as u64);
+        if copied > declared_size
+            && unpacked_bytes.saturating_add(copied - declared_size) > max_bytes
+        {
+            return Err(WorkspaceError::quota_exceeded(format!(
+                "unpacked OCI layer entry exceeded max_image_size_bytes ({max_bytes})"
+            )));
+        }
+        io::Write::write_all(&mut out, &buf[..n])?;
+    }
+    drop(out);
+    apply_entry_mode(dest, entry.header().mode()?, false)
+}
+
+fn unpack_symlink_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    rel_path: &Path,
+    dest: &Path,
+) -> Result<(), WorkspaceError> {
+    let target = entry
+        .link_name()?
+        .ok_or_else(|| WorkspaceError::policy_violation("OCI symlink entry missing target"))?;
+    validate_symlink_target(rel_path, &target)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    remove_if_exists(dest)?;
+    std::os::unix::fs::symlink(&target, dest)?;
+    Ok(())
+}
+
+fn unpack_hardlink_entry<R: Read>(
+    rootfs_dir: &Path,
+    entry: &mut tar::Entry<'_, R>,
+    rel_path: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    unpacked_bytes: &mut u64,
+) -> Result<(), WorkspaceError> {
+    let target = entry
+        .link_name()?
+        .ok_or_else(|| WorkspaceError::policy_violation("OCI hardlink entry missing target"))?;
+    let Some(safe_target) = sanitize_tar_entry_path(&target)? else {
+        return Err(WorkspaceError::policy_violation(
+            "OCI hardlink target resolves to root directory",
+        ));
+    };
+    ensure_no_symlink_below(rootfs_dir, &safe_target, true)?;
+    let src = rootfs_dir.join(&safe_target);
+    let src_meta = fs::symlink_metadata(&src)
+        .ok()
+        .filter(fs::Metadata::is_file);
+    let Some(src_meta) = src_meta else {
+        return Err(WorkspaceError::policy_violation(format!(
+            "OCI hardlink '{}' references missing regular file '{}'",
+            rel_path.display(),
+            safe_target.display()
+        )));
+    };
+    charge_unpacked(unpacked_bytes, src_meta.len(), max_bytes)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    remove_if_exists(dest)?;
+    fs::copy(&src, dest)?;
     Ok(())
 }
 

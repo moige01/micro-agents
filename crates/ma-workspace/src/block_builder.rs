@@ -152,12 +152,11 @@ impl Mke2fsImageBuilder {
         }
     }
 
-    /// Discovers `mke2fs` from `PATH` or standard platform locations (`e2fsprogs`), returning
-    /// an actionable installation error when absent.
+    /// Discovers `mke2fs` on `PATH` or platform `e2fsprogs` locations.
     ///
     /// # Errors
     ///
-    /// Returns [`WorkspaceError`] when `mke2fs` cannot be found on the host.
+    /// Returns [`WorkspaceError`] with installation guidance when `mke2fs` cannot be found.
     pub fn discover() -> Result<Self, WorkspaceError> {
         find_mke2fs_binary()
             .map(Self::new)
@@ -280,7 +279,7 @@ fn missing_mke2fs_error() -> WorkspaceError {
 /// # Errors
 ///
 /// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
-pub fn verify_ext4_image(image_path: &Path) -> Result<E2fsckStatus, WorkspaceError> {
+pub fn verify_ext4_image(image_path: impl AsRef<Path>) -> Result<E2fsckStatus, WorkspaceError> {
     verify_ext4_image_with_binary(find_e2fsck_binary().as_deref(), image_path)
 }
 
@@ -291,8 +290,9 @@ pub fn verify_ext4_image(image_path: &Path) -> Result<E2fsckStatus, WorkspaceErr
 /// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
 pub fn verify_ext4_image_with_binary(
     e2fsck_binary: Option<&Path>,
-    image_path: &Path,
+    image_path: impl AsRef<Path>,
 ) -> Result<E2fsckStatus, WorkspaceError> {
+    let image_path = image_path.as_ref();
     let Some(binary) = e2fsck_binary else {
         return Ok(E2fsckStatus::Skipped);
     };
