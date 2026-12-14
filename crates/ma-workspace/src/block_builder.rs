@@ -13,6 +13,9 @@ use walkdir::WalkDir;
 use crate::error::WorkspaceError;
 
 /// Default percentage of payload bytes added as `ext4` slack space.
+///
+/// Matches the 25% default previously inline in `ext4_image_bytes` so `WorkspaceCache` and
+/// `OciImageCache` sizing stays unchanged unless overridden via [`Mke2fsImageBuilder::with_headroom_percent`].
 pub const DEFAULT_EXT4_HEADROOM_PERCENT: u32 = 25;
 
 /// Fixed overhead added when sizing `ext4` images: superblock copies, group descriptors
@@ -117,7 +120,7 @@ impl BlockImageBuilder for ArchiveBlockBuilder {
 }
 
 /// Outcome of verifying a built `ext4` image with `e2fsck -fn`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum E2fsckStatus {
     /// `e2fsck -fn` ran and confirmed the filesystem is clean.

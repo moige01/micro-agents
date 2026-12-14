@@ -8,7 +8,6 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use clap::{Args, Subcommand, ValueEnum};
 use ma_core::config::{ConfigOverrides, load_runtime_config};
@@ -30,6 +29,9 @@ use crate::cli::context::CliError;
 use crate::cli::init::atomic_replace_file;
 
 /// Default extra `ext4` headroom percentage when sizing converted rootfs images.
+///
+/// Matches the `HEADROOM_PERCENT=35` default of `.agents/skills/build-agent-rootfs/scripts/oci-to-ext4.sh`
+/// so real coding-agent rootfs trees keep comfortable `ext4` metadata and overlay headroom.
 pub const DEFAULT_CONVERT_HEADROOM_PERCENT: u32 = 35;
 
 /// Required guest mountpoints and configuration directories under the rootfs tree.
@@ -128,7 +130,7 @@ pub struct ImageConvertArgs {
 }
 
 /// Detected `<INPUT>` source category for `micro-agents image convert`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImageSourceKind {
     /// Directory containing a `Dockerfile` or explicit `Dockerfile` path.
@@ -413,7 +415,7 @@ pub async fn execute(
                     &args_cloned,
                     &runtime_dir,
                     &runner,
-                    Arc::new(builder),
+                    &builder,
                     e2fsck_bin.as_deref(),
                 )
             })
@@ -441,15 +443,11 @@ pub async fn execute(
 /// - `1` (`Operational`) on missing `docker`/`podman`/`mke2fs`, build/export failure, or I/O/digest errors.
 /// - `2` (`Validation`) on bad `--platform`, missing local file, invalid `--tag`, or `--strict` failure.
 /// - `4` (`AuthOrPolicy`) when `--output` already exists and `--force` is not set.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "Arc<dyn BlockImageBuilder> mirrors OciImageCache::with_builder and WorkspaceCache::with_dependencies"
-)]
 pub fn convert_image_with_deps(
     args: &ImageConvertArgs,
     runtime_dir: &Path,
     runner: &dyn ContainerRunner,
-    block_builder: Arc<dyn BlockImageBuilder>,
+    block_builder: &dyn BlockImageBuilder,
     e2fsck_binary: Option<&Path>,
 ) -> std::result::Result<ImageConvertReport, CliError> {
     let platform = match &args.platform {

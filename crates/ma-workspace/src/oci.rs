@@ -62,12 +62,17 @@ const OCI_ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, \
 
 const OCI_WHITEOUT_PREFIX: &str = ".wh.";
 const OCI_OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
+/// Zstandard frame magic bytes (`0xFD2FB528` little-endian, RFC 8878) used to sniff `.tar.zst` blobs.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+/// Gzip member header magic bytes (RFC 1952) used to sniff `.tar.gz`/`.tgz` blobs.
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+/// Maximum nested OCI index indirection depth; real multi-arch images nest at most once (`index.json` -> image index -> manifest).
 const MAX_OCI_INDEX_DEPTH: usize = 4;
+/// 64 KiB streaming read buffer for SHA-256 verification of large layer blobs without high heap peaks.
+const BLOB_VERIFY_BUF_BYTES: usize = 64 * 1024;
 
 /// Policy controlling how block devices, character devices, and FIFOs in tar layers are handled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecialEntryPolicy {
     /// Reject device nodes and FIFOs with a policy violation error (used by remote [`OciImageCache`]).
     Reject,
@@ -76,7 +81,7 @@ pub enum SpecialEntryPolicy {
 }
 
 /// Target OCI platform (`os/architecture[/variant]`, for example `linux/amd64` or `linux/arm64`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OciPlatformSpec {
     /// Operating system (typically `"linux"`).
     pub os: String,
@@ -102,7 +107,8 @@ impl OciPlatformSpec {
     /// # Errors
     ///
     /// Returns [`WorkspaceError`] if the platform string is empty or lacks `os/arch`.
-    pub fn parse(raw: &str) -> Result<Self, WorkspaceError> {
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, WorkspaceError> {
+        let raw = raw.as_ref();
         let trimmed = raw.trim();
         let parts: Vec<&str> = trimmed.split('/').collect();
         match parts.as_slice() {
@@ -143,7 +149,7 @@ impl FromStr for OciPlatformSpec {
 }
 
 /// Local container archive format detected while unpacking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LocalArchiveFormat {
     /// Docker `save` archive containing `manifest.json`.
     DockerSave,
@@ -657,7 +663,8 @@ impl OciImageCache {
 
         if let Some(manifests) = parsed.manifests {
             let host = OciPlatformSpec::host_linux();
-            let chosen = select_platform_manifest(&manifests, &host)?;
+            let refs: Vec<&OciIndexDescriptor> = manifests.iter().collect();
+            let chosen = select_platform_manifest(&refs, &host)?;
 
             let child_bytes = self
                 .fetch_manifest_bytes(scheme, image_ref, &chosen.digest)
@@ -811,26 +818,32 @@ impl Drop for InFlightGuard {
 }
 
 fn select_platform_manifest<'a>(
-    manifests: &'a [OciIndexDescriptor],
+    manifests: &[&'a OciIndexDescriptor],
     target: &OciPlatformSpec,
 ) -> Result<&'a OciIndexDescriptor, WorkspaceError> {
     manifests
         .iter()
+        .copied()
         .find(|m| m.platform.as_ref().is_some_and(|p| p.matches(target)))
-        .ok_or_else(|| {
-            let available: Vec<String> = manifests
-                .iter()
-                .filter_map(|m| m.platform.as_ref())
-                .map(|p| match &p.variant {
-                    Some(v) => format!("{}/{}/{v}", p.os, p.architecture),
-                    None => format!("{}/{}", p.os, p.architecture),
-                })
-                .collect();
-            WorkspaceError::oci(format!(
-                "OCI image index has no {target} manifest (available: [{}])",
-                available.join(", ")
-            ))
+        .ok_or_else(|| missing_platform_error(manifests, target))
+}
+
+fn missing_platform_error(
+    manifests: &[&OciIndexDescriptor],
+    target: &OciPlatformSpec,
+) -> WorkspaceError {
+    let available: Vec<String> = manifests
+        .iter()
+        .filter_map(|m| m.platform.as_ref())
+        .map(|p| match &p.variant {
+            Some(v) => format!("{}/{}/{v}", p.os, p.architecture),
+            None => format!("{}/{}", p.os, p.architecture),
         })
+        .collect();
+    WorkspaceError::oci(format!(
+        "OCI image index has no {target} manifest (available: [{}])",
+        available.join(", ")
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -851,8 +864,6 @@ struct OciDescriptor {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OciIndexDescriptor {
-    #[serde(default)]
-    media_type: String,
     digest: String,
     platform: Option<OciPlatform>,
     #[serde(default)]
@@ -1365,21 +1376,7 @@ fn resolve_layout_manifest(
     } else if filtered.len() == 1 && filtered[0].platform.is_none() {
         filtered[0]
     } else {
-        let owned: Vec<OciIndexDescriptor> = descriptors
-            .iter()
-            .map(|d| OciIndexDescriptor {
-                media_type: d.media_type.clone(),
-                digest: d.digest.clone(),
-                platform: d.platform.as_ref().map(|p| OciPlatform {
-                    os: p.os.clone(),
-                    architecture: p.architecture.clone(),
-                    variant: p.variant.clone(),
-                }),
-                annotations: d.annotations.clone(),
-            })
-            .collect();
-        let _ = select_platform_manifest(&owned, platform)?;
-        unreachable!("select_platform_manifest returns Err when no platform matches")
+        return Err(missing_platform_error(&filtered, platform));
     };
 
     let blob_path = oci_blob_path(layout_dir, &chosen.digest)?;
@@ -1446,7 +1443,7 @@ fn verify_sha256_file(path: &Path, expected: &str) -> Result<(), WorkspaceError>
         ))
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024];
+    let mut buf = vec![0_u8; BLOB_VERIFY_BUF_BYTES];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -1978,7 +1975,6 @@ mod tests {
     #[test]
     fn index_selects_the_host_architecture_and_rejects_foreign_only_indexes() {
         let host_desc = OciIndexDescriptor {
-            media_type: String::new(),
             digest: "sha256:host".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
@@ -1988,7 +1984,6 @@ mod tests {
             annotations: BTreeMap::new(),
         };
         let foreign = OciIndexDescriptor {
-            media_type: String::new(),
             digest: "sha256:foreign".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
@@ -1999,12 +1994,11 @@ mod tests {
         };
 
         let target = OciPlatformSpec::host_linux();
-        let index = [foreign, host_desc];
+        let index = [&foreign, &host_desc];
         let chosen = select_platform_manifest(&index, &target).unwrap();
         assert_eq!(chosen.digest, "sha256:host");
 
         let only_foreign = [OciIndexDescriptor {
-            media_type: String::new(),
             digest: "sha256:foreign".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
@@ -2013,8 +2007,9 @@ mod tests {
             }),
             annotations: BTreeMap::new(),
         }];
+        let only_foreign_refs = [&only_foreign[0]];
         assert!(
-            select_platform_manifest(&only_foreign, &target)
+            select_platform_manifest(&only_foreign_refs, &target)
                 .unwrap_err()
                 .is_oci()
         );

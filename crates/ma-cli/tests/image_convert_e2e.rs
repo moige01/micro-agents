@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use ma_cli::cli::context::{CliError, CliExitCode};
 use ma_cli::cli::image::{
@@ -183,14 +183,8 @@ fn converts_dockerfile_dir_using_runner_seam_and_strips_container_artifacts() {
     let mut args = default_convert_args(build_dir.to_string_lossy().into_owned());
     args.tag = Some("local/my-agent:dev".to_owned());
 
-    let report = convert_image_with_deps(
-        &args,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap();
+    let report =
+        convert_image_with_deps(&args, &runtime_dir, &runner, &ArchiveBlockBuilder, None).unwrap();
 
     assert_eq!(report.source_kind, ImageSourceKind::Dockerfile);
     assert_eq!(report.target_platform, "linux/amd64");
@@ -249,14 +243,8 @@ fn auto_detects_podman_over_wsl_mnt_docker_interop_and_honors_engine_override() 
         .insert(ContainerEngine::Podman, PathBuf::from("/usr/bin/podman"));
 
     let args = default_convert_args("local/opencode:dev");
-    let report = convert_image_with_deps(
-        &args,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap();
+    let report =
+        convert_image_with_deps(&args, &runtime_dir, &runner, &ArchiveBlockBuilder, None).unwrap();
     assert_eq!(report.source_kind, ImageSourceKind::ImageRef);
 
     let exports = runner.export_calls.lock().unwrap();
@@ -267,14 +255,7 @@ fn auto_detects_podman_over_wsl_mnt_docker_interop_and_honors_engine_override() 
 
     let mut forced = default_convert_args("local/opencode:dev");
     forced.engine = Some(ContainerEngine::Docker);
-    convert_image_with_deps(
-        &forced,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap();
+    convert_image_with_deps(&forced, &runtime_dir, &runner, &ArchiveBlockBuilder, None).unwrap();
     let exports = runner.export_calls.lock().unwrap();
     assert_eq!(exports[1].engine, ContainerEngine::Docker);
 }
@@ -292,7 +273,7 @@ fn output_overwrite_requires_force_and_default_digest_install_is_idempotent() {
         &default_args,
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
@@ -300,7 +281,7 @@ fn output_overwrite_requires_force_and_default_digest_install_is_idempotent() {
         &default_args,
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
@@ -311,26 +292,15 @@ fn output_overwrite_requires_force_and_default_digest_install_is_idempotent() {
     fs::write(&explicit_out, b"existing").unwrap();
     let mut no_force = default_convert_args(tar_path.to_string_lossy().into_owned());
     no_force.output = Some(explicit_out.clone());
-    let err = convert_image_with_deps(
-        &no_force,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap_err();
+    let err = convert_image_with_deps(&no_force, &runtime_dir, &runner, &ArchiveBlockBuilder, None)
+        .unwrap_err();
     assert_eq!(err.exit_code(), CliExitCode::AuthOrPolicy);
     assert_eq!(fs::read(&explicit_out).unwrap(), b"existing");
 
     no_force.force = true;
-    let forced = convert_image_with_deps(
-        &no_force,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap();
+    let forced =
+        convert_image_with_deps(&no_force, &runtime_dir, &runner, &ArchiveBlockBuilder, None)
+            .unwrap();
     assert_eq!(forced.output_path, explicit_out);
     assert_eq!(forced.sha256, first.sha256);
 }
@@ -352,7 +322,7 @@ fn guest_contract_validation_warns_by_default_and_fails_with_exit_2_under_strict
         &warn_args,
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
@@ -381,7 +351,7 @@ fn guest_contract_validation_warns_by_default_and_fails_with_exit_2_under_strict
         &strict_args,
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap_err();
@@ -484,14 +454,8 @@ fn explicit_dockerfile_path_cleans_temp_tag_and_honors_container_cli_env() {
         .insert("CONTAINER_CLI".to_owned(), "podman".to_owned());
 
     let args = default_convert_args(df_path.to_string_lossy().into_owned());
-    let report = convert_image_with_deps(
-        &args,
-        &runtime_dir,
-        &runner,
-        Arc::new(ArchiveBlockBuilder),
-        None,
-    )
-    .unwrap();
+    let report =
+        convert_image_with_deps(&args, &runtime_dir, &runner, &ArchiveBlockBuilder, None).unwrap();
     assert_eq!(report.source_kind, ImageSourceKind::Dockerfile);
     assert_eq!(
         report.manifest_image,
@@ -563,7 +527,7 @@ fn converts_oci_layout_dir_and_docker_save_archive() {
         &default_convert_args(layout_dir.to_string_lossy().into_owned()),
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
@@ -597,7 +561,7 @@ fn converts_oci_layout_dir_and_docker_save_archive() {
         &default_convert_args(save_tar.to_string_lossy().into_owned()),
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
@@ -625,7 +589,7 @@ fn maps_validation_and_operational_error_exit_codes() {
             &bad_platform,
             &runtime_dir,
             &runner,
-            Arc::new(ArchiveBlockBuilder),
+            &ArchiveBlockBuilder,
             None
         )
         .unwrap_err()
@@ -639,7 +603,7 @@ fn maps_validation_and_operational_error_exit_codes() {
             &missing_file,
             &runtime_dir,
             &runner,
-            Arc::new(ArchiveBlockBuilder),
+            &ArchiveBlockBuilder,
             None
         )
         .unwrap_err()
@@ -655,7 +619,7 @@ fn maps_validation_and_operational_error_exit_codes() {
             &empty_dir_args,
             &runtime_dir,
             &runner,
-            Arc::new(ArchiveBlockBuilder),
+            &ArchiveBlockBuilder,
             None
         )
         .unwrap_err()
@@ -669,7 +633,7 @@ fn maps_validation_and_operational_error_exit_codes() {
             &no_engine,
             &runtime_dir,
             &runner,
-            Arc::new(ArchiveBlockBuilder),
+            &ArchiveBlockBuilder,
             None
         )
         .unwrap_err()
@@ -702,7 +666,7 @@ fn warns_when_ca_certs_or_path_binary_are_not_world_accessible() {
         &default_convert_args(rootfs_tar.to_string_lossy().into_owned()),
         &runtime_dir,
         &runner,
-        Arc::new(ArchiveBlockBuilder),
+        &ArchiveBlockBuilder,
         None,
     )
     .unwrap();
