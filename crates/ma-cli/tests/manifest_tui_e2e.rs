@@ -418,3 +418,65 @@ fn tui_edits_multiline_prompt_json_schema_steps_and_confirms_warning_save() {
     assert!(bundle_dir.join("agents/worker-2.0.0.yaml").exists());
     assert!(bundle_dir.join("flows/main-flow.yaml").exists());
 }
+
+#[test]
+fn tui_choice_picker_custom_value_updates_agent_image_and_persists() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let agent = starter_agent(
+        "custom-img-bot",
+        "1.0.0",
+        CliProfile::Claude,
+        OutputMode::File,
+        "local/unpinned:dev",
+    );
+    let mut flow = starter_flow("custom-flow");
+    flow.steps[0].agent = Some("custom-img-bot@1.0.0".to_owned());
+    fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+    fs::create_dir_all(bundle_dir.join("flows")).unwrap();
+    fs::write(
+        bundle_dir.join("agents/custom-img-bot.yaml"),
+        serialize_agent_yaml(&agent).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("flows/custom-flow.yaml"),
+        serialize_flow_yaml(&flow).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, false, &env);
+    // Strict mode initially reports unpinned_oci_image
+    assert_ne!(app.validation().errors, Vec::new());
+
+    // Switch to Agents pane, enter Editor, move to row 3 (`image`), open picker -> `[Enter custom value...]`
+    let _ = app.handle_key(key(KeyCode::Char('2')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    for _ in 0..3 {
+        let _ = app.handle_key(key(KeyCode::Down));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    // With 0 local images, index 0 in the picker is `[Enter custom value...]`
+    let picker_screen = render_text(&app);
+    assert!(
+        picker_screen.contains("Enter custom value"),
+        "{picker_screen}"
+    );
+    let _ = app.handle_key(key(KeyCode::Enter));
+
+    let custom_ref = format!("ghcr.io/acme/fixed@sha256:{}", "a".repeat(64));
+    type_str(&mut app, &custom_ref);
+    let _ = app.handle_key(key(KeyCode::Enter));
+
+    // Must have committed to Agent.image and resolved unpinned_oci_image error!
+    assert_eq!(app.validation().errors, Vec::new());
+    let updated_screen = render_text(&app);
+    assert!(
+        updated_screen.contains("fixed@sha256:aaaaaaaa"),
+        "{updated_screen}"
+    );
+}

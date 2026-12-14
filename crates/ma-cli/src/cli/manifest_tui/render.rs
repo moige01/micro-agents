@@ -28,6 +28,12 @@ const BAR_HEIGHT: u16 = 3;
 const LISTS_COL_PERCENT: u16 = 30;
 const EDITOR_COL_PERCENT: u16 = 36;
 const RIGHT_COL_PERCENT: u16 = 34;
+/// Vertical percentage splits for the three stacked bundle list panels (Triggers | Agents | Flows).
+const LIST_TRIGGERS_PERCENT: u16 = 33;
+const LIST_AGENTS_PERCENT: u16 = 34;
+const LIST_FLOWS_PERCENT: u16 = 33;
+/// Visible text lines per page inside the multiline schema/prompt modal.
+const MULTILINE_PAGE_ROWS: usize = 20;
 /// Centered dialog dimensions (`width%`, `height%`) tuned to keep surrounding context visible.
 const MODAL_COMPACT: (u16, u16) = (60, 32);
 const MODAL_FORM: (u16, u16) = (70, 46);
@@ -117,9 +123,9 @@ fn render_lists_column(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Re
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Percentage(33),
-            Constraint::Percentage(34),
-            Constraint::Percentage(33),
+            Constraint::Percentage(LIST_TRIGGERS_PERCENT),
+            Constraint::Percentage(LIST_AGENTS_PERCENT),
+            Constraint::Percentage(LIST_FLOWS_PERCENT),
         ])
         .split(area);
 
@@ -181,13 +187,20 @@ fn render_agent_list(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Rect
         .map(|slot| match slot {
             ManifestSlot::Valid(v) => {
                 let a = &v.manifest;
+                let image_short = compact_image_label(&a.image);
+                let secrets_label = if a.secrets.is_empty() {
+                    "none".to_owned()
+                } else {
+                    a.secrets.keys().cloned().collect::<Vec<_>>().join(",")
+                };
                 ListItem::new(format!(
-                    "{}@{} ({} · {} · {}s)",
+                    "{}@{} ({} · {} · {} · sec:[{}])",
                     a.name,
                     a.version,
                     cli_profile_str(a.cli.profile),
                     output_mode_str(a.cli.output_mode),
-                    a.secrets.len()
+                    image_short,
+                    secrets_label
                 ))
             }
             ManifestSlot::Broken(b) => ListItem::new(Line::from(Span::styled(
@@ -636,7 +649,13 @@ fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
         ),
         Style::default().fg(Color::Cyan),
     ))];
-    for (idx, line) in modal.lines.iter().enumerate().skip(modal.scroll).take(20) {
+    for (idx, line) in modal
+        .lines
+        .iter()
+        .enumerate()
+        .skip(modal.scroll)
+        .take(MULTILINE_PAGE_ROWS)
+    {
         let prefix = if idx == modal.row { ">" } else { " " };
         lines.push(Line::from(format!("{prefix}{:3} | {line}", idx + 1)));
     }
@@ -863,7 +882,7 @@ fn render_flow_consultations_modal(modal: &FlowConsultationsModal, frame: &mut F
     let list = List::new(items)
         .block(
             Block::default().borders(Borders::ALL).title(
-                " Flow Consultations (a: add | Enter: agent | m: modes | w: ws | t: timeout | r: retries | c: secrets | e: egress | d: del | Esc: done) ",
+                " Flow Consultations (a: add | n: rename | Enter: agent | m: modes | w: ws | t: timeout | r: retries | c: secrets | e: egress | d: del | Esc: done) ",
             ),
         )
         .highlight_style(highlight_style(true));
@@ -1186,6 +1205,15 @@ fn render_confirm_quit_modal(frame: &mut Frame<'_>) {
             .title(" Unsaved Changes "),
     );
     frame.render_widget(widget, area);
+}
+
+fn compact_image_label(image: &str) -> String {
+    if let Some((repo, digest)) = image.rsplit_once("@sha256:") {
+        let short_repo = repo.rsplit('/').next().unwrap_or(repo);
+        let short_hash: String = digest.chars().take(8).collect();
+        return format!("{short_repo}@sha256:{short_hash}…");
+    }
+    image.rsplit('/').next().unwrap_or(image).to_owned()
 }
 
 fn push_modal_error(lines: &mut Vec<Line<'_>>, err: Option<&str>) {

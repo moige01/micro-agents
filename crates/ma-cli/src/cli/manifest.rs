@@ -814,17 +814,30 @@ impl TargetPaths {
     }
 }
 
+fn trigger_target_path(v: &ValidManifest<TriggerManifest>) -> PathBuf {
+    target_named_path(
+        "triggers",
+        &v.manifest.name,
+        v.source_path.as_deref(),
+        v.original.as_ref().map(|o| o.name.as_str()),
+    )
+}
+
+fn flow_target_path(v: &ValidManifest<FlowManifest>) -> PathBuf {
+    target_named_path(
+        "flows",
+        &v.manifest.name,
+        v.source_path.as_deref(),
+        v.original.as_ref().map(|o| o.name.as_str()),
+    )
+}
+
 fn compute_all_target_paths(session: &SessionBundle) -> TargetPaths {
     let triggers = session
         .triggers
         .iter()
         .map(|slot| match slot {
-            ManifestSlot::Valid(v) => target_named_path(
-                "triggers",
-                &v.manifest.name,
-                v.source_path.as_deref(),
-                v.original.as_ref().map(|o| o.name.as_str()),
-            ),
+            ManifestSlot::Valid(v) => trigger_target_path(v),
             ManifestSlot::Broken(b) => b.source_path.clone(),
         })
         .collect();
@@ -850,12 +863,7 @@ fn compute_all_target_paths(session: &SessionBundle) -> TargetPaths {
         .flows
         .iter()
         .map(|slot| match slot {
-            ManifestSlot::Valid(v) => target_named_path(
-                "flows",
-                &v.manifest.name,
-                v.source_path.as_deref(),
-                v.original.as_ref().map(|o| o.name.as_str()),
-            ),
+            ManifestSlot::Valid(v) => flow_target_path(v),
             ManifestSlot::Broken(b) => b.source_path.clone(),
         })
         .collect();
@@ -922,14 +930,7 @@ fn plan_bundle_save(session: &SessionBundle) -> Result<SavePlan, CliError> {
 
     plan_slots_save(
         &session.triggers,
-        |v| {
-            target_named_path(
-                "triggers",
-                &v.manifest.name,
-                v.source_path.as_deref(),
-                v.original.as_ref().map(|o| o.name.as_str()),
-            )
-        },
+        trigger_target_path,
         serialize_trigger_yaml,
         &mut plan,
     )?;
@@ -947,14 +948,7 @@ fn plan_bundle_save(session: &SessionBundle) -> Result<SavePlan, CliError> {
     )?;
     plan_slots_save(
         &session.flows,
-        |v| {
-            target_named_path(
-                "flows",
-                &v.manifest.name,
-                v.source_path.as_deref(),
-                v.original.as_ref().map(|o| o.name.as_str()),
-            )
-        },
+        flow_target_path,
         serialize_flow_yaml,
         &mut plan,
     )?;
@@ -1031,26 +1025,12 @@ pub fn save_session_bundle(session: &mut SessionBundle) -> Result<Vec<PathBuf>, 
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
-    mark_slots_saved(&mut session.triggers, |v| {
-        target_named_path(
-            "triggers",
-            &v.manifest.name,
-            v.source_path.as_deref(),
-            v.original.as_ref().map(|o| o.name.as_str()),
-        )
-    });
+    mark_slots_saved(&mut session.triggers, trigger_target_path);
     mark_slots_saved(&mut session.agents, |v| {
         let count = agent_counts.get(&v.manifest.name).copied().unwrap_or(1);
         target_agent_path(v, count)
     });
-    mark_slots_saved(&mut session.flows, |v| {
-        target_named_path(
-            "flows",
-            &v.manifest.name,
-            v.source_path.as_deref(),
-            v.original.as_ref().map(|o| o.name.as_str()),
-        )
-    });
+    mark_slots_saved(&mut session.flows, flow_target_path);
     session.pending_deletes.clear();
     Ok(written_paths)
 }

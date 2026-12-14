@@ -33,6 +33,15 @@ pub(crate) const CONCURRENCY_CONFLICTS: [ConcurrencyConflict; 3] = [
     ConcurrencyConflict::Allow,
 ];
 pub(crate) const CONSULT_MODES: [&str; 2] = ["sync", "async"];
+/// Number of lines shown per viewport in `MultilineModal` before scrolling.
+const MULTILINE_VIEWPORT_ROWS: usize = 16;
+/// Row counts in `StepEditorModal` matching `render_step_editor_modal`:
+/// 6 common fields (`id`..`retries.backoff`) + 5 invocation fields or 7 action fields.
+const STEP_COMMON_ROW_COUNT: usize = 6;
+const STEP_INVOCATION_ROW_COUNT: usize = 11;
+const STEP_ACTION_ROW_COUNT: usize = 13;
+/// Total rows rendered by `render_workspace_modal` (`enabled` + 14 `WorkspaceSpec` fields).
+const WORKSPACE_ROW_COUNT: usize = 15;
 
 /// Identifies which manifest or nested modal field a child modal edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,6 +412,8 @@ pub(crate) enum ModalOutcome {
     SaveAndQuit,
     DiscardAndQuit,
     Push(Modal),
+    /// Pops the current modal and pushes its replacement (e.g. `ChoicePicker` -> custom `TextEdit`).
+    ReplaceTop(Modal),
 }
 
 /// Formats a [`TriggerMode`] as its canonical YAML string.
@@ -841,8 +852,8 @@ pub(crate) fn handle_multiline_key(modal: &mut MultilineModal, key: KeyEvent) ->
 
     if modal.row < modal.scroll {
         modal.scroll = modal.row;
-    } else if modal.row >= modal.scroll + 16 {
-        modal.scroll = modal.row - 15;
+    } else if modal.row >= modal.scroll + MULTILINE_VIEWPORT_ROWS {
+        modal.scroll = modal.row - (MULTILINE_VIEWPORT_ROWS - 1);
     }
     modal.error = None;
     ModalOutcome::None
@@ -987,7 +998,7 @@ pub(crate) fn handle_choice_picker_key(
                 };
             }
             if Some(modal.selected) == custom_idx {
-                return ModalOutcome::Push(Modal::TextEdit(TextEditModal {
+                return ModalOutcome::ReplaceTop(Modal::TextEdit(TextEditModal {
                     target: modal.target.clone(),
                     title: format!("{} (custom)", modal.title),
                     rule: TextRule::PlainString,
@@ -1398,6 +1409,19 @@ pub(crate) fn handle_flow_consultations_key(
             cursor: 0,
             error: None,
         })),
+        KeyCode::Char('n') => {
+            if let Some(name) = keys.get(modal.selected) {
+                return push_text_edit(
+                    FieldTarget::FlowConsultName {
+                        original: Some(name.clone()),
+                    },
+                    &format!("Rename Consultation '{name}'"),
+                    TextRule::Slug,
+                    name,
+                );
+            }
+            ModalOutcome::None
+        }
         KeyCode::Char('d') | KeyCode::Backspace => {
             if let Some(name) = keys.get(modal.selected) {
                 modal.entries.remove(name);
@@ -1595,8 +1619,8 @@ fn default_step(id: String, kind: StepKind) -> FlowStep {
 
 pub(crate) fn step_editor_row_count(kind: StepKind) -> usize {
     match kind {
-        StepKind::Invocation => 11,
-        StepKind::Action => 13,
+        StepKind::Invocation => STEP_INVOCATION_ROW_COUNT,
+        StepKind::Action => STEP_ACTION_ROW_COUNT,
     }
 }
 
@@ -1632,7 +1656,7 @@ fn activate_step_row(
     cred_choices: Vec<String>,
     agent_secret_slots: Vec<String>,
 ) -> ModalOutcome {
-    if modal.selected_row < 6 {
+    if modal.selected_row < STEP_COMMON_ROW_COUNT {
         return activate_common_step_row(modal);
     }
     match modal.step.kind {
@@ -1807,15 +1831,14 @@ pub(crate) fn handle_workspace_key(
     key: KeyEvent,
     cred_choices: Vec<String>,
 ) -> ModalOutcome {
-    const ROW_COUNT: usize = 15;
     match key.code {
         KeyCode::Esc => ModalOutcome::CommitWorkspace(modal.workspace.clone()),
         KeyCode::Up | KeyCode::Char('k') => {
-            modal.selected_row = shift_idx(modal.selected_row, ROW_COUNT, -1);
+            modal.selected_row = shift_idx(modal.selected_row, WORKSPACE_ROW_COUNT, -1);
             ModalOutcome::None
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            modal.selected_row = shift_idx(modal.selected_row, ROW_COUNT, 1);
+            modal.selected_row = shift_idx(modal.selected_row, WORKSPACE_ROW_COUNT, 1);
             ModalOutcome::None
         }
         KeyCode::Enter => {
@@ -2235,20 +2258,10 @@ fn apply_flow_triggers_outcome(m: &mut FlowTriggersModal, outcome: ModalOutcome)
 fn apply_flow_consultations_outcome(m: &mut FlowConsultationsModal, outcome: ModalOutcome) -> bool {
     match outcome {
         ModalOutcome::CommitText {
-            target: FieldTarget::FlowConsultName { .. },
+            target: FieldTarget::FlowConsultName { original },
             value,
         } => {
-            m.entries
-                .entry(value)
-                .or_insert_with(|| FlowConsultationBinding {
-                    agent: String::new(),
-                    modes: vec!["sync".to_owned()],
-                    inherit_workspace: InheritWorkspace::None,
-                    timeout: None,
-                    retries: 0,
-                    secrets: BTreeMap::new(),
-                    egress: None,
-                });
+            upsert_or_rename_consult(&mut m.entries, original, value);
             true
         }
         ModalOutcome::CommitChoice {
@@ -2329,6 +2342,31 @@ fn apply_flow_consultations_outcome(m: &mut FlowConsultationsModal, outcome: Mod
         }
         _ => false,
     }
+}
+
+fn upsert_or_rename_consult(
+    entries: &mut BTreeMap<String, FlowConsultationBinding>,
+    original: Option<String>,
+    value: String,
+) {
+    if let Some(old_name) = original
+        && old_name != value
+        && let Some(existing) = entries.remove(&old_name)
+    {
+        entries.insert(value, existing);
+        return;
+    }
+    entries
+        .entry(value)
+        .or_insert_with(|| FlowConsultationBinding {
+            agent: String::new(),
+            modes: vec!["sync".to_owned()],
+            inherit_workspace: InheritWorkspace::None,
+            timeout: None,
+            retries: 0,
+            secrets: BTreeMap::new(),
+            egress: None,
+        });
 }
 
 fn apply_step_editor_outcome(m: &mut StepEditorModal, outcome: ModalOutcome) -> bool {

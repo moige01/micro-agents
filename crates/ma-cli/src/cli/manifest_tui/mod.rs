@@ -403,67 +403,80 @@ impl<'a> ManifestTuiApp<'a> {
         if self.focus != Pane::Editor {
             return;
         }
-        match self.active_kind {
-            ManifestKind::Trigger => {
-                let Some(ManifestSlot::Valid(v)) =
-                    self.session.triggers.get_mut(self.selected_trigger)
-                else {
-                    return;
-                };
-                match self.selected_editor_row {
-                    1 => {
-                        let next = TRIGGER_CONNECTORS
-                            .iter()
-                            .position(|c| *c == v.manifest.connector)
-                            .map_or(0, |i| (i + 1) % TRIGGER_CONNECTORS.len());
-                        TRIGGER_CONNECTORS[next].clone_into(&mut v.manifest.connector);
-                    }
-                    2 => {
-                        let next = TRIGGER_MODES
-                            .iter()
-                            .position(|m| *m == v.manifest.mode)
-                            .map_or(0, |i| (i + 1) % TRIGGER_MODES.len());
-                        v.manifest.mode = TRIGGER_MODES[next];
-                    }
-                    _ => return,
-                }
-            }
-            ManifestKind::Agent => {
-                let Some(ManifestSlot::Valid(v)) = self.session.agents.get_mut(self.selected_agent)
-                else {
-                    return;
-                };
-                match self.selected_editor_row {
-                    8 => {
-                        let next = CLI_PROFILES
-                            .iter()
-                            .position(|p| *p == v.manifest.cli.profile)
-                            .map_or(0, |i| (i + 1) % CLI_PROFILES.len());
-                        v.manifest.cli.profile = CLI_PROFILES[next];
-                    }
-                    9 => {
-                        let next = OUTPUT_MODES
-                            .iter()
-                            .position(|m| *m == v.manifest.cli.output_mode)
-                            .map_or(0, |i| (i + 1) % OUTPUT_MODES.len());
-                        v.manifest.cli.output_mode = OUTPUT_MODES[next];
-                    }
-                    _ => return,
-                }
-            }
-            ManifestKind::Flow => {
-                let Some(ManifestSlot::Valid(v)) = self.session.flows.get_mut(self.selected_flow)
-                else {
-                    return;
-                };
-                if self.selected_editor_row == 3 {
+        let rows = self.current_editor_rows();
+        let Some(row) = rows.get(self.selected_editor_row) else {
+            return;
+        };
+        match &row.action {
+            EditorAction::ToggleFlowFailFast => {
+                if let Some(ManifestSlot::Valid(v)) = self.session.flows.get_mut(self.selected_flow)
+                {
                     v.manifest.fail_fast = !v.manifest.fail_fast;
-                } else {
-                    return;
+                    self.recompute_validation();
                 }
             }
+            EditorAction::PickChoice {
+                target: FieldTarget::TriggerConnector,
+                ..
+            } => {
+                if let Some(ManifestSlot::Valid(v)) =
+                    self.session.triggers.get_mut(self.selected_trigger)
+                {
+                    let next = TRIGGER_CONNECTORS
+                        .iter()
+                        .position(|c| *c == v.manifest.connector)
+                        .map_or(0, |i| (i + 1) % TRIGGER_CONNECTORS.len());
+                    TRIGGER_CONNECTORS[next].clone_into(&mut v.manifest.connector);
+                    self.recompute_validation();
+                }
+            }
+            EditorAction::PickChoice {
+                target: FieldTarget::TriggerMode,
+                ..
+            } => {
+                if let Some(ManifestSlot::Valid(v)) =
+                    self.session.triggers.get_mut(self.selected_trigger)
+                {
+                    let next = TRIGGER_MODES
+                        .iter()
+                        .position(|m| *m == v.manifest.mode)
+                        .map_or(0, |i| (i + 1) % TRIGGER_MODES.len());
+                    v.manifest.mode = TRIGGER_MODES[next];
+                    self.recompute_validation();
+                }
+            }
+            EditorAction::PickChoice {
+                target: FieldTarget::AgentCliProfile,
+                ..
+            } => {
+                if let Some(ManifestSlot::Valid(v)) =
+                    self.session.agents.get_mut(self.selected_agent)
+                {
+                    let next = CLI_PROFILES
+                        .iter()
+                        .position(|p| *p == v.manifest.cli.profile)
+                        .map_or(0, |i| (i + 1) % CLI_PROFILES.len());
+                    v.manifest.cli.profile = CLI_PROFILES[next];
+                    self.recompute_validation();
+                }
+            }
+            EditorAction::PickChoice {
+                target: FieldTarget::AgentOutputMode,
+                ..
+            } => {
+                if let Some(ManifestSlot::Valid(v)) =
+                    self.session.agents.get_mut(self.selected_agent)
+                {
+                    let next = OUTPUT_MODES
+                        .iter()
+                        .position(|m| *m == v.manifest.cli.output_mode)
+                        .map_or(0, |i| (i + 1) % OUTPUT_MODES.len());
+                    v.manifest.cli.output_mode = OUTPUT_MODES[next];
+                    self.recompute_validation();
+                }
+            }
+            _ => {}
         }
-        self.recompute_validation();
     }
 
     fn toggle_validation_mode(&mut self) {
@@ -595,43 +608,28 @@ impl<'a> ManifestTuiApp<'a> {
     fn execute_delete(&mut self, info: &ConfirmDeleteModal) {
         match info.kind {
             DeleteKind::Trigger | DeleteKind::BrokenTrigger => {
-                if info.index < self.session.triggers.len() {
-                    match self.session.triggers.remove(info.index) {
-                        ManifestSlot::Valid(v) => {
-                            if let Some(p) = v.source_path {
-                                self.session.pending_deletes.push(p);
-                            }
-                        }
-                        ManifestSlot::Broken(b) => self.session.pending_deletes.push(b.source_path),
-                    }
-                    self.selected_trigger = self.selected_trigger.min(self.session.triggers.len());
-                }
+                delete_slot_at(
+                    &mut self.session.triggers,
+                    &mut self.selected_trigger,
+                    &mut self.session.pending_deletes,
+                    info.index,
+                );
             }
             DeleteKind::Agent | DeleteKind::BrokenAgent => {
-                if info.index < self.session.agents.len() {
-                    match self.session.agents.remove(info.index) {
-                        ManifestSlot::Valid(v) => {
-                            if let Some(p) = v.source_path {
-                                self.session.pending_deletes.push(p);
-                            }
-                        }
-                        ManifestSlot::Broken(b) => self.session.pending_deletes.push(b.source_path),
-                    }
-                    self.selected_agent = self.selected_agent.min(self.session.agents.len());
-                }
+                delete_slot_at(
+                    &mut self.session.agents,
+                    &mut self.selected_agent,
+                    &mut self.session.pending_deletes,
+                    info.index,
+                );
             }
             DeleteKind::Flow | DeleteKind::BrokenFlow => {
-                if info.index < self.session.flows.len() {
-                    match self.session.flows.remove(info.index) {
-                        ManifestSlot::Valid(v) => {
-                            if let Some(p) = v.source_path {
-                                self.session.pending_deletes.push(p);
-                            }
-                        }
-                        ManifestSlot::Broken(b) => self.session.pending_deletes.push(b.source_path),
-                    }
-                    self.selected_flow = self.selected_flow.min(self.session.flows.len());
-                }
+                delete_slot_at(
+                    &mut self.session.flows,
+                    &mut self.selected_flow,
+                    &mut self.session.pending_deletes,
+                    info.index,
+                );
             }
         }
         self.focus_active_list();
@@ -940,6 +938,9 @@ impl<'a> ManifestTuiApp<'a> {
                 self.modal_stack.push(top);
                 self.modal_stack.push(child);
             }
+            ModalOutcome::ReplaceTop(replacement) => {
+                self.modal_stack.push(replacement);
+            }
             ModalOutcome::ConfirmDelete(info) => self.execute_delete(&info),
             ModalOutcome::ConfirmSave { quit_after_save } => {
                 if self.commit_save() && quit_after_save {
@@ -1062,6 +1063,26 @@ impl EditorRow {
             },
         }
     }
+}
+
+fn delete_slot_at<T>(
+    slots: &mut Vec<ManifestSlot<T>>,
+    selected: &mut usize,
+    pending_deletes: &mut Vec<PathBuf>,
+    index: usize,
+) {
+    if index >= slots.len() {
+        return;
+    }
+    match slots.remove(index) {
+        ManifestSlot::Valid(v) => {
+            if let Some(p) = v.source_path {
+                pending_deletes.push(p);
+            }
+        }
+        ManifestSlot::Broken(b) => pending_deletes.push(b.source_path),
+    }
+    *selected = (*selected).min(slots.len());
 }
 
 fn reload_broken_in<T>(slots: &mut Vec<ManifestSlot<T>>, idx: usize, root: &Path) -> bool
