@@ -380,8 +380,7 @@ fn validate_agents(bundle: &ManifestBundle, mode: ValidationMode, report: &mut V
                 format!("invalid output_schema: {err}"),
             );
         }
-        let mut jinja = minijinja::Environment::new();
-        if let Err(err) = jinja.add_template("prompt", &agent.prompt_template) {
+        if let Err(err) = validate_prompt_template(&agent.prompt_template) {
             report.push(
                 "invalid_prompt_template",
                 format!("{loc}.prompt_template"),
@@ -875,13 +874,41 @@ fn has_pinned_sha256_digest(image: &str) -> bool {
     !prefix.is_empty() && is_valid_sha256_hex(digest)
 }
 
-fn validate_json_schema(schema: &Value) -> Result<(), String> {
+/// Validates a JSON Schema Draft 2020-12 object.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if the root is not a JSON object or Draft 2020-12 compilation fails.
+pub fn validate_json_schema(schema: &Value) -> Result<(), String> {
     if !schema.is_object() {
         return Err("schema root must be a JSON object".to_owned());
     }
     jsonschema::draft202012::options()
         .build(schema)
         .map(|_validator| ())
+        .map_err(|err| err.to_string())
+}
+
+/// Validates a `MiniJinja` prompt template syntax.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if template parsing fails.
+pub fn validate_prompt_template(template: &str) -> Result<(), String> {
+    let mut jinja = minijinja::Environment::new();
+    jinja
+        .add_template("prompt", template)
+        .map_err(|err| err.to_string())
+}
+
+/// Validates a semver version string and returns `(major, minor)`.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if `version` is not valid semver.
+pub fn validate_semver_version(version: &str) -> Result<(u64, u64), String> {
+    semver::Version::parse(version)
+        .map(|v| (v.major, v.minor))
         .map_err(|err| err.to_string())
 }
 

@@ -14,6 +14,8 @@ pub mod doctor;
 pub mod image;
 pub mod init;
 pub mod logs;
+pub mod manifest;
+pub mod manifest_tui;
 pub(crate) mod privilege;
 pub mod runs;
 pub mod secrets;
@@ -77,6 +79,8 @@ pub enum Command {
     Doctor(doctor::DoctorArgs),
     /// Validate `runtime.toml` and declarative YAML manifests or export JSON Schemas.
     Validate(validate::ValidateArgs),
+    /// Launch interactive terminal UI to create, edit, validate, and save manifest bundles.
+    Manifest(manifest::ManifestArgs),
     /// Inspect and edit `runtime.toml` options interactively (TUI) or non-interactively.
     Config(config::ConfigArgs),
     /// Validate and atomically publish an immutable manifest bundle.
@@ -229,7 +233,8 @@ where
         | Command::Image(_)
         | Command::Config(_)
         | Command::Doctor(_)
-        | Command::Validate(_) => {
+        | Command::Validate(_)
+        | Command::Manifest(_) => {
             unreachable!("handled above")
         }
         Command::Publish(p_args) => bundles::execute_publish(p_args, &config, cli.json).await,
@@ -355,6 +360,15 @@ async fn try_execute_offline(
             )
             .map_err(|err| CliError::validation(format!("{err:#}"))),
         ),
+        Command::Manifest(m_args) => Some(manifest::execute(
+            m_args,
+            &manifest::ManifestRunOptions {
+                config_path: cli.config.as_deref(),
+                runtime_dir_override: cli.runtime_dir.as_deref(),
+                context_override: cli.context.as_deref(),
+                json_output: cli.json,
+            },
+        )),
         _ => None,
     }
 }

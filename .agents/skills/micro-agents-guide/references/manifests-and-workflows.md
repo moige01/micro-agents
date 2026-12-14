@@ -13,6 +13,10 @@ my-project/
 
 Every manifest requires `schema_version: "v1"` and rejects unknown fields.
 
+### Interactive Authoring (`micro-agents manifest`)
+
+Run `micro-agents manifest [dir] [--dev]` in an interactive terminal (TTY required; `--json` and `--context` are rejected) to browse, create, edit, cross-link, live-validate, and atomically save **Triggers**, **Micro Agents**, and **Flows** in `[dir]` (default `.`). The TUI populates pickers from in-session **Triggers** and **Micro Agents**, `[credentials.*]` profiles in `runtime.toml`, and local `<runtime_dir>/images/*.ext4` rootfs images, provides built-in multiline JSON Schema and **MiniJinja** editors, toggles `Strict`/`Dev` validation live, surfaces malformed YAML files as `[parse error]` entries for reload or deletion, and blocks saving until all validation errors are resolved.
+
 ### Static Validation (`micro-agents validate`)
 
 Before publishing or running, static validation checks:
