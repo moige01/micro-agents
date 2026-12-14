@@ -93,6 +93,7 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 | --- | --- |
 | `init` | `micro-agents init [--service] [--platform linux\|macos] [--isolation-mode direct\|jailer] [--assets-manifest <file>] [--assets-base-url <url>] [--output-service-dir <dir>] [--force]` — Initializes `<runtime_dir>`, `runtime.toml`, SHA-256-verified assets, and optional OS service units (`systemd` unprivileged unit for `direct`, or `systemd`-confined unit with `CapabilityBoundingSet` and scoped `ReadWritePaths` for `jailer`; `launchd` on macOS). |
 | `assets` | `micro-agents assets init [--platform linux\|macos] [--search-dir <dir>]... [--firecracker\|--jailer\|--vmlinux\|--initramfs\|--vz-helper <path>] [--url-mode auto\|relative\|file \| --base-url <url>] [--allow-partial] [--output <path>] [--force] [--manifest-version <label>]` — Offline discovery of local guest/VMM assets (`firecracker`, optional `jailer`, `micro-agents-vz-helper`, `vmlinux`, `initramfs.cpio.gz`), SHA-256 hashing, and atomic `assets.json` generation for `micro-agents init --assets-manifest`. |
+| `image` | `micro-agents image convert <INPUT> [--platform <os/arch>] [--output <path>] [--force] [--tag <tag>] [--engine docker\|podman] [--from-tar] [--headroom <pct>] [--strict]` — Offline conversion of a `Dockerfile`, local container image ref, Docker `save` archive, OCI Image Layout, or rootfs tar (`gzip`/`zstd`/raw) into a verified read-only `ext4` image under `<runtime_dir>/images/<sha256>.ext4` with **Guest Supervisor** rootfs prep/validation and pinned `<repo>@sha256:<64hex>` output. |
 | `config` | `micro-agents config [edit \| list \| get <key> \| set <key> <value> [--dry-run] \| unset <key> [--dry-run]]` — Offline `runtime.toml` browser, inspector, and atomic comment-preserving editor (`edit` launches the interactive TUI on a TTY; `list`/`get`/`set`/`unset` support `--json` and `--dry-run`, validate canonical guards, and warn on destructive changes or active `MICRO_AGENTS__*` overrides). |
 | `doctor` | `micro-agents doctor [--platform linux\|macos] [--kvm-device <path>]` — Preflight host diagnostics: `/dev/kvm`, WSL 2 DrvFs, `cgroup v2`, host tools (`git`, `git-lfs`, `mke2fs`), asset checksums, `runtime.toml` security checks (with `MICRO_AGENTS__*` overrides), and `jailer` prerequisites (`jailer` binary, `daemon_user`, UID range, `chroot_base_dir`) when `isolation_mode = "jailer"`. |
 | `validate` | `micro-agents validate [dir] [--dev] [--export-schemas <out_dir>]` — Validates `runtime.toml` and YAML manifests or exports JSON Schemas. |
@@ -121,7 +122,7 @@ Served exclusively on the Operator HTTP listener with strict CSP (`default-src '
 | `1` | Operational, I/O, or server error (`5xx`). |
 | `2` | Usage, argument, syntax, or validation error (`400`, `422`). |
 | `3` | Daemon unreachable, missing socket, or not ready (`503`). |
-| `4` | Auth, authorization, conflict, or policy error (`401`, `403`, `409`, existing `--output` without `--force` on `assets init`, or remote `secrets set`). |
+| `4` | Auth, authorization, conflict, or policy error (`401`, `403`, `409`, existing `--output` without `--force` on `assets init` or `image convert`, or remote `secrets set`). |
 
 ### Remote Contexts (`~/.config/micro-agents/cli.toml`)
 

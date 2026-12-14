@@ -11,6 +11,7 @@ pub mod daemon;
 pub mod dev;
 pub mod dlq;
 pub mod doctor;
+pub mod image;
 pub mod init;
 pub mod logs;
 pub(crate) mod privilege;
@@ -70,6 +71,8 @@ pub enum Command {
     Init(init::InitArgs),
     /// Discover local guest/VMM assets and generate an `AssetManifest` (`assets.json`).
     Assets(assets::AssetsArgs),
+    /// Convert a Dockerfile, OCI image, or rootfs archive into a Sandbox-ready `rootfs.ext4`.
+    Image(image::ImageArgs),
     /// Run host pre-flight diagnostics (`/dev/kvm`, WSL 2 `DrvFs`, tools, asset SHA-256, config guards).
     Doctor(doctor::DoctorArgs),
     /// Validate `runtime.toml` and declarative YAML manifests or export JSON Schemas.
@@ -223,6 +226,7 @@ where
     match &cli.command {
         Command::Init(_)
         | Command::Assets(_)
+        | Command::Image(_)
         | Command::Config(_)
         | Command::Doctor(_)
         | Command::Validate(_) => {
@@ -302,6 +306,22 @@ async fn try_execute_offline(
             .map_err(CliError::from),
         ),
         Command::Assets(a_args) => Some(assets::execute(a_args, cli.json)),
+        Command::Image(img_args) => {
+            if cli.context.is_some() {
+                return Some(Err(CliError::validation(
+                    "`micro-agents image` operates on local images only and cannot be used with `--context`",
+                )));
+            }
+            Some(
+                image::execute(
+                    img_args,
+                    cli.config.as_deref(),
+                    cli.runtime_dir.as_deref(),
+                    cli.json,
+                )
+                .await,
+            )
+        }
         Command::Config(c_args) => {
             if cli.context.is_some() {
                 return Some(Err(CliError::validation(

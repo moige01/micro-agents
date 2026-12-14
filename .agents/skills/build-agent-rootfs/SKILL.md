@@ -67,21 +67,23 @@ bash .agents/skills/build-agent-rootfs/scripts/smoke-test-oci.sh \
 
 ### 4. Extract Rootfs and Build `rootfs.ext4`
 
-Convert `local/<agent>:dev` into a read-only `ext4` block image using [`scripts/oci-to-ext4.sh`](./scripts/oci-to-ext4.sh) (run directly on Linux, or via `wsl` when operating from Windows):
+Convert `local/<agent>:dev` (or a `<build_dir>` `Dockerfile`, Docker `save` tarball, OCI Image Layout, or flattened rootfs tarball) into a read-only `ext4` block image using `micro-agents image convert` (run directly on Linux/macOS, or via `wsl` when operating from Windows):
 
 ```bash
-bash .agents/skills/build-agent-rootfs/scripts/oci-to-ext4.sh \
-  --image local/<agent>:dev \
+micro-agents image convert local/<agent>:dev \
   --platform linux/amd64 \
-  --runtime-dir /var/lib/micro-agents
+  --runtime-dir /var/lib/micro-agents \
+  --strict
 ```
 
-The script:
+(The legacy helper [`scripts/oci-to-ext4.sh`](./scripts/oci-to-ext4.sh) remains available as a standalone bash fallback on Linux/WSL 2.)
 
-1. Exports and flattens all OCI layers via `docker export` (resolving whiteouts and avoiding `OciImageCache` tar-layer pitfalls).
-2. Validates guest-contract prerequisites in the extracted tree (CA bundle, mountpoints, no stray device nodes).
+The command:
+
+1. Acquires and flattens layers (via pure-Rust Docker/OCI/`zstd` unpacking or `docker`/`podman export`).
+2. Prepares **Guest Supervisor** mountpoints (`/workspace`, `/run`, `/tmp` `1777`, `/etc/micro-agents`, `/opt/micro-agents/bin`), strips container artifacts and special files, and validates CA certs, `/etc/passwd`, and guest `PATH` executables (`--strict` exits `2` on warnings).
 3. Builds a journal-less read-only `ext4` image with `mke2fs -d <rootfs> -t ext4 -O ^has_journal -E root_owner=0:0`.
-4. Verifies filesystem integrity (`e2fsck -fn` when available), computes `sha256sum`, and atomically installs `<runtime_dir>/images/<sha256>.ext4`.
+4. Verifies filesystem integrity (`e2fsck -fn` when available), computes `sha256`, atomically installs `<runtime_dir>/images/<sha256>.ext4`, and prints the pinned `manifest_image` (`--json` supported).
 
 **Done when:** `<runtime_dir>/images/<sha256>.ext4` exists, passes integrity check, and its SHA-256 matches the filename.
 

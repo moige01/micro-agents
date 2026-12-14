@@ -5,24 +5,25 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 use walkdir::WalkDir;
 
 use crate::error::WorkspaceError;
 
-/// Fixed overhead added when sizing Linux `ext4` images: superblock copies, group descriptors
+/// Default percentage of payload bytes added as `ext4` slack space.
+pub const DEFAULT_EXT4_HEADROOM_PERCENT: u32 = 25;
+
+/// Fixed overhead added when sizing `ext4` images: superblock copies, group descriptors
 /// and the root directory of a small filesystem.
-#[cfg(target_os = "linux")]
 const EXT4_MIN_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `ext4` block size passed to `mke2fs -b`; every file, directory and symlink body rounds up to
 /// at least one block, so it is also the per-entry space reserve.
-#[cfg(target_os = "linux")]
 const EXT4_BLOCK_BYTES: u64 = 4096;
 
 /// Spare inodes beyond the staged entry count (root, `lost+found` and reserved inodes).
-#[cfg(target_os = "linux")]
 const EXT4_SPARE_INODES: u64 = 64;
 
 /// Metadata describing a newly built read-only block image on disk.
@@ -115,10 +116,21 @@ impl BlockImageBuilder for ArchiveBlockBuilder {
     }
 }
 
-/// Linux/WSL 2 `mke2fs -d` read-only `ext4` block image builder.
+/// Outcome of verifying a built `ext4` image with `e2fsck -fn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum E2fsckStatus {
+    /// `e2fsck -fn` ran and confirmed the filesystem is clean.
+    Verified,
+    /// `e2fsck` was not found on the host, so verification was skipped.
+    Skipped,
+}
+
+/// Cross-platform Unix `mke2fs -d` read-only `ext4` block image builder.
 #[derive(Debug, Clone)]
 pub struct Mke2fsImageBuilder {
     binary: PathBuf,
+    headroom_percent: u32,
 }
 
 impl Default for Mke2fsImageBuilder {
@@ -133,7 +145,33 @@ impl Mke2fsImageBuilder {
     pub fn new(binary: impl Into<PathBuf>) -> Self {
         Self {
             binary: binary.into(),
+            headroom_percent: DEFAULT_EXT4_HEADROOM_PERCENT,
         }
+    }
+
+    /// Discovers `mke2fs` from `PATH` or standard platform locations (`e2fsprogs`), returning
+    /// an actionable installation error when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError`] when `mke2fs` cannot be found on the host.
+    pub fn discover() -> Result<Self, WorkspaceError> {
+        find_mke2fs_binary()
+            .map(Self::new)
+            .ok_or_else(missing_mke2fs_error)
+    }
+
+    /// Overrides the extra slack percentage added when sizing the `ext4` image.
+    #[must_use]
+    pub const fn with_headroom_percent(mut self, headroom_percent: u32) -> Self {
+        self.headroom_percent = headroom_percent;
+        self
+    }
+
+    /// Returns the configured extra headroom percentage.
+    #[must_use]
+    pub const fn headroom_percent(&self) -> u32 {
+        self.headroom_percent
     }
 
     /// Returns the configured `mke2fs` executable path.
@@ -164,29 +202,129 @@ impl BlockImageBuilder for Mke2fsImageBuilder {
             )));
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            build_ext4_with_mke2fs(&self.binary, source_dir, output_image, tree)
-        }
+        let resolved_binary = if self.binary == Path::new("mke2fs") {
+            find_mke2fs_binary().ok_or_else(missing_mke2fs_error)?
+        } else {
+            self.binary.clone()
+        };
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (output_image, &self.binary, tree.entries);
-            Err(WorkspaceError::unsupported(
-                "mke2fs ext4 image builder is only supported on Linux/WSL 2",
-            ))
-        }
+        build_ext4_with_mke2fs(
+            &resolved_binary,
+            source_dir,
+            output_image,
+            tree,
+            self.headroom_percent,
+        )
     }
+}
+
+/// Locates `mke2fs` on `PATH` or standard `e2fsprogs` directories (including macOS Homebrew).
+#[must_use]
+pub fn find_mke2fs_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const EXTRA: &[&str] = &[
+        "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs",
+        "/usr/local/opt/e2fsprogs/sbin/mke2fs",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const EXTRA: &[&str] = &["/sbin/mke2fs", "/usr/sbin/mke2fs"];
+
+    find_tool("mke2fs", EXTRA)
+}
+
+/// Locates `e2fsck` on `PATH` or standard `e2fsprogs` directories (including macOS Homebrew).
+#[must_use]
+pub fn find_e2fsck_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const EXTRA: &[&str] = &[
+        "/opt/homebrew/opt/e2fsprogs/sbin/e2fsck",
+        "/usr/local/opt/e2fsprogs/sbin/e2fsck",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const EXTRA: &[&str] = &["/sbin/e2fsck", "/usr/sbin/e2fsck"];
+
+    find_tool("e2fsck", EXTRA)
+}
+
+fn find_tool(name: &str, extra_candidates: &[&str]) -> Option<PathBuf> {
+    if let Ok(path) = which::which(name) {
+        return Some(path);
+    }
+    extra_candidates
+        .iter()
+        .map(Path::new)
+        .find(|candidate| candidate.is_file())
+        .map(Path::to_path_buf)
+}
+
+fn missing_mke2fs_error() -> WorkspaceError {
+    #[cfg(target_os = "macos")]
+    {
+        WorkspaceError::not_found(
+            "mke2fs not found; install `e2fsprogs` via Homebrew (`brew install e2fsprogs`) so read-only ext4 images can be built",
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WorkspaceError::not_found(
+            "mke2fs not found; install `e2fsprogs` (for example `sudo apt install e2fsprogs`) so read-only ext4 images can be built",
+        )
+    }
+}
+
+/// Verifies an `ext4` block image with `e2fsck -fn` when `e2fsck` is available on the host.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
+pub fn verify_ext4_image(image_path: &Path) -> Result<E2fsckStatus, WorkspaceError> {
+    verify_ext4_image_with_binary(find_e2fsck_binary().as_deref(), image_path)
+}
+
+/// Verifies an `ext4` block image using an explicit `e2fsck` binary path (or skips when `None`).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
+pub fn verify_ext4_image_with_binary(
+    e2fsck_binary: Option<&Path>,
+    image_path: &Path,
+) -> Result<E2fsckStatus, WorkspaceError> {
+    let Some(binary) = e2fsck_binary else {
+        return Ok(E2fsckStatus::Skipped);
+    };
+    let output = std::process::Command::new(binary)
+        .arg("-fn")
+        .arg(image_path)
+        .output()
+        .map_err(|err| {
+            WorkspaceError::oci(format!(
+                "failed executing e2fsck '{}': {err}",
+                binary.display()
+            ))
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(WorkspaceError::oci(format!(
+            "e2fsck verification failed for '{}' ({}): {detail}",
+            image_path.display(),
+            output.status
+        )));
+    }
+    Ok(E2fsckStatus::Verified)
 }
 
 /// Selects the default platform [`BlockImageBuilder`].
 #[must_use]
 pub fn default_block_builder() -> Arc<dyn BlockImageBuilder> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(path) = which::which("mke2fs") {
-            return Arc::new(Mke2fsImageBuilder::new(path));
-        }
+    if let Some(path) = find_mke2fs_binary() {
+        return Arc::new(Mke2fsImageBuilder::new(path));
     }
     Arc::new(ArchiveBlockBuilder)
 }
@@ -226,12 +364,13 @@ fn scan_tree(dir: &Path) -> Result<TreeStats, WorkspaceError> {
     Ok(stats)
 }
 
-/// Image size for `tree`: payload plus one block per entry, 25% slack and the fixed overhead.
-#[cfg(target_os = "linux")]
-fn ext4_image_bytes(tree: TreeStats) -> u64 {
+/// Image size for `tree`: payload plus one block per entry, `headroom_percent` slack and fixed overhead.
+fn ext4_image_bytes(tree: TreeStats, headroom_percent: u32) -> u64 {
+    let slack = u64::try_from((u128::from(tree.file_bytes) * u128::from(headroom_percent)) / 100)
+        .unwrap_or(u64::MAX);
     tree.file_bytes
         .saturating_add(tree.entries.saturating_mul(EXT4_BLOCK_BYTES))
-        .saturating_add(tree.file_bytes / 4)
+        .saturating_add(slack)
         .saturating_add(EXT4_MIN_OVERHEAD_BYTES)
 }
 
@@ -543,19 +682,21 @@ fn create_symlink(target: &Path, link_path: &Path) -> Result<(), WorkspaceError>
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 fn build_ext4_with_mke2fs(
     binary: &Path,
     source_dir: &Path,
     output_image: &Path,
     tree: TreeStats,
+    headroom_percent: u32,
 ) -> Result<BlockImageInfo, WorkspaceError> {
     use std::process::Command;
 
     let parent = ensure_parent_dir(output_image)?;
     let tmp_path = parent.join(format!(".tmp.{}.ext4", Ulid::new()));
 
-    let size_kib = ext4_image_bytes(tree).div_ceil(1024).max(1024);
+    let size_kib = ext4_image_bytes(tree, headroom_percent)
+        .div_ceil(1024)
+        .max(1024);
     let inodes = tree.entries.saturating_add(EXT4_SPARE_INODES);
 
     let output = Command::new(binary)
@@ -580,6 +721,9 @@ fn build_ext4_with_mke2fs(
         Ok(out) => out,
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
+            if err.kind() == io::ErrorKind::NotFound {
+                return Err(missing_mke2fs_error());
+            }
             return Err(WorkspaceError::from(err));
         }
     };
@@ -614,7 +758,6 @@ fn build_ext4_with_mke2fs(
     })
 }
 
-#[cfg(target_os = "linux")]
 fn hash_file(path: &Path) -> Result<(u64, String), WorkspaceError> {
     use std::io::Read;
     let mut file = File::open(path)?;
@@ -669,13 +812,13 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn mke2fs_images_fit_trees_of_many_small_files() {
-        let Ok(binary) = which::which("mke2fs") else {
+        let Some(binary) = find_mke2fs_binary() else {
             return;
         };
         let tmp = tempfile::TempDir::new().unwrap();

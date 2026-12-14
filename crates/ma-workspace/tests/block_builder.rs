@@ -2,7 +2,8 @@ use std::fs;
 use std::io::Read as _;
 
 use ma_workspace::block_builder::{
-    ArchiveBlockBuilder, BlockImageBuilder, Mke2fsImageBuilder, extract_archive_image,
+    ArchiveBlockBuilder, BlockImageBuilder, E2fsckStatus, Mke2fsImageBuilder,
+    extract_archive_image, find_e2fsck_binary, find_mke2fs_binary, verify_ext4_image_with_binary,
 };
 use tempfile::TempDir;
 
@@ -80,24 +81,75 @@ fn archive_block_builder_enforces_max_size_without_leaving_temp_files() {
 }
 
 #[test]
-fn mke2fs_builder_reports_unsupported_on_non_linux_or_rejects_oversized() {
+fn mke2fs_builder_rejects_oversized_and_reports_missing_binary_actionably() {
     let tmp = TempDir::new().unwrap();
     let src = tmp.path().join("src");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("data.bin"), vec![1_u8; 4096]).unwrap();
 
-    let builder = Mke2fsImageBuilder::default();
+    let builder = Mke2fsImageBuilder::default().with_headroom_percent(35);
 
     let quota_err = builder
         .build_ro_image(&src, &tmp.path().join("out.ext4"), 512)
         .expect_err("must enforce max_size_bytes before invoking mke2fs");
     assert!(quota_err.is_quota_exceeded());
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let err = builder
-            .build_ro_image(&src, &tmp.path().join("out.ext4"), 1024 * 1024)
-            .expect_err("mke2fs is Linux-only");
-        assert!(err.is_unsupported());
+    let missing = Mke2fsImageBuilder::new(tmp.path().join("no-such-mke2fs"));
+    let missing_err = missing
+        .build_ro_image(&src, &tmp.path().join("out.ext4"), 1024 * 1024)
+        .expect_err("missing mke2fs must fail with actionable guidance");
+    let msg = missing_err.to_string();
+    assert!(
+        msg.contains("e2fsprogs"),
+        "expected e2fsprogs install guidance in error: {msg}"
+    );
+}
+
+#[test]
+fn mke2fs_builds_verified_ext4_image_with_configurable_headroom() {
+    let Some(mke2fs) = find_mke2fs_binary() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir_all(src.join("bin")).unwrap();
+    fs::write(src.join("bin/hello"), vec![b'a'; 64 * 1024]).unwrap();
+
+    let out_small = tmp.path().join("small.ext4");
+    let out_large = tmp.path().join("large.ext4");
+    let info_small = Mke2fsImageBuilder::new(&mke2fs)
+        .with_headroom_percent(10)
+        .build_ro_image(&src, &out_small, u64::MAX)
+        .unwrap();
+    let info_large = Mke2fsImageBuilder::new(&mke2fs)
+        .with_headroom_percent(80)
+        .build_ro_image(&src, &out_large, u64::MAX)
+        .unwrap();
+
+    assert!(info_large.size_bytes > info_small.size_bytes);
+    assert_eq!(info_small.sha256.len(), 64);
+
+    let status = verify_ext4_image_with_binary(find_e2fsck_binary().as_deref(), &out_small)
+        .expect("e2fsck verification should succeed or skip");
+    if find_e2fsck_binary().is_some() {
+        assert_eq!(status, E2fsckStatus::Verified);
+    } else {
+        assert_eq!(status, E2fsckStatus::Skipped);
     }
+
+    let skipped = verify_ext4_image_with_binary(None, &out_small).unwrap();
+    assert_eq!(skipped, E2fsckStatus::Skipped);
+}
+
+#[test]
+fn verify_ext4_image_rejects_corrupt_image_when_e2fsck_is_available() {
+    let Some(e2fsck) = find_e2fsck_binary() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+    let bogus = tmp.path().join("corrupt.ext4");
+    fs::write(&bogus, b"not a valid ext4 filesystem").unwrap();
+
+    let err = verify_ext4_image_with_binary(Some(&e2fsck), &bogus).unwrap_err();
+    assert!(err.is_oci(), "expected OCI error for corrupt ext4: {err}");
 }

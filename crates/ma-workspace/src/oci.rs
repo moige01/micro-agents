@@ -1,7 +1,7 @@
 //! Pre-reservation single-flight OCI image cache converting verified layers into RO block images.
 
-use std::collections::HashMap;
-use std::fmt::{self, Debug, Formatter};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use flate2::read::GzDecoder;
 use ma_core::ids::is_valid_sha256_hex;
 use parking_lot::Mutex;
+use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -61,6 +62,109 @@ const OCI_ACCEPT_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json, \
 
 const OCI_WHITEOUT_PREFIX: &str = ".wh.";
 const OCI_OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const MAX_OCI_INDEX_DEPTH: usize = 4;
+
+/// Policy controlling how block devices, character devices, and FIFOs in tar layers are handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialEntryPolicy {
+    /// Reject device nodes and FIFOs with a policy violation error (used by remote [`OciImageCache`]).
+    Reject,
+    /// Skip device nodes and FIFOs silently (used by local rootfs conversion).
+    Skip,
+}
+
+/// Target OCI platform (`os/architecture[/variant]`, for example `linux/amd64` or `linux/arm64`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OciPlatformSpec {
+    /// Operating system (typically `"linux"`).
+    pub os: String,
+    /// CPU architecture in OCI naming (`"amd64"`, `"arm64"`, etc.).
+    pub architecture: String,
+    /// Optional CPU variant (for example `"v8"` or `"v7"`).
+    pub variant: Option<String>,
+}
+
+impl OciPlatformSpec {
+    /// Returns the default Linux guest platform matching the current host architecture.
+    #[must_use]
+    pub fn host_linux() -> Self {
+        Self {
+            os: OCI_OS.to_owned(),
+            architecture: OCI_ARCH.to_owned(),
+            variant: None,
+        }
+    }
+
+    /// Parses an OCI platform string such as `linux/amd64`, `linux/arm64`, or `linux/arm/v7`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError`] if the platform string is empty or lacks `os/arch`.
+    pub fn parse(raw: &str) -> Result<Self, WorkspaceError> {
+        let trimmed = raw.trim();
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        match parts.as_slice() {
+            [os, arch] if !os.is_empty() && !arch.is_empty() => Ok(Self {
+                os: (*os).to_owned(),
+                architecture: (*arch).to_owned(),
+                variant: None,
+            }),
+            [os, arch, variant] if !os.is_empty() && !arch.is_empty() && !variant.is_empty() => {
+                Ok(Self {
+                    os: (*os).to_owned(),
+                    architecture: (*arch).to_owned(),
+                    variant: Some((*variant).to_owned()),
+                })
+            }
+            _ => Err(WorkspaceError::invalid_input(format!(
+                "invalid OCI platform '{raw}'; expected '<os>/<arch>[/<variant>]' (for example 'linux/amd64')"
+            ))),
+        }
+    }
+}
+
+impl Display for OciPlatformSpec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match &self.variant {
+            Some(variant) => write!(f, "{}/{}/{}", self.os, self.architecture, variant),
+            None => write!(f, "{}/{}", self.os, self.architecture),
+        }
+    }
+}
+
+impl FromStr for OciPlatformSpec {
+    type Err = WorkspaceError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+/// Local container archive format detected while unpacking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalArchiveFormat {
+    /// Docker `save` archive containing `manifest.json`.
+    DockerSave,
+    /// OCI Image Layout (`oci-layout` + `index.json` + `blobs/`).
+    OciLayout,
+    /// Pre-flattened rootfs tar archive (`.tar`, `.tar.gz`, `.tar.zst`).
+    FlattenedRootfs,
+}
+
+/// Summary of unpacking a local OCI/Docker archive or flattened rootfs into a staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveUnpackResult {
+    /// Detected source archive format.
+    pub format: LocalArchiveFormat,
+    /// Total unpacked payload bytes written to `rootfs_dir`.
+    pub unpacked_bytes: u64,
+    /// Optional repository reference hint extracted from `RepoTags` or OCI annotations.
+    pub repo_tag_hint: Option<String>,
+    /// Optional manifest digest (`sha256:<64hex>`) when unpacked from an OCI Image Layout.
+    pub source_manifest_digest: Option<String>,
+}
 
 /// Parsed immutable OCI image reference pinned to a `@sha256:<64hex>` digest.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -515,12 +619,13 @@ impl OciImageCache {
             let mut unpacked_bytes: u64 = 0;
             for (media_type, layer_path) in &layer_files {
                 let reader = BufReader::new(File::open(layer_path)?);
-                unpack_oci_layer(
+                unpack_oci_layer_with_policy(
                     &rootfs_dir,
                     media_type,
                     reader,
                     max_bytes,
                     &mut unpacked_bytes,
+                    SpecialEntryPolicy::Reject,
                 )?;
                 fs::remove_file(layer_path)?;
             }
@@ -551,7 +656,8 @@ impl OciImageCache {
         }
 
         if let Some(manifests) = parsed.manifests {
-            let chosen = select_platform_manifest(&manifests)?;
+            let host = OciPlatformSpec::host_linux();
+            let chosen = select_platform_manifest(&manifests, &host)?;
 
             let child_bytes = self
                 .fetch_manifest_bytes(scheme, image_ref, &chosen.digest)
@@ -704,24 +810,24 @@ impl Drop for InFlightGuard {
     }
 }
 
-fn select_platform_manifest(
-    manifests: &[OciIndexDescriptor],
-) -> Result<&OciIndexDescriptor, WorkspaceError> {
+fn select_platform_manifest<'a>(
+    manifests: &'a [OciIndexDescriptor],
+    target: &OciPlatformSpec,
+) -> Result<&'a OciIndexDescriptor, WorkspaceError> {
     manifests
         .iter()
-        .find(|m| {
-            m.platform
-                .as_ref()
-                .is_some_and(|p| p.os == OCI_OS && p.architecture == OCI_ARCH)
-        })
+        .find(|m| m.platform.as_ref().is_some_and(|p| p.matches(target)))
         .ok_or_else(|| {
             let available: Vec<String> = manifests
                 .iter()
                 .filter_map(|m| m.platform.as_ref())
-                .map(|p| format!("{}/{}", p.os, p.architecture))
+                .map(|p| match &p.variant {
+                    Some(v) => format!("{}/{}/{v}", p.os, p.architecture),
+                    None => format!("{}/{}", p.os, p.architecture),
+                })
                 .collect();
             WorkspaceError::oci(format!(
-                "OCI image index has no {OCI_OS}/{OCI_ARCH} manifest (available: [{}])",
+                "OCI image index has no {target} manifest (available: [{}])",
                 available.join(", ")
             ))
         })
@@ -743,15 +849,48 @@ struct OciDescriptor {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OciIndexDescriptor {
+    #[serde(default)]
+    media_type: String,
     digest: String,
     platform: Option<OciPlatform>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OciPlatform {
     os: String,
     architecture: String,
+    #[serde(default)]
+    variant: Option<String>,
+}
+
+impl OciPlatform {
+    fn matches(&self, target: &OciPlatformSpec) -> bool {
+        self.os == target.os
+            && self.architecture == target.architecture
+            && target
+                .variant
+                .as_deref()
+                .is_none_or(|v| self.variant.as_deref() == Some(v))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OciLayoutMarker {
+    image_layout_version: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerSaveManifestEntry {
+    #[serde(default)]
+    repo_tags: Option<Vec<String>>,
+    #[serde(default)]
+    layers: Vec<String>,
 }
 
 struct OciImageManifest {
@@ -774,27 +913,555 @@ fn verify_sha256_digest(expected: &str, bytes: &[u8]) -> Result<(), WorkspaceErr
     Ok(())
 }
 
-fn unpack_oci_layer<R: Read + Seek>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TarCompression {
+    None,
+    Gzip,
+    Zstd,
+}
+
+fn sniff_compression<R: Read + Seek>(
+    reader: &mut R,
+    media_type: &str,
+) -> Result<TarCompression, WorkspaceError> {
+    let mut magic = [0_u8; 4];
+    let sniffed = read_up_to(reader, &mut magic)?;
+    reader.seek(SeekFrom::Start(0))?;
+    if media_type.contains("gzip") || (sniffed >= 2 && magic[..2] == GZIP_MAGIC) {
+        Ok(TarCompression::Gzip)
+    } else if media_type.contains("zstd") || (sniffed >= 4 && magic == ZSTD_MAGIC) {
+        Ok(TarCompression::Zstd)
+    } else {
+        Ok(TarCompression::None)
+    }
+}
+
+/// Unpacks a single OCI/Docker tar layer (raw, gzip, or zstd) into `rootfs_dir`.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] on unsupported compression, unsafe paths/symlinks, quota breach,
+/// or disallowed special entries under [`SpecialEntryPolicy::Reject`].
+pub fn unpack_oci_layer_with_policy<R: Read + Seek>(
     rootfs_dir: &Path,
     media_type: &str,
     mut reader: R,
     max_bytes: u64,
     unpacked_bytes: &mut u64,
+    policy: SpecialEntryPolicy,
 ) -> Result<(), WorkspaceError> {
-    let mut magic = [0_u8; 2];
-    let sniffed = read_up_to(&mut reader, &mut magic)?;
-    reader.seek(SeekFrom::Start(0))?;
-    let is_gzip = media_type.contains("gzip") || magic[..sniffed] == [0x1f, 0x8b];
-    if is_gzip {
-        unpack_tar_reader(
+    match sniff_compression(&mut reader, media_type)? {
+        TarCompression::Gzip => unpack_tar_reader(
             rootfs_dir,
             GzDecoder::new(reader),
             max_bytes,
             unpacked_bytes,
-        )
-    } else {
-        unpack_tar_reader(rootfs_dir, reader, max_bytes, unpacked_bytes)
+            policy,
+        ),
+        TarCompression::Zstd => {
+            let decoder = StreamingDecoder::new(reader).map_err(|err| {
+                WorkspaceError::oci(format!("failed initializing zstd layer decoder: {err}"))
+            })?;
+            unpack_tar_reader(rootfs_dir, decoder, max_bytes, unpacked_bytes, policy)
+        }
+        TarCompression::None => {
+            unpack_tar_reader(rootfs_dir, reader, max_bytes, unpacked_bytes, policy)
+        }
     }
+}
+
+/// Unpacks a pre-flattened rootfs tarball (`.tar`, `.tar.gz`/`.tgz`, or `.tar.zst`) into `rootfs_dir`.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] when opening, decompressing, or safely extracting the archive fails.
+pub fn unpack_flattened_rootfs_tar(
+    archive_path: &Path,
+    rootfs_dir: &Path,
+    max_bytes: u64,
+    policy: SpecialEntryPolicy,
+) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    fs::create_dir_all(rootfs_dir)?;
+    let reader = BufReader::new(File::open(archive_path)?);
+    let mut unpacked_bytes = 0_u64;
+    unpack_oci_layer_with_policy(
+        rootfs_dir,
+        "",
+        reader,
+        max_bytes,
+        &mut unpacked_bytes,
+        policy,
+    )?;
+    Ok(ArchiveUnpackResult {
+        format: LocalArchiveFormat::FlattenedRootfs,
+        unpacked_bytes,
+        repo_tag_hint: None,
+        source_manifest_digest: None,
+    })
+}
+
+/// Unpacks a local archive (Docker `save`, OCI Image Layout tarball, or flattened rootfs tarball).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] when the archive format is invalid, `--tag` disambiguation fails,
+/// a blob digest mismatches, or unsafe entries are encountered.
+pub fn unpack_local_archive(
+    archive_path: &Path,
+    rootfs_dir: &Path,
+    platform: &OciPlatformSpec,
+    tag: Option<&str>,
+    max_bytes: u64,
+    policy: SpecialEntryPolicy,
+) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let detected = detect_archive_format(archive_path)?;
+    if detected == LocalArchiveFormat::FlattenedRootfs {
+        return unpack_flattened_rootfs_tar(archive_path, rootfs_dir, max_bytes, policy);
+    }
+
+    let staging = TempDir::new()?;
+    extract_outer_archive_entries(archive_path, staging.path(), max_bytes)?;
+
+    match detected {
+        LocalArchiveFormat::DockerSave => {
+            unpack_docker_save_dir(staging.path(), rootfs_dir, tag, max_bytes, policy)
+        }
+        LocalArchiveFormat::OciLayout => {
+            unpack_oci_layout_dir(staging.path(), rootfs_dir, platform, tag, max_bytes, policy)
+        }
+        LocalArchiveFormat::FlattenedRootfs => unreachable!("handled above"),
+    }
+}
+
+/// Unpacks an extracted OCI Image Layout directory (`oci-layout` + `index.json` + `blobs/`).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] if layout metadata is malformed, the target platform is missing,
+/// any SHA-256 digest verification fails, or layer unpacking fails.
+pub fn unpack_oci_layout_dir(
+    layout_dir: &Path,
+    rootfs_dir: &Path,
+    platform: &OciPlatformSpec,
+    tag: Option<&str>,
+    max_bytes: u64,
+    policy: SpecialEntryPolicy,
+) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let marker_raw = fs::read(layout_dir.join("oci-layout")).map_err(|err| {
+        WorkspaceError::oci(format!(
+            "failed reading oci-layout in '{}': {err}",
+            layout_dir.display()
+        ))
+    })?;
+    let marker: OciLayoutMarker = serde_json::from_slice(&marker_raw)
+        .map_err(|err| WorkspaceError::oci(format!("invalid oci-layout JSON: {err}")))?;
+    if marker.image_layout_version != "1.0.0" {
+        return Err(WorkspaceError::oci(format!(
+            "unsupported oci-layout version '{}' (expected '1.0.0')",
+            marker.image_layout_version
+        )));
+    }
+
+    let index_raw = fs::read(layout_dir.join("index.json")).map_err(|err| {
+        WorkspaceError::oci(format!(
+            "failed reading index.json in '{}': {err}",
+            layout_dir.display()
+        ))
+    })?;
+    let index: ManifestOrIndex = serde_json::from_slice(&index_raw)
+        .map_err(|err| WorkspaceError::oci(format!("invalid OCI index.json: {err}")))?;
+    let descriptors = index
+        .manifests
+        .ok_or_else(|| WorkspaceError::oci("OCI index.json missing 'manifests' array"))?;
+
+    let (manifest_digest, manifest, repo_tag_hint) =
+        resolve_layout_manifest(layout_dir, &descriptors, platform, tag, 0)?;
+
+    fs::create_dir_all(rootfs_dir)?;
+    let mut unpacked_bytes = 0_u64;
+    for layer in &manifest.layers {
+        let blob_path = oci_blob_path(layout_dir, &layer.digest)?;
+        verify_sha256_file(&blob_path, &layer.digest)?;
+        let reader = BufReader::new(File::open(&blob_path)?);
+        unpack_oci_layer_with_policy(
+            rootfs_dir,
+            &layer.media_type,
+            reader,
+            max_bytes,
+            &mut unpacked_bytes,
+            policy,
+        )?;
+    }
+
+    Ok(ArchiveUnpackResult {
+        format: LocalArchiveFormat::OciLayout,
+        unpacked_bytes,
+        repo_tag_hint,
+        source_manifest_digest: Some(manifest_digest),
+    })
+}
+
+fn detect_archive_format(archive_path: &Path) -> Result<LocalArchiveFormat, WorkspaceError> {
+    let mut file = BufReader::new(File::open(archive_path)?);
+    let compression = sniff_compression(&mut file, "")?;
+    match compression {
+        TarCompression::Gzip => scan_archive_format(GzDecoder::new(file)),
+        TarCompression::Zstd => {
+            let decoder = StreamingDecoder::new(file).map_err(|err| {
+                WorkspaceError::oci(format!("failed initializing zstd archive decoder: {err}"))
+            })?;
+            scan_archive_format(decoder)
+        }
+        TarCompression::None => scan_archive_format(file),
+    }
+}
+
+fn scan_archive_format<R: Read>(reader: R) -> Result<LocalArchiveFormat, WorkspaceError> {
+    let mut archive = tar::Archive::new(reader);
+    let mut has_manifest_json = false;
+    let mut has_oci_layout = false;
+    let mut has_index_json = false;
+
+    for entry_res in archive.entries()? {
+        let entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        if let Some(rel) = sanitize_tar_entry_path(&raw_path)? {
+            if rel == Path::new("manifest.json") {
+                has_manifest_json = true;
+            } else if rel == Path::new("oci-layout") {
+                has_oci_layout = true;
+            } else if rel == Path::new("index.json") {
+                has_index_json = true;
+            }
+        }
+    }
+
+    if has_manifest_json {
+        Ok(LocalArchiveFormat::DockerSave)
+    } else if has_oci_layout && has_index_json {
+        Ok(LocalArchiveFormat::OciLayout)
+    } else {
+        Ok(LocalArchiveFormat::FlattenedRootfs)
+    }
+}
+
+fn extract_outer_archive_entries(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_bytes: u64,
+) -> Result<(), WorkspaceError> {
+    let mut file = BufReader::new(File::open(archive_path)?);
+    let compression = sniff_compression(&mut file, "")?;
+    let mut extracted_bytes = 0_u64;
+    match compression {
+        TarCompression::Gzip => extract_outer_tar_reader(
+            GzDecoder::new(file),
+            dest_dir,
+            max_bytes,
+            &mut extracted_bytes,
+        ),
+        TarCompression::Zstd => {
+            let decoder = StreamingDecoder::new(file).map_err(|err| {
+                WorkspaceError::oci(format!("failed initializing zstd archive decoder: {err}"))
+            })?;
+            extract_outer_tar_reader(decoder, dest_dir, max_bytes, &mut extracted_bytes)
+        }
+        TarCompression::None => {
+            extract_outer_tar_reader(file, dest_dir, max_bytes, &mut extracted_bytes)
+        }
+    }
+}
+
+fn extract_outer_tar_reader<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_bytes: u64,
+    extracted_bytes: &mut u64,
+) -> Result<(), WorkspaceError> {
+    let mut archive = tar::Archive::new(reader);
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        let raw_path = entry.path()?.into_owned();
+        let Some(rel_path) = sanitize_tar_entry_path(&raw_path)? else {
+            continue;
+        };
+        let dest = dest_dir.join(&rel_path);
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => {
+                fs::create_dir_all(&dest)?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let size = entry.header().size()?;
+                charge_unpacked(extracted_bytes, size, max_bytes)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out = File::create(&dest)?;
+                io::copy(&mut entry, &mut out)?;
+            }
+            other => {
+                return Err(WorkspaceError::policy_violation(format!(
+                    "disallowed entry type {other:?} in outer container archive at '{}'",
+                    rel_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unpack_docker_save_dir(
+    staging_dir: &Path,
+    rootfs_dir: &Path,
+    tag: Option<&str>,
+    max_bytes: u64,
+    policy: SpecialEntryPolicy,
+) -> Result<ArchiveUnpackResult, WorkspaceError> {
+    let manifest_raw = fs::read(staging_dir.join("manifest.json")).map_err(|err| {
+        WorkspaceError::oci(format!("failed reading Docker save manifest.json: {err}"))
+    })?;
+    let entries: Vec<DockerSaveManifestEntry> = serde_json::from_slice(&manifest_raw)
+        .map_err(|err| WorkspaceError::oci(format!("invalid Docker save manifest.json: {err}")))?;
+    if entries.is_empty() {
+        return Err(WorkspaceError::oci(
+            "Docker save manifest.json contains no image entries",
+        ));
+    }
+
+    let selected = select_docker_save_entry(&entries, tag)?;
+    if selected.layers.is_empty() {
+        return Err(WorkspaceError::oci(
+            "selected Docker save manifest entry has no layers",
+        ));
+    }
+
+    fs::create_dir_all(rootfs_dir)?;
+    let mut unpacked_bytes = 0_u64;
+    for layer_rel in &selected.layers {
+        let Some(clean_rel) = sanitize_tar_entry_path(Path::new(layer_rel))? else {
+            return Err(WorkspaceError::invalid_path(format!(
+                "invalid empty layer path '{layer_rel}' in Docker save manifest.json"
+            )));
+        };
+        let layer_path = staging_dir.join(&clean_rel);
+        if let Some(hex_digest) = clean_rel
+            .strip_prefix("blobs/sha256")
+            .ok()
+            .and_then(|p| p.to_str())
+            .filter(|hex_part| is_valid_sha256_hex(hex_part))
+        {
+            verify_sha256_file(&layer_path, &format!("sha256:{hex_digest}"))?;
+        }
+        let reader = BufReader::new(File::open(&layer_path).map_err(|err| {
+            WorkspaceError::oci(format!(
+                "failed opening Docker save layer '{}': {err}",
+                clean_rel.display()
+            ))
+        })?);
+        unpack_oci_layer_with_policy(
+            rootfs_dir,
+            "",
+            reader,
+            max_bytes,
+            &mut unpacked_bytes,
+            policy,
+        )?;
+    }
+
+    let repo_tag_hint = tag.map(ToOwned::to_owned).or_else(|| {
+        selected
+            .repo_tags
+            .as_ref()
+            .and_then(|tags| tags.first().cloned())
+    });
+    Ok(ArchiveUnpackResult {
+        format: LocalArchiveFormat::DockerSave,
+        unpacked_bytes,
+        repo_tag_hint,
+        source_manifest_digest: None,
+    })
+}
+
+fn select_docker_save_entry<'a>(
+    entries: &'a [DockerSaveManifestEntry],
+    tag: Option<&str>,
+) -> Result<&'a DockerSaveManifestEntry, WorkspaceError> {
+    let available_tags: Vec<String> = entries
+        .iter()
+        .flat_map(|e| e.repo_tags.iter().flatten().cloned())
+        .collect();
+
+    match tag {
+        Some(requested) => entries
+            .iter()
+            .find(|e| {
+                e.repo_tags
+                    .as_ref()
+                    .is_some_and(|tags| tags.iter().any(|t| t == requested))
+            })
+            .ok_or_else(|| {
+                WorkspaceError::invalid_input(format!(
+                    "tag '{requested}' not found in Docker save manifest.json (available: [{}])",
+                    available_tags.join(", ")
+                ))
+            }),
+        None if entries.len() == 1 => Ok(&entries[0]),
+        None => Err(WorkspaceError::invalid_input(format!(
+            "Docker save archive contains {} images; pass --tag to select one (available: [{}])",
+            entries.len(),
+            available_tags.join(", ")
+        ))),
+    }
+}
+
+fn resolve_layout_manifest(
+    layout_dir: &Path,
+    descriptors: &[OciIndexDescriptor],
+    platform: &OciPlatformSpec,
+    tag: Option<&str>,
+    depth: usize,
+) -> Result<(String, OciImageManifest, Option<String>), WorkspaceError> {
+    if depth >= MAX_OCI_INDEX_DEPTH {
+        return Err(WorkspaceError::oci(
+            "nested OCI image index exceeded maximum depth",
+        ));
+    }
+
+    let filtered: Vec<&OciIndexDescriptor> = match tag {
+        Some(requested) if depth == 0 => {
+            let matching: Vec<&OciIndexDescriptor> = descriptors
+                .iter()
+                .filter(|d| {
+                    d.annotations
+                        .get("org.opencontainers.image.ref.name")
+                        .is_some_and(|name| name == requested)
+                })
+                .collect();
+            if matching.is_empty() {
+                let available: Vec<String> = descriptors
+                    .iter()
+                    .filter_map(|d| {
+                        d.annotations
+                            .get("org.opencontainers.image.ref.name")
+                            .cloned()
+                    })
+                    .collect();
+                return Err(WorkspaceError::invalid_input(format!(
+                    "tag '{requested}' not found in OCI index.json (available: [{}])",
+                    available.join(", ")
+                )));
+            }
+            matching
+        }
+        _ => descriptors.iter().collect(),
+    };
+
+    let chosen = if let Some(found) = filtered
+        .iter()
+        .copied()
+        .find(|d| d.platform.as_ref().is_some_and(|p| p.matches(platform)))
+    {
+        found
+    } else if filtered.len() == 1 && filtered[0].platform.is_none() {
+        filtered[0]
+    } else {
+        let owned: Vec<OciIndexDescriptor> = descriptors
+            .iter()
+            .map(|d| OciIndexDescriptor {
+                media_type: d.media_type.clone(),
+                digest: d.digest.clone(),
+                platform: d.platform.as_ref().map(|p| OciPlatform {
+                    os: p.os.clone(),
+                    architecture: p.architecture.clone(),
+                    variant: p.variant.clone(),
+                }),
+                annotations: d.annotations.clone(),
+            })
+            .collect();
+        let _ = select_platform_manifest(&owned, platform)?;
+        unreachable!("select_platform_manifest returns Err when no platform matches")
+    };
+
+    let blob_path = oci_blob_path(layout_dir, &chosen.digest)?;
+    let bytes = fs::read(&blob_path).map_err(|err| {
+        WorkspaceError::oci(format!(
+            "failed reading OCI manifest blob '{}': {err}",
+            blob_path.display()
+        ))
+    })?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(WorkspaceError::quota_exceeded(format!(
+            "OCI manifest '{}' exceeds {MAX_MANIFEST_BYTES} bytes",
+            chosen.digest
+        )));
+    }
+    verify_sha256_digest(&chosen.digest, &bytes)?;
+
+    let parsed: ManifestOrIndex = serde_json::from_slice(&bytes)
+        .map_err(|err| WorkspaceError::oci(format!("invalid OCI manifest JSON: {err}")))?;
+    let ref_name = chosen
+        .annotations
+        .get("org.opencontainers.image.ref.name")
+        .cloned();
+
+    if let Some(layers) = parsed.layers {
+        return Ok((chosen.digest.clone(), OciImageManifest { layers }, ref_name));
+    }
+    if let Some(nested) = parsed.manifests {
+        let (digest, manifest, nested_ref) =
+            resolve_layout_manifest(layout_dir, &nested, platform, tag, depth + 1)?;
+        return Ok((digest, manifest, ref_name.or(nested_ref)));
+    }
+
+    Err(WorkspaceError::oci(format!(
+        "OCI manifest '{}' contains neither layers nor nested manifests",
+        chosen.digest
+    )))
+}
+
+fn oci_blob_path(layout_dir: &Path, digest: &str) -> Result<PathBuf, WorkspaceError> {
+    let Some(hex_part) = digest.strip_prefix("sha256:") else {
+        return Err(WorkspaceError::oci(format!(
+            "unsupported digest algorithm in '{digest}' (expected sha256:...)"
+        )));
+    };
+    if !is_valid_sha256_hex(hex_part) {
+        return Err(WorkspaceError::oci(format!(
+            "invalid sha256 digest '{digest}'"
+        )));
+    }
+    Ok(layout_dir.join("blobs").join("sha256").join(hex_part))
+}
+
+fn verify_sha256_file(path: &Path, expected: &str) -> Result<(), WorkspaceError> {
+    let Some(expected_hex) = expected.strip_prefix("sha256:") else {
+        return Err(WorkspaceError::oci(format!(
+            "unsupported digest algorithm in '{expected}'"
+        )));
+    };
+    let mut file = File::open(path).map_err(|err| {
+        WorkspaceError::oci(format!(
+            "failed opening OCI blob '{}' for verification: {err}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex = hex::encode(hasher.finalize());
+    if actual_hex != expected_hex {
+        return Err(WorkspaceError::oci_digest_mismatch(
+            expected,
+            format!("sha256:{actual_hex}"),
+        ));
+    }
+    Ok(())
 }
 
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -822,6 +1489,7 @@ fn unpack_tar_reader<R: Read>(
     reader: R,
     max_bytes: u64,
     unpacked_bytes: &mut u64,
+    policy: SpecialEntryPolicy,
 ) -> Result<(), WorkspaceError> {
     let mut archive = tar::Archive::new(reader);
     for entry_res in archive.entries()? {
@@ -829,15 +1497,20 @@ fn unpack_tar_reader<R: Read>(
         let raw_path = entry.path()?.into_owned();
         let entry_type = entry.header().entry_type();
 
-        // Reject device nodes and FIFOs immediately.
+        // Handle device nodes and FIFOs according to policy.
         if matches!(
             entry_type,
             tar::EntryType::Block | tar::EntryType::Char | tar::EntryType::Fifo
         ) {
-            return Err(WorkspaceError::policy_violation(format!(
-                "disallowed device/FIFO entry '{}' in OCI layer",
-                raw_path.display()
-            )));
+            match policy {
+                SpecialEntryPolicy::Reject => {
+                    return Err(WorkspaceError::policy_violation(format!(
+                        "disallowed device/FIFO entry '{}' in OCI layer",
+                        raw_path.display()
+                    )));
+                }
+                SpecialEntryPolicy::Skip => continue,
+            }
         }
 
         let Some(rel_path) = sanitize_tar_entry_path(&raw_path)? else {
@@ -1152,12 +1825,13 @@ mod tests {
     fn unpack(rootfs: &Path, items: &[TarItem<'_>], max_bytes: u64) -> Result<u64, WorkspaceError> {
         let blob = build_tar(items);
         let mut unpacked = 0;
-        unpack_oci_layer(
+        unpack_oci_layer_with_policy(
             rootfs,
             "application/vnd.oci.image.layer.v1.tar",
             io::Cursor::new(blob),
             max_bytes,
             &mut unpacked,
+            SpecialEntryPolicy::Reject,
         )?;
         Ok(unpacked)
     }
@@ -1303,34 +1977,44 @@ mod tests {
 
     #[test]
     fn index_selects_the_host_architecture_and_rejects_foreign_only_indexes() {
-        let host = OciIndexDescriptor {
+        let host_desc = OciIndexDescriptor {
+            media_type: String::new(),
             digest: "sha256:host".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
                 architecture: OCI_ARCH.to_owned(),
+                variant: None,
             }),
+            annotations: BTreeMap::new(),
         };
         let foreign = OciIndexDescriptor {
+            media_type: String::new(),
             digest: "sha256:foreign".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
                 architecture: "s390x".to_owned(),
+                variant: None,
             }),
+            annotations: BTreeMap::new(),
         };
 
-        let index = [foreign, host];
-        let chosen = select_platform_manifest(&index).unwrap();
+        let target = OciPlatformSpec::host_linux();
+        let index = [foreign, host_desc];
+        let chosen = select_platform_manifest(&index, &target).unwrap();
         assert_eq!(chosen.digest, "sha256:host");
 
         let only_foreign = [OciIndexDescriptor {
+            media_type: String::new(),
             digest: "sha256:foreign".to_owned(),
             platform: Some(OciPlatform {
                 os: "linux".to_owned(),
                 architecture: "s390x".to_owned(),
+                variant: None,
             }),
+            annotations: BTreeMap::new(),
         }];
         assert!(
-            select_platform_manifest(&only_foreign)
+            select_platform_manifest(&only_foreign, &target)
                 .unwrap_err()
                 .is_oci()
         );
