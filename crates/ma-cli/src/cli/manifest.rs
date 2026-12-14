@@ -23,9 +23,14 @@ use crate::cli::config::resolve_runtime_toml_path;
 use crate::cli::context::CliError;
 use crate::cli::manifest_tui;
 
+/// Default starter Micro Agent timeout (5 minutes): matches `create-manifest-bundle` starter
+/// skeleton so single-task coding agents have sufficient headroom without risking runaway hangs.
 const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 300;
+/// Default starter Sandbox vCPU count (`2` vCPUs): enough concurrency for typical build/test tools.
 const DEFAULT_VCPUS: u32 = 2;
+/// Default starter Sandbox RAM (`1024` MiB): accommodates modern coding agent runtimes without OOM.
 const DEFAULT_MEMORY_MIB: u64 = 1024;
+/// Default starter Sandbox scratch ext4 disk (`1024` MiB): leaves room for git checkouts and `/tmp`.
 const DEFAULT_SCRATCH_DISK_MIB: u64 = 1024;
 
 /// Arguments for `micro-agents manifest`.

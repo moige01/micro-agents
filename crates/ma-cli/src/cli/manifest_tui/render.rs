@@ -22,10 +22,17 @@ use crate::cli::manifest_tui::modals::{
 };
 use crate::cli::manifest_tui::{ManifestKind, ManifestTuiApp, Pane};
 
+/// Row height for the top header and bottom status bar (1 content line + 2 border rows).
 const BAR_HEIGHT: u16 = 3;
+/// Column split percentages for the 3-pane desktop layout (lists | editor | inspector+validation).
 const LISTS_COL_PERCENT: u16 = 30;
 const EDITOR_COL_PERCENT: u16 = 36;
 const RIGHT_COL_PERCENT: u16 = 34;
+/// Centered dialog dimensions (`width%`, `height%`) tuned to keep surrounding context visible.
+const MODAL_COMPACT: (u16, u16) = (60, 32);
+const MODAL_FORM: (u16, u16) = (70, 46);
+const MODAL_LIST: (u16, u16) = (76, 58);
+const MODAL_WIDE: (u16, u16) = (82, 72);
 
 pub(crate) fn render_app(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>) {
     let root = Layout::default()
@@ -504,7 +511,7 @@ fn render_modal(app: &ManifestTuiApp<'_>, modal: &Modal, frame: &mut Frame<'_>) 
 }
 
 fn render_new_trigger_modal(form: &NewTriggerForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(64, 42, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -535,7 +542,7 @@ fn render_new_trigger_modal(form: &NewTriggerForm, frame: &mut Frame<'_>) {
 }
 
 fn render_new_agent_modal(form: &NewAgentForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(72, 48, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -572,7 +579,7 @@ fn render_new_agent_modal(form: &NewAgentForm, frame: &mut Frame<'_>) {
 }
 
 fn render_new_flow_modal(form: &NewFlowForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(68, 44, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let trig = form
@@ -598,7 +605,7 @@ fn render_new_flow_modal(form: &NewFlowForm, frame: &mut Frame<'_>) {
 }
 
 fn render_text_edit_modal(modal: &TextEditModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(72, 30, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(format!("Value: {}_", modal.buffer)),
@@ -615,7 +622,7 @@ fn render_text_edit_modal(modal: &TextEditModal, frame: &mut Frame<'_>) {
 }
 
 fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(82, 74, frame.area());
+    let area = centered_rect(MODAL_WIDE.0, MODAL_WIDE.1, frame.area());
     frame.render_widget(Clear, area);
     let kind_hint = match modal.kind {
         MultilineKind::JsonSchema => "JSON Schema Draft 2020-12",
@@ -643,7 +650,7 @@ fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
 }
 
 fn render_choice_picker_modal(modal: &ChoicePickerModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(58, 50, frame.area());
+    let area = centered_rect(MODAL_COMPACT.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mut items: Vec<ListItem<'_>> = modal
         .choices
@@ -668,7 +675,7 @@ fn render_choice_picker_modal(modal: &ChoicePickerModal, frame: &mut Frame<'_>) 
 }
 
 fn render_multi_picker_modal(modal: &MultiPickerModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(56, 50, frame.area());
+    let area = centered_rect(MODAL_COMPACT.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.options.is_empty() {
         vec![ListItem::new("(no options available)")]
@@ -698,7 +705,7 @@ fn render_multi_picker_modal(modal: &MultiPickerModal, frame: &mut Frame<'_>) {
 }
 
 fn render_string_map_modal(modal: &StringMapModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(72, 56, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.entries.is_empty() {
         vec![ListItem::new("(empty; press 'a' to add)")]
@@ -721,7 +728,7 @@ fn render_string_map_modal(modal: &StringMapModal, frame: &mut Frame<'_>) {
 }
 
 fn render_map_pair_modal(form: &MapPairForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(64, 38, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -741,7 +748,7 @@ fn render_map_pair_modal(form: &MapPairForm, frame: &mut Frame<'_>) {
 }
 
 fn render_secret_slots_modal(modal: &SecretSlotsModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(68, 52, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.entries.is_empty() {
         vec![ListItem::new("(no secret slots; press 'a' to add)")]
@@ -765,7 +772,7 @@ fn render_secret_slots_modal(modal: &SecretSlotsModal, frame: &mut Frame<'_>) {
 }
 
 fn render_secret_slot_form_modal(form: &SecretSlotForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(60, 36, frame.area());
+    let area = centered_rect(MODAL_COMPACT.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -784,7 +791,7 @@ fn render_secret_slot_form_modal(form: &SecretSlotForm, frame: &mut Frame<'_>) {
 }
 
 fn render_agent_consults_modal(modal: &AgentConsultsModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(72, 54, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.items.is_empty() {
         vec![ListItem::new("(none; press 'a' to add consult target)")]
@@ -807,7 +814,7 @@ fn render_agent_consults_modal(modal: &AgentConsultsModal, frame: &mut Frame<'_>
 }
 
 fn render_flow_triggers_modal(modal: &FlowTriggersModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(72, 54, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.items.is_empty() {
         vec![ListItem::new("(no bound triggers; press 'a' to add)")]
@@ -832,7 +839,7 @@ fn render_flow_triggers_modal(modal: &FlowTriggersModal, frame: &mut Frame<'_>) 
 }
 
 fn render_flow_consultations_modal(modal: &FlowConsultationsModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(82, 60, frame.area());
+    let area = centered_rect(MODAL_WIDE.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.entries.is_empty() {
         vec![ListItem::new(
@@ -866,7 +873,7 @@ fn render_flow_consultations_modal(modal: &FlowConsultationsModal, frame: &mut F
 }
 
 fn render_flow_steps_modal(modal: &FlowStepsModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(80, 62, frame.area());
+    let area = centered_rect(MODAL_WIDE.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.steps.is_empty() {
         vec![ListItem::new(
@@ -908,7 +915,7 @@ fn render_flow_steps_modal(modal: &FlowStepsModal, frame: &mut Frame<'_>) {
 }
 
 fn render_step_editor_modal(modal: &StepEditorModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(78, 68, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_WIDE.1, frame.area());
     frame.render_widget(Clear, area);
     let s = &modal.step;
     let mut rows = vec![
@@ -985,7 +992,7 @@ fn render_step_editor_modal(modal: &StepEditorModal, frame: &mut Frame<'_>) {
 }
 
 fn render_workspace_modal(modal: &WorkspaceModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(76, 66, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_WIDE.1, frame.area());
     frame.render_widget(Clear, area);
     let mut rows = vec![format!(
         "enabled: {}",
@@ -1055,7 +1062,7 @@ fn render_workspace_modal(modal: &WorkspaceModal, frame: &mut Frame<'_>) {
 }
 
 fn render_concurrency_modal(modal: &ConcurrencyModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(64, 36, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let mut rows = vec![format!(
         "enabled: {}",
@@ -1082,7 +1089,7 @@ fn render_concurrency_modal(modal: &ConcurrencyModal, frame: &mut Frame<'_>) {
 }
 
 fn render_limits_modal(modal: &LimitsModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(64, 42, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mut rows = vec![format!(
         "enabled: {}",
@@ -1114,7 +1121,7 @@ fn render_limits_modal(modal: &LimitsModal, frame: &mut Frame<'_>) {
 }
 
 fn render_confirm_delete_modal(modal: &ConfirmDeleteModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(60, 28, frame.area());
+    let area = centered_rect(MODAL_COMPACT.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from(format!("Delete {}?", modal.label)),
@@ -1134,7 +1141,7 @@ fn render_confirm_save_warnings_modal(
     quit_after_save: bool,
     frame: &mut Frame<'_>,
 ) {
-    let area = centered_rect(76, 52, frame.area());
+    let area = centered_rect(MODAL_LIST.0, MODAL_LIST.1, frame.area());
     frame.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(Span::styled(
@@ -1166,7 +1173,7 @@ fn render_confirm_save_warnings_modal(
 }
 
 fn render_confirm_quit_modal(frame: &mut Frame<'_>) {
-    let area = centered_rect(58, 28, frame.area());
+    let area = centered_rect(MODAL_COMPACT.0, MODAL_COMPACT.1, frame.area());
     frame.render_widget(Clear, area);
     let lines = vec![
         Line::from("You have unsaved changes to the Manifest Bundle."),

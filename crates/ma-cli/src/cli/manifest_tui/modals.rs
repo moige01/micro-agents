@@ -655,8 +655,8 @@ fn submit_new_agent(form: &mut NewAgentForm) -> ModalOutcome {
         return ModalOutcome::None;
     }
     let version = form.version.trim();
-    if let Err(err) = validate_semver_version(version) {
-        form.error = Some(format!("invalid semver '{version}': {err}"));
+    if let Err(err) = validate_safe_semver(version) {
+        form.error = Some(err);
         return ModalOutcome::None;
     }
     let image = form.image.trim();
@@ -758,12 +758,20 @@ pub(crate) fn handle_text_edit_key(modal: &mut TextEditModal, key: KeyEvent) -> 
     ModalOutcome::None
 }
 
+fn validate_safe_semver(val: &str) -> Result<(), String> {
+    validate_semver_version(val).map_err(|err| format!("invalid semver '{val}': {err}"))?;
+    if val.contains("..") || val.contains('/') || val.contains('\\') {
+        return Err(format!(
+            "semver '{val}' must not contain '..' or path separators"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_text_rule(rule: TextRule, val: &str) -> Result<(), String> {
     match rule {
         TextRule::Slug => validate_safe_slug(val, "value"),
-        TextRule::Semver => validate_semver_version(val)
-            .map(|_| ())
-            .map_err(|err| format!("invalid semver '{val}': {err}")),
+        TextRule::Semver => validate_safe_semver(val),
         TextRule::OptionalDuration => {
             if val.is_empty() {
                 Ok(())
@@ -2341,11 +2349,35 @@ fn apply_step_common_outcome(s: &mut FlowStep, outcome: &ModalOutcome) -> bool {
             target: FieldTarget::StepKind,
             value: Some(v),
         } => {
-            s.kind = if v == "action" {
+            let next_kind = if v == "action" {
                 StepKind::Action
             } else {
                 StepKind::Invocation
             };
+            if s.kind != next_kind {
+                s.kind = next_kind;
+                match next_kind {
+                    StepKind::Action => {
+                        s.agent = None;
+                        s.allow_consult.clear();
+                        s.workspace = None;
+                        s.inputs.clear();
+                        if s.connector.is_none() {
+                            s.connector = Some("github".to_owned());
+                        }
+                        if s.approval.is_none() {
+                            s.approval = Some(ActionApproval::RequireHuman);
+                        }
+                    }
+                    StepKind::Invocation => {
+                        s.connector = None;
+                        s.capability = None;
+                        s.approval = None;
+                        s.target.clear();
+                        s.params.clear();
+                    }
+                }
+            }
         }
         ModalOutcome::CommitMulti {
             target: FieldTarget::StepDependsOn,
