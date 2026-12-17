@@ -72,7 +72,7 @@ events:                             # Accepted canonical event types
 
 1. **`github`**: push verifies `X-Hub-Signature-256` (`hmac_secret`) in constant time; poll uses `github_app` with conditional `ETag` headers and SQLite cursors; emits canonical `vcs.pr.*` events.
 2. **`gitlab`**: push verifies `X-Gitlab-Token` (`static_token`) in constant time; poll uses `gitlab_token`; normalizes Merge Requests to the same `vcs.pr.*` schema as GitHub for multi-provider **Flows**.
-3. **`http`**: generic webhook on `POST /webhooks/v1/{trigger}` (`hmac_secret` or `static_token`) or local ingestion via `POST /api/v1/triggers/{name}/events` / `micro-agents trigger`.
+3. **`http`**: generic webhook on `POST /webhooks/v1/{trigger}` (`hmac_secret` via `X-Hub-Signature-256` / `X-Signature-256` / `X-Micro-Agents-Signature`, or `static_token` via `X-Webhook-Token` / `X-Micro-Agents-Token` / `X-Gitlab-Token` / `Authorization: Bearer <token>`) or local ingestion via `POST /api/v1/triggers/{name}/events` / `micro-agents trigger`.
 4. **`cron`**: UTC cron schedule emitting deterministic events over `(since, until]` with SQLite cursors so ticks are not missed across restarts.
 
 GitHub and GitLab polling and Actions share these rules:
@@ -113,7 +113,7 @@ Exposed as `event` in CEL expressions:
 ```
 
 - **Ingress guards**: `1 MiB` body cap and 5-minute anti-replay window for timestamped webhooks.
-- **Generic `http` HMAC signing**: without a timestamp header (`x-micro-agents-timestamp` / `x-webhook-timestamp`) the signature covers the raw body; with one it must cover `<timestamp>.<body>` (a body-only signature is then rejected), so the replay window is authenticated.
+- **Generic `http` HMAC signing**: send the hex digest (optionally prefixed with `sha256=` or `sha512=`) in `X-Hub-Signature-256`, `X-Signature-256`, or `X-Micro-Agents-Signature`. Without a timestamp header (`x-micro-agents-timestamp` / `x-webhook-timestamp`, Unix epoch seconds or RFC 3339) the signature covers the raw body; with one it must cover `<timestamp>.<body>` (a body-only signature is then rejected), so the replay window is authenticated.
 - **Transactional deduplication**: SQLite `BEGIN IMMEDIATE` deduplicates by `provider_delivery_id` and semantic `idempotency_key`, allowing `push_or_poll` simultaneously without duplicate runs. For HMAC-signed `http` webhooks the `idempotency_key` comes only from signed data: the body's `idempotency_key` or `delivery_id`, else a hash of the signed payload. Unsigned `x-idempotency-key` and delivery-id headers cannot mint a new key for a replayed body; they are honored only for static-token triggers.
 - **Cron triggers**: `schedule` is validated at publish time (`invalid_cron_schedule`). Each cron trigger is evaluated independently, so one failing trigger does not stop the others from firing.
 - **Manifest bounds**: agent `timeout` must be between `0` (exclusive) and 7 days (`invalid_timeout`); step `retries.max` is at most 100 (`invalid_retries`).

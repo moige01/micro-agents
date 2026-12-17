@@ -6,4 +6,8 @@ if command -v just >/dev/null 2>&1; then
 fi
 
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+if command -v cargo-gc >/dev/null 2>&1; then
+  cargo gc clippy --workspace --all-targets --all-features --locked -- -D warnings
+else
+  cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+fi

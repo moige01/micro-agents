@@ -15,6 +15,7 @@ set shell := ["sh", "-eu", "-c"]
 set windows-shell := ["pwsh", "-NoProfile", "-Command"]
 
 just_cmd := if os() == "windows" { "& '" + just_executable() + "'" } else { "'" + just_executable() + "'" }
+cargo_gc := if os() == "windows" { "cargo" } else { if `command -v cargo-gc >/dev/null 2>&1 && echo yes || echo no` == "yes" { "cargo gc" } else { "cargo" } }
 
 # Pure-Rust / Unix-abstracted workspace crates (no macOS-only or Linux-only C/Framework
 # blockers) that can be cross-checked with `cargo clippy --target <triple>` from any Unix host.
@@ -87,7 +88,7 @@ fmt-check:
 # Typecheck entire workspace (all targets & features, locked Cargo.lock)
 [unix]
 check:
-    cargo check --workspace --all-targets --all-features --locked
+    {{cargo_gc}} check --workspace --all-targets --all-features --locked
 
 [windows]
 check: check-all-os
@@ -95,13 +96,13 @@ check: check-all-os
 # Typecheck with default features only (catches missing `#[cfg(feature = "test-util")]` gates)
 [unix]
 check-default-features:
-    cargo check --workspace --all-targets --locked
-    {{ if os() != "linux" { "cargo check --target " + target_linux + " --all-targets --locked " + pure_rust_crates } else { "true" } }}
+    {{cargo_gc}} check --workspace --all-targets --locked
+    {{ if os() != "linux" { cargo_gc + " check --target " + target_linux + " --all-targets --locked " + pure_rust_crates } else { "true" } }}
 
 # Run Clippy with all warnings denied across the entire workspace
 [unix]
 clippy:
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    {{cargo_gc}} clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 [windows]
 clippy: check-all-os
@@ -109,7 +110,7 @@ clippy: check-all-os
 # Build entire workspace (all targets & features)
 [unix]
 build:
-    cargo build --workspace --all-targets --all-features --locked
+    {{cargo_gc}} build --workspace --all-targets --all-features --locked
 
 [windows]
 build: linux-wsl
@@ -117,15 +118,15 @@ build: linux-wsl
 # Build release binaries
 [unix]
 build-release:
-    cargo build --workspace --release --locked
+    {{cargo_gc}} build --workspace --release --locked
 
 # Build release micro-agents binary and install atomically (dest may be a file or directory)
 [unix]
 install dest="/usr/local/bin":
     if [ -d dashboard/dist ]; then \
-        cargo build -p ma-cli --release --locked; \
+        {{cargo_gc}} build -p ma-cli --release --locked; \
     else \
-        cargo build -p ma-cli --release --locked --no-default-features; \
+        {{cargo_gc}} build -p ma-cli --release --locked --no-default-features; \
     fi
     dest_raw="{{dest}}"; \
     case "$dest_raw" in \
@@ -147,7 +148,7 @@ install dest="/usr/local/bin":
 # Run full workspace test suite
 [unix]
 test:
-    cargo test --workspace --all-features --locked
+    {{cargo_gc}} test --workspace --all-features --locked
 
 [windows]
 test: linux-wsl
@@ -155,7 +156,7 @@ test: linux-wsl
 # Run tests for a single crate with optional cargo test args (e.g. `just test-crate ma-cli --test assets_init_e2e`)
 [unix]
 test-crate crate *args:
-    cargo test -p {{crate}} --all-features --locked {{args}}
+    {{cargo_gc}} test -p {{crate}} --all-features --locked {{args}}
 
 # ---------------------------------------------------------------------------
 # Dashboard recipes
@@ -192,14 +193,14 @@ install-targets:
 # Cross-check pure-Rust & OS-specific crates for a given Rust target triple
 [unix]
 check-target target:
-    cargo clippy --target {{target}} --all-targets --all-features --locked {{pure_rust_crates}} -- -D warnings
-    cargo clippy --target {{target}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
+    {{cargo_gc}} clippy --target {{target}} --all-targets --all-features --locked {{pure_rust_crates}} -- -D warnings
+    {{cargo_gc}} clippy --target {{target}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
 
 # Cross-check static-musl Linux guest binaries (catches musl vs glibc libc type drift, e.g. ioctl)
 [unix]
 check-musl:
-    cargo clippy --target {{target_linux_musl}} --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
-    cargo clippy --target {{target_linux_musl}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
+    {{cargo_gc}} clippy --target {{target_linux_musl}} --all-targets --all-features --locked -p ma-guest-supervisor -- -D warnings
+    {{cargo_gc}} clippy --target {{target_linux_musl}} --bins --all-features --locked -p ma-consult-bin -- -D warnings
 
 # Check Linux code paths (full native workspace clippy on Linux; cross-target on macOS)
 [unix]
@@ -328,7 +329,7 @@ _native-full: fmt-check clippy build test
 
 [unix]
 _miri-native *args:
-    cargo +{{miri_toolchain}} miri test --locked {{miri_crates}} {{args}}
+    {{cargo_gc}} +{{miri_toolchain}} miri test --locked {{miri_crates}} {{args}}
 
 [unix]
 _linux-cross: check-linux
