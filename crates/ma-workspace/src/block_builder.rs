@@ -324,7 +324,7 @@ pub fn verify_ext4_image_with_binary(
     verify_ext4_image_verbose(e2fsck_binary, image_path, None)
 }
 
-/// Verifies an `ext4` block image with `e2fsck -fn`, streaming output to `verbose_out` when provided.
+/// Verifies an `ext4` image with `e2fsck -fn`, optionally streaming output.
 ///
 /// # Errors
 ///
@@ -842,6 +842,9 @@ fn run_command_with_streaming(
     })
 }
 
+/// Read buffer size when streaming subprocess stdout/stderr (one page keeps syscalls low and output live).
+const STREAM_CHUNK_BYTES: usize = 4096;
+
 fn read_and_forward_stream<R: io::Read>(
     reader: Option<R>,
     sink: &parking_lot::Mutex<&mut (dyn Write + Send)>,
@@ -850,7 +853,7 @@ fn read_and_forward_stream<R: io::Read>(
         return Ok(Vec::new());
     };
     let mut captured = Vec::new();
-    let mut buf = [0_u8; 4096];
+    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {

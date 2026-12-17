@@ -513,11 +513,10 @@ fn create_export_container<'w>(
             verbose_out,
         )?;
         if !fallback.status.success() {
-            let stderr = String::from_utf8_lossy(&fallback.stderr);
+            let detail = command_failure_detail(&fallback);
             return Err(CliError::operational(format!(
-                "{engine} create '{image_ref}' failed ({}): {}",
-                fallback.status,
-                stderr.trim()
+                "{engine} create '{image_ref}' failed ({}): {detail}",
+                fallback.status
             )));
         }
         fallback
@@ -582,6 +581,9 @@ fn run_export_command_streaming_stderr<'w>(
     Ok((status, stderr_res?))
 }
 
+/// Read buffer size when streaming container CLI output (one page balances syscalls and responsiveness).
+const STREAM_CHUNK_BYTES: usize = 4096;
+
 fn read_and_forward_stream<'a, 'w, R: io::Read>(
     reader: Option<R>,
     sink: Option<&parking_lot::Mutex<&'a mut (dyn Write + Send + 'w)>>,
@@ -590,7 +592,7 @@ fn read_and_forward_stream<'a, 'w, R: io::Read>(
         return Ok(Vec::new());
     };
     let mut captured = Vec::new();
-    let mut buf = [0_u8; 4096];
+    let mut buf = [0_u8; STREAM_CHUNK_BYTES];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
@@ -831,7 +833,9 @@ pub fn convert_image_with_output(
     validate_output_destination(args.output.as_deref(), args.force)?;
 
     let source = classify_input(args)?;
-    let total_steps = total_stages(&source);
+    let source_steps = source.source_steps();
+    let total_steps = source_steps + COMMON_TRAILING_STEPS;
+    let next_step = source_steps + 1;
     let staging = TempDir::new().map_err(|err| {
         CliError::operational(format!("failed creating temporary staging dir: {err}"))
     })?;
@@ -849,7 +853,7 @@ pub fn convert_image_with_output(
     sink.meta(format_args!("platform: {platform}"));
     sink.meta(format_args!("staging: {}", staging.path().display()));
 
-    let (source_kind, repo_hint, next_step) = unpack_classified_source(
+    let (source_kind, repo_hint) = unpack_classified_source(
         source,
         &UnpackContext {
             args,
@@ -1055,6 +1059,9 @@ enum ClassifiedInput {
     ImageRef(String),
 }
 
+/// Number of shared conversion phases run after source unpacking (prep/validate, ext4 build, e2fsck, install).
+const COMMON_TRAILING_STEPS: usize = 4;
+
 impl ClassifiedInput {
     const fn label(&self) -> &'static str {
         match self {
@@ -1065,15 +1072,13 @@ impl ClassifiedInput {
             Self::ImageRef(_) => "image_ref",
         }
     }
-}
 
-const fn total_stages(source: &ClassifiedInput) -> usize {
-    match source {
-        ClassifiedInput::Dockerfile { .. } => 7,
-        ClassifiedInput::ImageRef(_) => 6,
-        ClassifiedInput::OciLayoutDir(_)
-        | ClassifiedInput::LocalArchive(_)
-        | ClassifiedInput::RootfsTar(_) => 5,
+    const fn source_steps(&self) -> usize {
+        match self {
+            Self::Dockerfile { .. } => 3,
+            Self::ImageRef(_) => 2,
+            Self::OciLayoutDir(_) | Self::LocalArchive(_) | Self::RootfsTar(_) => 1,
+        }
     }
 }
 
@@ -1166,20 +1171,13 @@ fn unpack_classified_source(
     source: ClassifiedInput,
     ctx: &UnpackContext<'_>,
     sink: &mut ConvertSink<'_>,
-) -> std::result::Result<(ImageSourceKind, Option<String>, usize), CliError> {
+) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
     match source {
         ClassifiedInput::Dockerfile {
             context_dir,
             dockerfile,
-        } => {
-            let (kind, hint) =
-                unpack_dockerfile_source(&context_dir, dockerfile.as_deref(), ctx, sink)?;
-            Ok((kind, hint, 4))
-        }
-        ClassifiedInput::ImageRef(image_ref) => {
-            let (kind, hint) = unpack_image_ref_source(image_ref, ctx, sink)?;
-            Ok((kind, hint, 3))
-        }
+        } => unpack_dockerfile_source(&context_dir, dockerfile.as_deref(), ctx, sink),
+        ClassifiedInput::ImageRef(image_ref) => unpack_image_ref_source(image_ref, ctx, sink),
         ClassifiedInput::OciLayoutDir(layout_dir) => run_unpack_stage(1, ctx, sink, || {
             let res = unpack_oci_layout_dir(
                 &layout_dir,
@@ -1191,8 +1189,7 @@ fn unpack_classified_source(
             )
             .map_err(|err| map_workspace_error(&err))?;
             Ok((ImageSourceKind::OciLayout, res.repo_tag_hint))
-        })
-        .map(|(kind, hint)| (kind, hint, 2)),
+        }),
         ClassifiedInput::LocalArchive(archive_path) => run_unpack_stage(1, ctx, sink, || {
             let res = unpack_local_archive(
                 &archive_path,
@@ -1209,8 +1206,7 @@ fn unpack_classified_source(
                 LocalArchiveFormat::FlattenedRootfs => ImageSourceKind::RootfsTar,
             };
             Ok((kind, res.repo_tag_hint))
-        })
-        .map(|(kind, hint)| (kind, hint, 2)),
+        }),
         ClassifiedInput::RootfsTar(tar_path) => run_unpack_stage(1, ctx, sink, || {
             unpack_flattened_rootfs_tar(
                 &tar_path,
@@ -1220,8 +1216,7 @@ fn unpack_classified_source(
             )
             .map_err(|err| map_workspace_error(&err))?;
             Ok((ImageSourceKind::RootfsTar, None))
-        })
-        .map(|(kind, hint)| (kind, hint, 2)),
+        }),
     }
 }
 
