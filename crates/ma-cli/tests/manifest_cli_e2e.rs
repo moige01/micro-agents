@@ -7,7 +7,7 @@ use ma_cli::cli::manifest::{
     ManifestArgs, ManifestEnvironment, ManifestRunOptions, ManifestSlot, execute_with_env,
     load_session_bundle, probe_runtime_context, save_session_bundle, serialize_agent_yaml,
     serialize_flow_yaml, serialize_trigger_yaml, starter_agent, starter_flow, starter_trigger,
-    validate_safe_slug, validate_session_bundle,
+    validate_new_manifest_dir, validate_safe_slug, validate_session_bundle,
 };
 use ma_cli::cli::run_cli_with_exit;
 use ma_core::manifest::{
@@ -39,6 +39,8 @@ fn non_tty_json_and_context_fail_with_exit_2() {
     let args = ManifestArgs {
         dir: tmp.path().to_path_buf(),
         dev: false,
+        new: false,
+        force: false,
     };
 
     let non_tty = FakeManifestEnv {
@@ -458,4 +460,135 @@ fn clean_yaml_and_atomic_save_roundtrip_and_disambiguate_multiversion_agents() {
     assert!(!bundle_dir.join("triggers/manual-http.yaml").exists());
     assert!(bundle_dir.join("triggers/renamed-http.yaml").exists());
     let _ = PathBuf::from(&bundle_dir);
+}
+
+#[test]
+fn new_flag_rejects_non_empty_dir_without_force_with_exit_2() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("project");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("README.md"), "existing content\n").unwrap();
+
+    let err = validate_new_manifest_dir(&dir, false).unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().contains("--force"), "{err}");
+
+    let args = ManifestArgs {
+        dir: dir.clone(),
+        dev: false,
+        new: true,
+        force: false,
+    };
+    let tty_env = FakeManifestEnv {
+        is_tty: true,
+        env_vars: BTreeMap::new(),
+    };
+    let opts = ManifestRunOptions {
+        config_path: None,
+        runtime_dir_override: Some(tmp.path()),
+        context_override: None,
+        json_output: false,
+    };
+    let err = execute_with_env(&args, &opts, &tty_env).unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().contains("--force"), "{err}");
+
+    // Also rejects when target path is a regular file
+    let file_path = tmp.path().join("not-a-dir");
+    fs::write(&file_path, "file").unwrap();
+    let err = validate_new_manifest_dir(&file_path, false).unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+}
+
+#[test]
+fn new_flag_allows_absent_empty_and_benign_dotfiles_without_force() {
+    let tmp = TempDir::new().unwrap();
+
+    let absent = tmp.path().join("brand-new");
+    validate_new_manifest_dir(&absent, false).unwrap();
+
+    let empty = tmp.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    validate_new_manifest_dir(&empty, false).unwrap();
+
+    let benign = tmp.path().join("git-repo");
+    fs::create_dir_all(benign.join(".git")).unwrap();
+    fs::write(benign.join(".DS_Store"), b"mac").unwrap();
+    validate_new_manifest_dir(&benign, false).unwrap();
+
+    // Passing `--new` on benign dir passes the directory guard (reaches TTY check cleanly).
+    let args = ManifestArgs {
+        dir: benign,
+        dev: false,
+        new: true,
+        force: false,
+    };
+    let non_tty = FakeManifestEnv::default();
+    let opts = ManifestRunOptions {
+        config_path: None,
+        runtime_dir_override: Some(tmp.path()),
+        context_override: None,
+        json_output: false,
+    };
+    let err = execute_with_env(&args, &opts, &non_tty).unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().to_lowercase().contains("terminal"), "{err}");
+}
+
+#[tokio::test]
+async fn force_without_new_is_rejected_and_new_force_preserves_files() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("existing");
+    fs::create_dir_all(dir.join("triggers")).unwrap();
+    fs::write(dir.join("README.md"), "keep me\n").unwrap();
+    let trig = starter_trigger("existing-trig", "http", TriggerMode::Push);
+    fs::write(
+        dir.join("triggers/existing-trig.yaml"),
+        serialize_trigger_yaml(&trig).unwrap(),
+    )
+    .unwrap();
+
+    let dir_str = dir.to_string_lossy().into_owned();
+    let err = run_cli_with_exit(["micro-agents", "manifest", &dir_str, "--force"])
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+
+    // Direct execute_with_env also rejects `--force` without `--new`
+    let bad_args = ManifestArgs {
+        dir: dir.clone(),
+        dev: false,
+        new: false,
+        force: true,
+    };
+    let tty_env = FakeManifestEnv {
+        is_tty: true,
+        env_vars: BTreeMap::new(),
+    };
+    let opts = ManifestRunOptions {
+        config_path: None,
+        runtime_dir_override: Some(tmp.path()),
+        context_override: None,
+        json_output: false,
+    };
+    let err = execute_with_env(&bad_args, &opts, &tty_env).unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().contains("--new"), "{err}");
+
+    // `--new` without `--force` fails on non-empty dir via CLI dispatch
+    let err = run_cli_with_exit(["micro-agents", "manifest", &dir_str, "--new"])
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+    assert!(err.to_string().contains("--force"), "{err}");
+
+    // `--new --force` passes directory guard, loads existing manifests, leaves unrelated files untouched
+    validate_new_manifest_dir(&dir, true).unwrap();
+    let session = load_session_bundle(&dir).unwrap();
+    assert_eq!(session.triggers.len(), 1);
+    assert_eq!(
+        fs::read_to_string(dir.join("README.md")).unwrap(),
+        "keep me\n"
+    );
+    assert!(dir.join("triggers/existing-trig.yaml").exists());
 }

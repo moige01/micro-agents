@@ -12,7 +12,9 @@ use ma_core::manifest::{
 use ma_core::validate::{validate_json_schema, validate_prompt_template, validate_semver_version};
 use serde_json::Value as JsonValue;
 
-use crate::cli::manifest::{starter_agent, starter_flow, starter_trigger, validate_safe_slug};
+use crate::cli::manifest::{
+    ManifestDiagnostic, starter_agent, starter_flow, starter_trigger, validate_safe_slug,
+};
 
 pub(crate) const TRIGGER_CONNECTORS: [&str; 4] = ["github", "gitlab", "http", "cron"];
 pub(crate) const TRIGGER_MODES: [TriggerMode; 3] = [
@@ -68,11 +70,21 @@ pub(crate) enum FieldTarget {
     AgentCliCommand,
     AgentCliArgs,
     AgentCliWorkdir,
+    AgentSecrets,
+    AgentSecretsSlot,
+    AgentSecretsEnv,
     AgentEgressAllow,
+    AgentConsults,
     AgentInputSchema,
     AgentOutputSchema,
     AgentPromptTemplate,
     FlowName,
+    FlowTriggers,
+    FlowConcurrency,
+    FlowFailFast,
+    FlowLimits,
+    FlowConsultations,
+    FlowSteps,
     StepId,
     StepKind,
     StepDependsOn,
@@ -82,6 +94,7 @@ pub(crate) enum FieldTarget {
     StepRetriesBackoff,
     StepAllowConsult,
     StepSecrets,
+    StepWorkspace,
     StepInputs,
     StepConnector,
     StepCapability,
@@ -90,6 +103,7 @@ pub(crate) enum FieldTarget {
     StepApproval,
     StepTarget,
     StepParams,
+    WorkspaceEnabled,
     WorkspaceSource,
     WorkspaceConnector,
     WorkspaceCredential,
@@ -102,14 +116,20 @@ pub(crate) enum FieldTarget {
     WorkspaceMode,
     WorkspaceDepth,
     WorkspaceSubmodules,
+    WorkspaceLfs,
     WorkspaceSparsePaths,
+    ConcurrencyEnabled,
     ConcurrencyGroup,
     ConcurrencyOnConflict,
+    LimitsEnabled,
     LimitsMaxDepth,
     LimitsMaxPerInv,
     LimitsMaxConcurrent,
     LimitsMaxPerFlow,
     AgentEnvMap,
+    MapPairKey,
+    MapPairValue,
+    NewFlowInitialAgent,
     FlowTriggerFilter(usize),
     FlowTriggerRef(usize),
     FlowTriggerAdd,
@@ -328,6 +348,12 @@ pub(crate) struct SecretSlotForm {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ValidationDetailModal {
+    pub diagnostic: ManifestDiagnostic,
+    pub scroll: u16,
+}
+
 /// Active modal dialog on the stack.
 #[derive(Debug, Clone)]
 pub(crate) enum Modal {
@@ -350,6 +376,7 @@ pub(crate) enum Modal {
     WorkspaceEditor(WorkspaceModal),
     ConcurrencyEditor(ConcurrencyModal),
     LimitsEditor(LimitsModal),
+    ValidationDetail(ValidationDetailModal),
     ConfirmDelete(ConfirmDeleteModal),
     ConfirmSaveWarnings { quit_after_save: bool },
     ConfirmQuitDirty,
@@ -571,15 +598,29 @@ pub(crate) fn handle_new_trigger_key(form: &mut NewTriggerForm, key: KeyEvent) -
         }
         KeyCode::Left if form.focus_idx == 1 => {
             form.connector_idx = wrap_prev(form.connector_idx, TRIGGER_CONNECTORS.len());
+            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+                form.mode_idx = 0;
+            }
         }
         KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 1 => {
             form.connector_idx = (form.connector_idx + 1) % TRIGGER_CONNECTORS.len();
+            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+                form.mode_idx = 0;
+            }
         }
         KeyCode::Left if form.focus_idx == 2 => {
-            form.mode_idx = wrap_prev(form.mode_idx, TRIGGER_MODES.len());
+            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+                form.mode_idx = 0;
+            } else {
+                form.mode_idx = wrap_prev(form.mode_idx, TRIGGER_MODES.len());
+            }
         }
         KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 2 => {
-            form.mode_idx = (form.mode_idx + 1) % TRIGGER_MODES.len();
+            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+                form.mode_idx = 0;
+            } else {
+                form.mode_idx = (form.mode_idx + 1) % TRIGGER_MODES.len();
+            }
         }
         _ if form.focus_idx == 0 => {
             let mut cursor = form.name.chars().count();
@@ -859,34 +900,40 @@ pub(crate) fn handle_multiline_key(modal: &mut MultilineModal, key: KeyEvent) ->
     ModalOutcome::None
 }
 
+pub(crate) fn validate_multiline_draft(
+    target: &FieldTarget,
+    kind: MultilineKind,
+    raw: &str,
+) -> Result<ModalOutcome, String> {
+    match kind {
+        MultilineKind::JsonSchema => {
+            let val = serde_json::from_str::<JsonValue>(raw)
+                .map_err(|err| format!("invalid JSON: {err}"))?;
+            validate_json_schema(&val)
+                .map_err(|err| format!("invalid JSON Schema Draft 2020-12: {err}"))?;
+            Ok(ModalOutcome::CommitJson {
+                target: target.clone(),
+                value: val,
+            })
+        }
+        MultilineKind::MiniJinja => {
+            validate_prompt_template(raw)
+                .map_err(|err| format!("invalid MiniJinja template: {err}"))?;
+            Ok(ModalOutcome::CommitText {
+                target: target.clone(),
+                value: raw.to_owned(),
+            })
+        }
+    }
+}
+
 fn submit_multiline(modal: &mut MultilineModal) -> ModalOutcome {
     let full = modal.lines.join("\n");
-    match modal.kind {
-        MultilineKind::JsonSchema => match serde_json::from_str::<JsonValue>(&full) {
-            Ok(val) => {
-                if let Err(err) = validate_json_schema(&val) {
-                    modal.error = Some(format!("invalid JSON Schema Draft 2020-12: {err}"));
-                    return ModalOutcome::None;
-                }
-                ModalOutcome::CommitJson {
-                    target: modal.target.clone(),
-                    value: val,
-                }
-            }
-            Err(err) => {
-                modal.error = Some(format!("invalid JSON: {err}"));
-                ModalOutcome::None
-            }
-        },
-        MultilineKind::MiniJinja => {
-            if let Err(err) = validate_prompt_template(&full) {
-                modal.error = Some(format!("invalid MiniJinja template: {err}"));
-                return ModalOutcome::None;
-            }
-            ModalOutcome::CommitText {
-                target: modal.target.clone(),
-                value: full,
-            }
+    match validate_multiline_draft(&modal.target, modal.kind, &full) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            modal.error = Some(err);
+            ModalOutcome::None
         }
     }
 }

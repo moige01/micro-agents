@@ -11,14 +11,20 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::cli::manifest::{DiagnosticSeverity, ManifestSlot};
+use crate::cli::manifest_tui::meta::{
+    agent_field_applicability, concurrency_row_target, format_compact_hint,
+    format_compact_hint_with_allowed, limits_row_target, lookup_field_meta, new_agent_focus_target,
+    new_flow_focus_target, new_trigger_focus_target, secret_slot_focus_target, step_row_target,
+    trigger_field_applicability, workspace_field_applicability, workspace_row_target,
+};
 use crate::cli::manifest_tui::modals::{
     AgentConsultsModal, CLI_PROFILES, ChoicePickerModal, ConcurrencyModal, ConfirmDeleteModal,
-    FlowConsultationsModal, FlowStepsModal, FlowTriggersModal, LimitsModal, MapPairForm, Modal,
-    MultiPickerModal, MultilineKind, MultilineModal, NewAgentForm, NewFlowForm, NewTriggerForm,
-    OUTPUT_MODES, SecretSlotForm, SecretSlotsModal, StepEditorModal, StringMapModal,
-    TRIGGER_CONNECTORS, TRIGGER_MODES, TextEditModal, WorkspaceModal, approval_str, backoff_str,
-    cli_profile_str, conflict_str, inherit_workspace_str, output_mode_str, step_kind_str,
-    trigger_mode_str,
+    FieldTarget, FlowConsultationsModal, FlowStepsModal, FlowTriggersModal, LimitsModal,
+    MapPairForm, Modal, MultiPickerModal, MultilineKind, MultilineModal, NewAgentForm, NewFlowForm,
+    NewTriggerForm, OUTPUT_MODES, SecretSlotForm, SecretSlotsModal, StepEditorModal,
+    StringMapModal, TRIGGER_CONNECTORS, TRIGGER_MODES, TextEditModal, ValidationDetailModal,
+    WorkspaceModal, approval_str, backoff_str, cli_profile_str, conflict_str,
+    inherit_workspace_str, output_mode_str, step_kind_str, trigger_mode_str,
 };
 use crate::cli::manifest_tui::{ManifestKind, ManifestTuiApp, Pane};
 
@@ -296,7 +302,7 @@ fn render_editor_pane(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Rec
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(pane_border_style(focused))
-                .title(" Editor (Enter: edit | Space: cycle) "),
+                .title(" Editor (Enter: edit | e: $EDITOR | Space) "),
         )
         .highlight_style(highlight_style(focused));
     let mut state = ListState::default().with_selected(Some(app.selected_editor_row));
@@ -315,44 +321,141 @@ fn render_right_column(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Re
 
 fn render_inspector(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Rect) {
     let mut lines = Vec::new();
+    let title = if app.focus == Pane::Editor && render_editor_field_inspector(app, &mut lines) {
+        " Field Inspector "
+    } else {
+        render_manifest_summary_inspector(app, &mut lines);
+        " Inspector & Runtime "
+    };
+
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(widget, area);
+}
+
+fn render_editor_field_inspector(app: &ManifestTuiApp<'_>, lines: &mut Vec<Line<'_>>) -> bool {
+    let rows = app.current_editor_rows();
+    let Some(row) = rows.get(app.selected_editor_row) else {
+        return false;
+    };
+    let Some(target) = row.action.field_target() else {
+        lines.push(Line::from(Span::styled(
+            row.display.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from("Press Enter to execute this manifest action."));
+        return true;
+    };
+    let meta = lookup_field_meta(&target);
+
+    lines.push(Line::from(vec![
+        Span::styled("Field: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::raw(meta.name),
+    ]));
+    lines.push(Line::from(format!("Type: {}", meta.value_kind)));
+    lines.push(Line::from(format!(
+        "Default: {}",
+        meta.default_value.unwrap_or("(none)")
+    )));
+    let allowed_values: Vec<&str> = if app.active_kind == ManifestKind::Trigger
+        && target == FieldTarget::TriggerMode
+        && matches!(
+            app.session.triggers.get(app.selected_trigger),
+            Some(ManifestSlot::Valid(v)) if v.manifest.connector == "http"
+        ) {
+        vec!["push"]
+    } else {
+        meta.allowed_values.to_vec()
+    };
+    if !allowed_values.is_empty() {
+        lines.push(Line::from(format!(
+            "Allowed: {}",
+            allowed_values.join(" | ")
+        )));
+    }
+    if let Some(applicability) = current_editor_applicability(app, &target) {
+        let style = if applicability.applicable {
+            Style::default().fg(Color::Cyan)
+        } else {
+            Style::default().fg(Color::Yellow)
+        };
+        lines.push(Line::from(Span::styled(applicability.note, style)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(meta.description));
+
+    if matches!(
+        target,
+        FieldTarget::TriggerWebhookCred | FieldTarget::TriggerPollCred | FieldTarget::AgentImage
+    ) {
+        lines.push(Line::from(""));
+        append_runtime_probe_lines(app, lines);
+    }
+    true
+}
+
+fn current_editor_applicability(
+    app: &ManifestTuiApp<'_>,
+    target: &FieldTarget,
+) -> Option<super::meta::FieldApplicability> {
     match app.active_kind {
         ManifestKind::Trigger => match app.session.triggers.get(app.selected_trigger) {
-            Some(ManifestSlot::Valid(v)) => render_trigger_summary(&v.manifest, &mut lines),
+            Some(ManifestSlot::Valid(v)) => trigger_field_applicability(&v.manifest, target),
+            _ => None,
+        },
+        ManifestKind::Agent => match app.session.agents.get(app.selected_agent) {
+            Some(ManifestSlot::Valid(v)) => agent_field_applicability(&v.manifest, target),
+            _ => None,
+        },
+        ManifestKind::Flow => None,
+    }
+}
+
+fn render_manifest_summary_inspector(app: &ManifestTuiApp<'_>, lines: &mut Vec<Line<'_>>) {
+    match app.active_kind {
+        ManifestKind::Trigger => match app.session.triggers.get(app.selected_trigger) {
+            Some(ManifestSlot::Valid(v)) => render_trigger_summary(&v.manifest, lines),
             Some(ManifestSlot::Broken(b)) => {
                 lines.push(Line::from(Span::styled(
                     format!("Broken file: {}", b.source_path.display()),
                     Style::default().fg(Color::Red),
                 )));
-                lines.push(Line::from(b.error.as_str()));
+                lines.push(Line::from(b.error.clone()));
                 lines.push(Line::from("Actions: [r] Reload from disk | [d] Delete"));
             }
             None => lines.push(Line::from("Select or create a Trigger.")),
         },
         ManifestKind::Agent => match app.session.agents.get(app.selected_agent) {
-            Some(ManifestSlot::Valid(v)) => render_agent_summary(&v.manifest, &mut lines),
+            Some(ManifestSlot::Valid(v)) => render_agent_summary(&v.manifest, lines),
             Some(ManifestSlot::Broken(b)) => {
                 lines.push(Line::from(Span::styled(
                     format!("Broken file: {}", b.source_path.display()),
                     Style::default().fg(Color::Red),
                 )));
-                lines.push(Line::from(b.error.as_str()));
+                lines.push(Line::from(b.error.clone()));
             }
             None => lines.push(Line::from("Select or create a Micro Agent.")),
         },
         ManifestKind::Flow => match app.session.flows.get(app.selected_flow) {
-            Some(ManifestSlot::Valid(v)) => render_flow_summary(&v.manifest, &mut lines),
+            Some(ManifestSlot::Valid(v)) => render_flow_summary(&v.manifest, lines),
             Some(ManifestSlot::Broken(b)) => {
                 lines.push(Line::from(Span::styled(
                     format!("Broken file: {}", b.source_path.display()),
                     Style::default().fg(Color::Red),
                 )));
-                lines.push(Line::from(b.error.as_str()));
+                lines.push(Line::from(b.error.clone()));
             }
             None => lines.push(Line::from("Select or create a Flow.")),
         },
     }
 
     lines.push(Line::from(""));
+    append_runtime_probe_lines(app, lines);
+}
+
+fn append_runtime_probe_lines(app: &ManifestTuiApp<'_>, lines: &mut Vec<Line<'_>>) {
     let creds = if app.probe.credential_profiles.is_empty() {
         "(none)".to_owned()
     } else {
@@ -364,13 +467,6 @@ fn render_inspector(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Rect)
         app.probe.image_digests.len(),
         app.probe.runtime_dir.join("images").display()
     )));
-
-    let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Inspector & Runtime "),
-    );
-    frame.render_widget(widget, area);
 }
 
 fn render_trigger_summary(t: &TriggerManifest, lines: &mut Vec<Line<'_>>) {
@@ -472,7 +568,7 @@ fn render_validation(app: &ManifestTuiApp<'_>, frame: &mut Frame<'_>, area: Rect
                 .borders(Borders::ALL)
                 .border_style(pane_border_style(focused))
                 .title(format!(
-                    " Warnings & Errors (E:{} W:{}) ",
+                    " Warnings & Errors (E:{} W:{} | Enter: detail) ",
                     app.validation.errors.len(),
                     app.validation.warnings.len()
                 )),
@@ -515,6 +611,7 @@ fn render_modal(app: &ManifestTuiApp<'_>, modal: &Modal, frame: &mut Frame<'_>) 
         Modal::WorkspaceEditor(m) => render_workspace_modal(m, frame),
         Modal::ConcurrencyEditor(m) => render_concurrency_modal(m, frame),
         Modal::LimitsEditor(m) => render_limits_modal(m, frame),
+        Modal::ValidationDetail(d) => render_validation_detail_modal(d, frame),
         Modal::ConfirmDelete(m) => render_confirm_delete_modal(m, frame),
         Modal::ConfirmSaveWarnings { quit_after_save } => {
             render_confirm_save_warnings_modal(app, *quit_after_save, frame);
@@ -527,18 +624,19 @@ fn render_new_trigger_modal(form: &NewTriggerForm, frame: &mut Frame<'_>) {
     let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
+    let connector = TRIGGER_CONNECTORS[form.connector_idx];
+    let mode_label = if connector == "cron" {
+        format!(
+            "{} [ignored by cron]",
+            trigger_mode_str(TRIGGER_MODES[form.mode_idx])
+        )
+    } else {
+        trigger_mode_str(TRIGGER_MODES[form.mode_idx]).to_owned()
+    };
     let mut lines = vec![
         Line::from(format!("{}name:      {}", mark(0), form.name)),
-        Line::from(format!(
-            "{}connector: < {} >",
-            mark(1),
-            TRIGGER_CONNECTORS[form.connector_idx]
-        )),
-        Line::from(format!(
-            "{}mode:      < {} >",
-            mark(2),
-            trigger_mode_str(TRIGGER_MODES[form.mode_idx])
-        )),
+        Line::from(format!("{}connector: < {} >", mark(1), connector)),
+        Line::from(format!("{}mode:      < {} >", mark(2), mode_label)),
         Line::from(""),
         Line::from(format!(
             "{}[Create Trigger] (Ctrl+S | Esc: cancel)",
@@ -546,6 +644,24 @@ fn render_new_trigger_modal(form: &NewTriggerForm, frame: &mut Frame<'_>) {
         )),
     ];
     push_modal_error(&mut lines, form.error.as_deref());
+    let hint = new_trigger_focus_target(form.focus_idx).map_or_else(
+        || "Create the new Trigger manifest in the current session.".to_owned(),
+        |t| {
+            let (allowed_override, extra): (Option<&[&str]>, Option<&str>) = match (&t, connector) {
+                (FieldTarget::TriggerMode, "http") => (
+                    Some(&["push"]),
+                    Some("`http` triggers only support `push` webhooks."),
+                ),
+                (FieldTarget::TriggerMode, "cron") => (
+                    None,
+                    Some("Ignored at runtime by `cron` (leave as `push`)."),
+                ),
+                _ => (None, None),
+            };
+            format_compact_hint_with_allowed(&t, allowed_override, extra)
+        },
+    );
+    push_hint_line(&mut lines, &hint);
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
@@ -583,6 +699,11 @@ fn render_new_agent_modal(form: &NewAgentForm, frame: &mut Frame<'_>) {
         )),
     ];
     push_modal_error(&mut lines, form.error.as_deref());
+    let hint = new_agent_focus_target(form.focus_idx).map_or_else(
+        || "Create the new Micro Agent manifest in the current session.".to_owned(),
+        |t| format_compact_hint(&t, None),
+    );
+    push_hint_line(&mut lines, &hint);
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
@@ -611,6 +732,11 @@ fn render_new_flow_modal(form: &NewFlowForm, frame: &mut Frame<'_>) {
         Line::from(format!("{}[Create Flow] (Ctrl+S | Esc: cancel)", mark(3))),
     ];
     push_modal_error(&mut lines, form.error.as_deref());
+    let hint = new_flow_focus_target(form.focus_idx).map_or_else(
+        || "Create the new Flow manifest in the current session.".to_owned(),
+        |t| format_compact_hint(&t, None),
+    );
+    push_hint_line(&mut lines, &hint);
     let widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(Block::default().borders(Borders::ALL).title(" New Flow "));
@@ -618,7 +744,7 @@ fn render_new_flow_modal(form: &NewFlowForm, frame: &mut Frame<'_>) {
 }
 
 fn render_text_edit_modal(modal: &TextEditModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mut lines = vec![
         Line::from(format!("Value: {}_", modal.buffer)),
@@ -626,6 +752,10 @@ fn render_text_edit_modal(modal: &TextEditModal, frame: &mut Frame<'_>) {
         Line::from("Enter / Ctrl+S: apply | Esc: cancel"),
     ];
     push_modal_error(&mut lines, modal.error.as_deref());
+    let hint = format_compact_hint(&modal.target, None);
+    if !hint.is_empty() {
+        push_hint_line(&mut lines, &hint);
+    }
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
@@ -643,7 +773,7 @@ fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
     };
     let mut lines = vec![Line::from(Span::styled(
         format!(
-            "{kind_hint} | Line {}:{} | Ctrl+S: save | Esc: cancel",
+            "{kind_hint} | Line {}:{} | Ctrl+S: save | Ctrl+E: $EDITOR | Esc: cancel",
             modal.row + 1,
             modal.col + 1
         ),
@@ -660,6 +790,10 @@ fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
         lines.push(Line::from(format!("{prefix}{:3} | {line}", idx + 1)));
     }
     push_modal_error(&mut lines, modal.error.as_deref());
+    let hint = format_compact_hint(&modal.target, None);
+    if !hint.is_empty() {
+        push_hint_line(&mut lines, &hint);
+    }
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
@@ -669,7 +803,7 @@ fn render_multiline_modal(modal: &MultilineModal, frame: &mut Frame<'_>) {
 }
 
 fn render_choice_picker_modal(modal: &ChoicePickerModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_COMPACT.0, MODAL_FORM.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mut items: Vec<ListItem<'_>> = modal
         .choices
@@ -682,19 +816,23 @@ fn render_choice_picker_modal(modal: &ChoicePickerModal, frame: &mut Frame<'_>) 
     if modal.allow_custom {
         items.push(ListItem::new("[Enter custom value...]"));
     }
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {} (Enter: select | Esc: cancel) ", modal.title)),
-        )
-        .highlight_style(highlight_style(true));
-    let mut state = ListState::default().with_selected(Some(modal.selected));
-    frame.render_stateful_widget(list, area, &mut state);
+    let allowed_override: Option<Vec<&str>> = (!modal.choices.is_empty()
+        && modal.target == FieldTarget::TriggerMode
+        && modal.choices.len() == 1)
+        .then(|| modal.choices.iter().map(String::as_str).collect());
+    let hint = format_compact_hint_with_allowed(&modal.target, allowed_override.as_deref(), None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        &format!(" {} (Enter: select | Esc: cancel) ", modal.title),
+        items,
+        Some(modal.selected),
+        &hint,
+    );
 }
 
 fn render_multi_picker_modal(modal: &MultiPickerModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_COMPACT.0, MODAL_FORM.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let items: Vec<ListItem<'_>> = if modal.options.is_empty() {
         vec![ListItem::new("(no options available)")]
@@ -712,15 +850,19 @@ fn render_multi_picker_modal(modal: &MultiPickerModal, frame: &mut Frame<'_>) {
             })
             .collect()
     };
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(
+    let selected = (!modal.options.is_empty()).then_some(modal.selected);
+    let hint = format_compact_hint(&modal.target, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        &format!(
             " {} (Space: toggle | Enter: apply | Esc: cancel) ",
             modal.title
-        )))
-        .highlight_style(highlight_style(true));
-    let selected = (!modal.options.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+        ),
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_string_map_modal(modal: &StringMapModal, frame: &mut Frame<'_>) {
@@ -735,19 +877,23 @@ fn render_string_map_modal(modal: &StringMapModal, frame: &mut Frame<'_>) {
             .map(|(k, v)| ListItem::new(format!("{k} = {v}")))
             .collect()
     };
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(
+    let selected = (!modal.entries.is_empty()).then_some(modal.selected);
+    let hint = format_compact_hint(&modal.target, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        &format!(
             " {} (a: add | e/Enter: edit | d: delete | Esc: done) ",
             modal.title
-        )))
-        .highlight_style(highlight_style(true));
-    let selected = (!modal.entries.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+        ),
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_map_pair_modal(form: &MapPairForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -760,6 +906,12 @@ fn render_map_pair_modal(form: &MapPairForm, frame: &mut Frame<'_>) {
         )),
     ];
     push_modal_error(&mut lines, form.error.as_deref());
+    let hint = match form.focus_idx {
+        0 => format_compact_hint(&FieldTarget::MapPairKey, None),
+        1 => format_compact_hint(&FieldTarget::MapPairValue, None),
+        _ => "Apply this key/value entry to the map.".to_owned(),
+    };
+    push_hint_line(&mut lines, &hint);
     let widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .block(Block::default().borders(Borders::ALL).title(" Map Entry "));
@@ -778,20 +930,20 @@ fn render_secret_slots_modal(modal: &SecretSlotsModal, frame: &mut Frame<'_>) {
             .map(|(slot, binding)| ListItem::new(format!("{slot} -> env: {}", binding.env)))
             .collect()
     };
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Agent Secret Slots (a: add | e/Enter: edit | d: delete | Esc: done) "),
-        )
-        .highlight_style(highlight_style(true));
     let selected = (!modal.entries.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = format_compact_hint(&FieldTarget::AgentSecrets, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Agent Secret Slots (a: add | e/Enter: edit | d: delete | Esc: done) ",
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_secret_slot_form_modal(form: &SecretSlotForm, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_COMPACT.0, MODAL_COMPACT.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mark = |i: usize| if form.focus_idx == i { "> " } else { "  " };
     let mut lines = vec![
@@ -801,6 +953,11 @@ fn render_secret_slot_form_modal(form: &SecretSlotForm, frame: &mut Frame<'_>) {
         Line::from(format!("{}[Apply Slot] (Ctrl+S | Esc: cancel)", mark(2))),
     ];
     push_modal_error(&mut lines, form.error.as_deref());
+    let hint = secret_slot_focus_target(form.focus_idx).map_or_else(
+        || "Apply this secret slot declaration to the Micro Agent.".to_owned(),
+        |t| format_compact_hint(&t, None),
+    );
+    push_hint_line(&mut lines, &hint);
     let widget = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
@@ -821,15 +978,16 @@ fn render_agent_consults_modal(modal: &AgentConsultsModal, frame: &mut Frame<'_>
             .map(|c| ListItem::new(format!("{} (modes: [{}])", c.agent, c.modes.join(", "))))
             .collect()
     };
-    let list =
-        List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(
-                " Agent consults (a: add | Enter: pick agent | m: modes | d: del | Esc: done) ",
-            ))
-            .highlight_style(highlight_style(true));
     let selected = (!modal.items.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = format_compact_hint(&FieldTarget::AgentConsults, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Agent consults (a: add | Enter: pick agent | m: modes | d: del | Esc: done) ",
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_flow_triggers_modal(modal: &FlowTriggersModal, frame: &mut Frame<'_>) {
@@ -847,14 +1005,16 @@ fn render_flow_triggers_modal(modal: &FlowTriggersModal, frame: &mut Frame<'_>) 
             })
             .collect()
     };
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(
-            " Flow Triggers (a: add | Enter: pick trigger | f: filter | d: del | Esc: done) ",
-        ))
-        .highlight_style(highlight_style(true));
     let selected = (!modal.items.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = format_compact_hint(&FieldTarget::FlowTriggers, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Flow Triggers (a: add | Enter: pick trigger | f: filter | d: del | Esc: done) ",
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_flow_consultations_modal(modal: &FlowConsultationsModal, frame: &mut Frame<'_>) {
@@ -879,16 +1039,16 @@ fn render_flow_consultations_modal(modal: &FlowConsultationsModal, frame: &mut F
             })
             .collect()
     };
-    let list = List::new(items)
-        .block(
-            Block::default().borders(Borders::ALL).title(
-                " Flow Consultations (a: add | n: rename | Enter: agent | m: modes | w: ws | t: timeout | r: retries | c: secrets | e: egress | d: del | Esc: done) ",
-            ),
-        )
-        .highlight_style(highlight_style(true));
     let selected = (!modal.entries.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = format_compact_hint(&FieldTarget::FlowConsultations, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Flow Consultations (a: add | n: rename | Enter: agent | m: modes | w: ws | t: timeout | r: retries | c: secrets | e: egress | d: del | Esc: done) ",
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_flow_steps_modal(modal: &FlowStepsModal, frame: &mut Frame<'_>) {
@@ -921,16 +1081,16 @@ fn render_flow_steps_modal(modal: &FlowStepsModal, frame: &mut Frame<'_>) {
             })
             .collect()
     };
-    let list = List::new(items)
-        .block(
-            Block::default().borders(Borders::ALL).title(
-                " Flow Steps (a: +invocation | A: +action | Enter: edit | [/]: reorder | d: del | Esc: done) ",
-            ),
-        )
-        .highlight_style(highlight_style(true));
     let selected = (!modal.steps.is_empty()).then_some(modal.selected);
-    let mut state = ListState::default().with_selected(selected);
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = format_compact_hint(&FieldTarget::FlowSteps, None);
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Flow Steps (a: +invocation | A: +action | Enter: edit | [/]: reorder | d: del | Esc: done) ",
+        items,
+        selected,
+        &hint,
+    );
 }
 
 fn render_step_editor_modal(modal: &StepEditorModal, frame: &mut Frame<'_>) {
@@ -999,15 +1159,19 @@ fn render_step_editor_modal(modal: &StepEditorModal, frame: &mut Frame<'_>) {
         }
     }
     let items: Vec<ListItem<'_>> = rows.into_iter().map(ListItem::new).collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" Edit Step '{}' (Enter: edit | Esc: back) ", s.id)),
-        )
-        .highlight_style(highlight_style(true));
-    let mut state = ListState::default().with_selected(Some(modal.selected_row));
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = step_row_target(s.kind, modal.selected_row).map_or_else(String::new, |t| {
+        let extra = (t == FieldTarget::StepRetriesBackoff && s.retries.is_none())
+            .then_some("Setting backoff initializes `retries.max = 1`.");
+        format_compact_hint(&t, extra)
+    });
+    render_list_modal_with_hint(
+        frame,
+        area,
+        &format!(" Edit Step '{}' (Enter: edit | Esc: back) ", s.id),
+        items,
+        Some(modal.selected_row),
+        &hint,
+    );
 }
 
 fn render_workspace_modal(modal: &WorkspaceModal, frame: &mut Frame<'_>) {
@@ -1069,19 +1233,22 @@ fn render_workspace_modal(modal: &WorkspaceModal, frame: &mut Frame<'_>) {
         rows.push(format!("sparse_paths: [{}]", ws.sparse_paths.join(", ")));
     }
     let items: Vec<ListItem<'_>> = rows.into_iter().map(ListItem::new).collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Step Workspace (Enter: edit/toggle | Esc: back) "),
-        )
-        .highlight_style(highlight_style(true));
-    let mut state = ListState::default().with_selected(Some(modal.selected_row));
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = workspace_row_target(modal.selected_row).map_or_else(String::new, |t| {
+        let app_note = workspace_field_applicability(modal.workspace.as_ref(), &t).map(|a| a.note);
+        format_compact_hint(&t, app_note.as_deref())
+    });
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Step Workspace (Enter: edit/toggle | Esc: back) ",
+        items,
+        Some(modal.selected_row),
+        &hint,
+    );
 }
 
 fn render_concurrency_modal(modal: &ConcurrencyModal, frame: &mut Frame<'_>) {
-    let area = centered_rect(MODAL_FORM.0, MODAL_COMPACT.1, frame.area());
+    let area = centered_rect(MODAL_FORM.0, MODAL_FORM.1, frame.area());
     frame.render_widget(Clear, area);
     let mut rows = vec![format!(
         "enabled: {}",
@@ -1096,15 +1263,16 @@ fn render_concurrency_modal(modal: &ConcurrencyModal, frame: &mut Frame<'_>) {
         rows.push(format!("on_conflict: {}", conflict_str(cfg.on_conflict)));
     }
     let items: Vec<ListItem<'_>> = rows.into_iter().map(ListItem::new).collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Flow Concurrency (Enter: edit/toggle | Esc: back) "),
-        )
-        .highlight_style(highlight_style(true));
-    let mut state = ListState::default().with_selected(Some(modal.selected_row));
-    frame.render_stateful_widget(list, area, &mut state);
+    let hint = concurrency_row_target(modal.selected_row)
+        .map_or_else(String::new, |t| format_compact_hint(&t, None));
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Flow Concurrency (Enter: edit/toggle | Esc: back) ",
+        items,
+        Some(modal.selected_row),
+        &hint,
+    );
 }
 
 fn render_limits_modal(modal: &LimitsModal, frame: &mut Frame<'_>) {
@@ -1128,15 +1296,64 @@ fn render_limits_modal(modal: &LimitsModal, frame: &mut Frame<'_>) {
         rows.push(format!("max_per_flow_run: {}", lim.max_per_flow_run));
     }
     let items: Vec<ListItem<'_>> = rows.into_iter().map(ListItem::new).collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Consultation Limits (Enter: edit/toggle | Esc: back) "),
+    let hint = limits_row_target(modal.selected_row)
+        .map_or_else(String::new, |t| format_compact_hint(&t, None));
+    render_list_modal_with_hint(
+        frame,
+        area,
+        " Consultation Limits (Enter: edit/toggle | Esc: back) ",
+        items,
+        Some(modal.selected_row),
+        &hint,
+    );
+}
+
+fn render_validation_detail_modal(modal: &ValidationDetailModal, frame: &mut Frame<'_>) {
+    let area = centered_rect(MODAL_WIDE.0, MODAL_LIST.1, frame.area());
+    frame.render_widget(Clear, area);
+    let diag = &modal.diagnostic;
+    let (severity_label, severity_color) = match diag.severity {
+        DiagnosticSeverity::Error => ("ERROR", Color::Red),
+        DiagnosticSeverity::Warning => ("WARNING", Color::Yellow),
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled("Severity: ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                severity_label,
+                Style::default()
+                    .fg(severity_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Code:     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(diag.code.as_str()),
+        ]),
+        Line::from(vec![
+            Span::styled("Path:     ", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(diag.path.as_str()),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Message:",
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(diag.message.as_str()),
+    ];
+    let title = if modal.scroll > 0 {
+        format!(
+            " Validation Diagnostic (line +{} | j/k: scroll | Esc/Enter: close) ",
+            modal.scroll
         )
-        .highlight_style(highlight_style(true));
-    let mut state = ListState::default().with_selected(Some(modal.selected_row));
-    frame.render_stateful_widget(list, area, &mut state);
+    } else {
+        " Validation Diagnostic (j/k: scroll | Esc/Enter: close) ".to_owned()
+    };
+    let widget = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .scroll((modal.scroll, 0))
+        .block(Block::default().borders(Borders::ALL).title(title));
+    frame.render_widget(widget, area);
 }
 
 fn render_confirm_delete_modal(modal: &ConfirmDeleteModal, frame: &mut Frame<'_>) {
@@ -1223,6 +1440,43 @@ fn push_modal_error(lines: &mut Vec<Line<'_>>, err: Option<&str>) {
             Style::default().fg(Color::Red),
         )));
     }
+}
+
+fn push_hint_line(lines: &mut Vec<Line<'_>>, hint: &str) {
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("Hint: {hint}"),
+        Style::default().fg(Color::Cyan),
+    )));
+}
+
+fn render_list_modal_with_hint(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    title: &str,
+    items: Vec<ListItem<'_>>,
+    selected: Option<usize>,
+    hint: &str,
+) {
+    let block = Block::default().borders(Borders::ALL).title(title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(inner);
+
+    let list = List::new(items).highlight_style(highlight_style(true));
+    let mut state = ListState::default().with_selected(selected);
+    frame.render_stateful_widget(list, chunks[0], &mut state);
+
+    let hint_widget = Paragraph::new(Line::from(Span::styled(
+        format!("Hint: {hint}"),
+        Style::default().fg(Color::Cyan),
+    )))
+    .wrap(Wrap { trim: false });
+    frame.render_widget(hint_widget, chunks[1]);
 }
 
 fn pane_border_style(focused: bool) -> Style {

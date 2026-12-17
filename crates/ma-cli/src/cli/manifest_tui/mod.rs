@@ -1,11 +1,13 @@
 //! Interactive `ratatui` terminal UI for `micro-agents manifest`.
 
+mod meta;
 mod modals;
 mod render;
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Formatter};
-use std::io;
+use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -32,13 +34,14 @@ use modals::{
     DeleteKind, FieldTarget, FlowConsultationsModal, FlowStepsModal, FlowTriggersModal,
     LimitsModal, Modal, ModalOutcome, MultilineKind, MultilineModal, NewAgentForm, NewFlowForm,
     NewTriggerForm, OUTPUT_MODES, SecretSlotsModal, StringMapModal, TRIGGER_CONNECTORS,
-    TRIGGER_MODES, TextRule, apply_outcome_to_parent, cli_profile_str, handle_agent_consults_key,
-    handle_choice_picker_key, handle_concurrency_key, handle_flow_consultations_key,
-    handle_flow_steps_key, handle_flow_triggers_key, handle_limits_key, handle_map_pair_key,
-    handle_multi_picker_key, handle_multiline_key, handle_new_agent_key, handle_new_flow_key,
-    handle_new_trigger_key, handle_secret_slot_form_key, handle_secret_slots_key,
-    handle_step_editor_key, handle_string_map_key, handle_text_edit_key, handle_workspace_key,
-    output_mode_str, parse_comma_list, push_text_edit, shift_idx, trigger_mode_str,
+    TRIGGER_MODES, TextRule, ValidationDetailModal, apply_outcome_to_parent, cli_profile_str,
+    handle_agent_consults_key, handle_choice_picker_key, handle_concurrency_key,
+    handle_flow_consultations_key, handle_flow_steps_key, handle_flow_triggers_key,
+    handle_limits_key, handle_map_pair_key, handle_multi_picker_key, handle_multiline_key,
+    handle_new_agent_key, handle_new_flow_key, handle_new_trigger_key, handle_secret_slot_form_key,
+    handle_secret_slots_key, handle_step_editor_key, handle_string_map_key, handle_text_edit_key,
+    handle_workspace_key, output_mode_str, parse_comma_list, push_text_edit, shift_idx,
+    trigger_mode_str, validate_multiline_draft,
 };
 
 /// Terminal input poll interval; short enough for responsive keys without idle CPU spin.
@@ -91,6 +94,26 @@ pub(crate) enum EditorAction {
     OpenFlowSteps,
 }
 
+impl EditorAction {
+    pub(crate) fn field_target(&self) -> Option<FieldTarget> {
+        match self {
+            Self::EditText(target, ..)
+            | Self::EditMultiline(target, ..)
+            | Self::PickChoice { target, .. } => Some(target.clone()),
+            Self::OpenAgentSecrets => Some(FieldTarget::AgentSecrets),
+            Self::OpenAgentEnv => Some(FieldTarget::AgentEnvMap),
+            Self::OpenAgentConsults => Some(FieldTarget::AgentConsults),
+            Self::OpenFlowTriggers => Some(FieldTarget::FlowTriggers),
+            Self::OpenFlowConcurrency => Some(FieldTarget::FlowConcurrency),
+            Self::ToggleFlowFailFast => Some(FieldTarget::FlowFailFast),
+            Self::OpenFlowLimits => Some(FieldTarget::FlowLimits),
+            Self::OpenFlowConsultations => Some(FieldTarget::FlowConsultations),
+            Self::OpenFlowSteps => Some(FieldTarget::FlowSteps),
+            Self::ReloadBroken | Self::DeleteBroken | Self::DeleteSelected => None,
+        }
+    }
+}
+
 /// Interactive `ratatui` state machine for authoring, validating, and saving Manifest Bundles.
 pub struct ManifestTuiApp<'a> {
     pub(crate) session: SessionBundle,
@@ -107,7 +130,7 @@ pub struct ManifestTuiApp<'a> {
     pub(crate) modal_stack: Vec<Modal>,
     pub(crate) status_message: String,
     pub(crate) saved_any: bool,
-    _env: &'a dyn ManifestEnvironment,
+    env: &'a dyn ManifestEnvironment,
 }
 
 impl Debug for ManifestTuiApp<'_> {
@@ -166,6 +189,80 @@ pub fn run_interactive_tui(
     }
 }
 
+trait TerminalSuspend {
+    fn suspend(&mut self) -> Result<(), String>;
+    fn restore(&mut self) -> Result<(), String>;
+}
+
+struct NoopTerminalSuspend;
+
+impl TerminalSuspend for NoopTerminalSuspend {
+    fn suspend(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct CrosstermTerminalSuspend<'t, B: Backend> {
+    terminal: &'t mut Terminal<B>,
+}
+
+impl<B: Backend> TerminalSuspend for CrosstermTerminalSuspend<'_, B>
+where
+    B::Error: std::fmt::Display,
+{
+    fn suspend(&mut self) -> Result<(), String> {
+        disable_raw_mode().map_err(|err| format!("failed disabling raw mode: {err}"))?;
+        execute!(io::stdout(), LeaveAlternateScreen)
+            .map_err(|err| format!("failed leaving alternate screen: {err}"))?;
+        io::stdout()
+            .flush()
+            .map_err(|err| format!("failed flushing terminal: {err}"))?;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        execute!(io::stdout(), EnterAlternateScreen)
+            .map_err(|err| format!("failed entering alternate screen: {err}"))?;
+        enable_raw_mode().map_err(|err| format!("failed enabling raw mode: {err}"))?;
+        self.terminal
+            .clear()
+            .map_err(|err| format!("failed clearing terminal for redraw: {err}"))?;
+        Ok(())
+    }
+}
+
+struct SuspendGuard<'a> {
+    suspender: &'a mut dyn TerminalSuspend,
+    armed: bool,
+}
+
+impl<'a> SuspendGuard<'a> {
+    fn enter(suspender: &'a mut dyn TerminalSuspend) -> Result<Self, String> {
+        suspender.suspend()?;
+        Ok(Self {
+            suspender,
+            armed: true,
+        })
+    }
+
+    fn restore(mut self) -> Result<(), String> {
+        self.armed = false;
+        self.suspender.restore()
+    }
+}
+
+impl Drop for SuspendGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.suspender.restore();
+        }
+    }
+}
+
 fn run_event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut ManifestTuiApp<'_>,
@@ -182,9 +279,11 @@ where
             && let Event::Key(key_event) = event::read()
                 .map_err(|err| CliError::operational(format!("terminal read failed: {err}")))?
             && key_event.kind == KeyEventKind::Press
-            && app.handle_key(key_event) == TuiControlFlow::Quit
         {
-            return Ok(());
+            let mut suspender = CrosstermTerminalSuspend { terminal };
+            if app.handle_key_with_suspender(key_event, &mut suspender) == TuiControlFlow::Quit {
+                return Ok(());
+            }
         }
     }
 }
@@ -223,7 +322,7 @@ impl<'a> ManifestTuiApp<'a> {
             modal_stack: Vec::new(),
             status_message: "Ready".to_owned(),
             saved_any: false,
-            _env: env,
+            env,
         })
     }
 
@@ -252,12 +351,21 @@ impl<'a> ManifestTuiApp<'a> {
 
     /// Handles a single key press and returns whether the TUI should continue or exit.
     pub fn handle_key(&mut self, key: KeyEvent) -> TuiControlFlow {
+        let mut noop = NoopTerminalSuspend;
+        self.handle_key_with_suspender(key, &mut noop)
+    }
+
+    fn handle_key_with_suspender(
+        &mut self,
+        key: KeyEvent,
+        suspender: &mut dyn TerminalSuspend,
+    ) -> TuiControlFlow {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return TuiControlFlow::Quit;
         }
 
         if !self.modal_stack.is_empty() {
-            return self.handle_modal_key(key);
+            return self.handle_modal_key(key, suspender);
         }
 
         match key.code {
@@ -282,6 +390,7 @@ impl<'a> ManifestTuiApp<'a> {
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Enter => self.activate_focused(),
+            KeyCode::Char('e') => self.edit_focused_externally(suspender),
             KeyCode::Char(' ') => self.quick_cycle_editor_row(),
             KeyCode::Char('a') => self.open_create_for_active_kind(),
             KeyCode::Char('r') => self.reload_selected_broken(),
@@ -395,7 +504,137 @@ impl<'a> ManifestTuiApp<'a> {
                     self.execute_editor_action(row.action.clone());
                 }
             }
-            Pane::Validation => {}
+            Pane::Validation => self.open_validation_detail(),
+        }
+    }
+
+    fn open_validation_detail(&mut self) {
+        let diag = self
+            .validation
+            .errors
+            .iter()
+            .chain(self.validation.warnings.iter())
+            .nth(self.selected_validation)
+            .cloned();
+        if let Some(diagnostic) = diag {
+            self.modal_stack
+                .push(Modal::ValidationDetail(ValidationDetailModal {
+                    diagnostic,
+                    scroll: 0,
+                }));
+        }
+    }
+
+    fn edit_focused_externally(&mut self, suspender: &mut dyn TerminalSuspend) {
+        if self.focus != Pane::Editor {
+            return;
+        }
+        let rows = self.current_editor_rows();
+        let Some(row) = rows.get(self.selected_editor_row) else {
+            return;
+        };
+        let EditorAction::EditMultiline(target, title, kind, initial) = &row.action else {
+            return;
+        };
+        match self.run_external_editor_flow(target, *kind, initial, suspender) {
+            ExternalEditOutcome::NoChanges => {
+                "No changes".clone_into(&mut self.status_message);
+            }
+            ExternalEditOutcome::Committed(outcome, label) => {
+                self.apply_root_outcome(*outcome);
+                self.status_message = format!("Updated {label} via external editor");
+            }
+            ExternalEditOutcome::InvalidDraft { draft, error } => {
+                self.status_message = format!("External edit validation failed: {error}");
+                self.modal_stack.push(Modal::MultilineEdit(MultilineModal {
+                    target: target.clone(),
+                    title: title.clone(),
+                    kind: *kind,
+                    lines: lines_from_text(&draft),
+                    row: 0,
+                    col: 0,
+                    scroll: 0,
+                    error: Some(error),
+                }));
+            }
+            ExternalEditOutcome::Error(err) => {
+                self.status_message = err;
+            }
+        }
+    }
+
+    fn run_external_editor_flow(
+        &self,
+        target: &FieldTarget,
+        kind: MultilineKind,
+        initial: &str,
+        suspender: &mut dyn TerminalSuspend,
+    ) -> ExternalEditOutcome {
+        let env_vars = self.env.env_vars();
+        let (program, args) = match resolve_external_editor_cmd(&env_vars) {
+            Ok(cmd) => cmd,
+            Err(err) => return ExternalEditOutcome::Error(err),
+        };
+        let suffix = match kind {
+            MultilineKind::JsonSchema => ".json",
+            MultilineKind::MiniJinja => ".j2",
+        };
+        let mut temp_file = match tempfile::Builder::new()
+            .prefix("micro-agents-")
+            .suffix(suffix)
+            .tempfile()
+        {
+            Ok(f) => f,
+            Err(err) => {
+                return ExternalEditOutcome::Error(format!(
+                    "failed creating temporary file: {err}"
+                ));
+            }
+        };
+        if let Err(err) = temp_file
+            .write_all(initial.as_bytes())
+            .and_then(|()| temp_file.flush())
+        {
+            return ExternalEditOutcome::Error(format!("failed writing temporary file: {err}"));
+        }
+        let temp_path = temp_file.into_temp_path();
+
+        let guard = match SuspendGuard::enter(suspender) {
+            Ok(g) => g,
+            Err(err) => return ExternalEditOutcome::Error(err),
+        };
+        let run_res = self.env.run_external_editor(&program, &args, &temp_path);
+        let restore_res = guard.restore();
+        if let Err(err) = restore_res {
+            return ExternalEditOutcome::Error(err);
+        }
+        let exit_code = match run_res {
+            Ok(code) => code,
+            Err(err) => return ExternalEditOutcome::Error(err),
+        };
+        if exit_code != 0 {
+            return ExternalEditOutcome::Error(format!(
+                "external editor '{program}' exited with status {exit_code}; changes discarded"
+            ));
+        }
+
+        let edited = match fs::read_to_string(&temp_path) {
+            Ok(s) => s,
+            Err(err) => {
+                return ExternalEditOutcome::Error(format!(
+                    "failed reading temporary file after editor exit: {err}"
+                ));
+            }
+        };
+        if edited == initial {
+            return ExternalEditOutcome::NoChanges;
+        }
+        match validate_multiline_draft(target, kind, &edited) {
+            Ok(outcome) => ExternalEditOutcome::Committed(Box::new(outcome), meta_label(target)),
+            Err(error) => ExternalEditOutcome::InvalidDraft {
+                draft: edited,
+                error,
+            },
         }
     }
 
@@ -427,6 +666,9 @@ impl<'a> ManifestTuiApp<'a> {
                         .position(|c| *c == v.manifest.connector)
                         .map_or(0, |i| (i + 1) % TRIGGER_CONNECTORS.len());
                     TRIGGER_CONNECTORS[next].clone_into(&mut v.manifest.connector);
+                    if v.manifest.connector == "http" {
+                        v.manifest.mode = TriggerMode::Push;
+                    }
                     self.recompute_validation();
                 }
             }
@@ -437,11 +679,15 @@ impl<'a> ManifestTuiApp<'a> {
                 if let Some(ManifestSlot::Valid(v)) =
                     self.session.triggers.get_mut(self.selected_trigger)
                 {
-                    let next = TRIGGER_MODES
-                        .iter()
-                        .position(|m| *m == v.manifest.mode)
-                        .map_or(0, |i| (i + 1) % TRIGGER_MODES.len());
-                    v.manifest.mode = TRIGGER_MODES[next];
+                    if v.manifest.connector == "http" {
+                        v.manifest.mode = TriggerMode::Push;
+                    } else {
+                        let next = TRIGGER_MODES
+                            .iter()
+                            .position(|m| *m == v.manifest.mode)
+                            .map_or(0, |i| (i + 1) % TRIGGER_MODES.len());
+                        v.manifest.mode = TRIGGER_MODES[next];
+                    }
                     self.recompute_validation();
                 }
             }
@@ -876,18 +1122,70 @@ impl<'a> ManifestTuiApp<'a> {
         }
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent) -> TuiControlFlow {
+    fn handle_modal_key(
+        &mut self,
+        key: KeyEvent,
+        suspender: &mut dyn TerminalSuspend,
+    ) -> TuiControlFlow {
+        let Some(mut top) = self.modal_stack.pop() else {
+            return TuiControlFlow::Continue;
+        };
+
+        if let Modal::MultilineEdit(ref mut m) = top
+            && key.code == KeyCode::Char('e')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            if !self.handle_multiline_ctrl_e(m, suspender) {
+                self.modal_stack.push(top);
+            }
+            return TuiControlFlow::Continue;
+        }
+
+        let outcome = self.dispatch_modal_key(&mut top, key);
+        self.finish_modal_outcome(top, outcome)
+    }
+
+    fn handle_multiline_ctrl_e(
+        &mut self,
+        m: &mut MultilineModal,
+        suspender: &mut dyn TerminalSuspend,
+    ) -> bool {
+        let draft = m.lines.join("\n");
+        match self.run_external_editor_flow(&m.target, m.kind, &draft, suspender) {
+            ExternalEditOutcome::NoChanges => {
+                "No changes".clone_into(&mut self.status_message);
+                false
+            }
+            ExternalEditOutcome::Committed(outcome, label) => {
+                self.apply_root_outcome(*outcome);
+                self.status_message = format!("Updated {label} via external editor");
+                true
+            }
+            ExternalEditOutcome::InvalidDraft { draft: next, error } => {
+                m.lines = lines_from_text(&next);
+                m.row = 0;
+                m.col = 0;
+                m.scroll = 0;
+                m.error = Some(error.clone());
+                self.status_message = format!("External edit validation failed: {error}");
+                false
+            }
+            ExternalEditOutcome::Error(err) => {
+                m.error = Some(err.clone());
+                self.status_message = err;
+                false
+            }
+        }
+    }
+
+    fn dispatch_modal_key(&self, top: &mut Modal, key: KeyEvent) -> ModalOutcome {
         let trigger_choices = self.session.trigger_names();
         let agent_choices = self.agent_picker_choices();
         let cred_choices = self.probe.credential_profiles.clone();
         let flow_consult_names = self.flow_consultation_names();
         let agent_secret_slots = self.step_agent_secret_slots();
 
-        let Some(mut top) = self.modal_stack.pop() else {
-            return TuiControlFlow::Continue;
-        };
-
-        let outcome = match &mut top {
+        match top {
             Modal::NewTrigger(form) => handle_new_trigger_key(form, key),
             Modal::NewAgent(form) => handle_new_agent_key(form, key),
             Modal::NewFlow(form) => handle_new_flow_key(form, key),
@@ -911,6 +1209,7 @@ impl<'a> ManifestTuiApp<'a> {
             Modal::WorkspaceEditor(m) => handle_workspace_key(m, key, cred_choices),
             Modal::ConcurrencyEditor(m) => handle_concurrency_key(m, key),
             Modal::LimitsEditor(m) => handle_limits_key(m, key),
+            Modal::ValidationDetail(d) => handle_validation_detail_key(d, key),
             Modal::ConfirmDelete(m) => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => ModalOutcome::ConfirmDelete(m.clone()),
                 KeyCode::Char('n') | KeyCode::Esc => ModalOutcome::Pop,
@@ -929,8 +1228,10 @@ impl<'a> ManifestTuiApp<'a> {
                 KeyCode::Esc | KeyCode::Char('n') => ModalOutcome::Pop,
                 _ => ModalOutcome::None,
             },
-        };
+        }
+    }
 
+    fn finish_modal_outcome(&mut self, top: Modal, outcome: ModalOutcome) -> TuiControlFlow {
         match outcome {
             ModalOutcome::None => self.modal_stack.push(top),
             ModalOutcome::Pop => {}
@@ -1115,9 +1416,31 @@ fn broken_rows() -> Vec<EditorRow> {
 }
 
 fn trigger_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
-    let poll_int = t
-        .poll_interval
-        .map(|d| humantime::format_duration(d).to_string());
+    let mut rows = trigger_identity_rows(t);
+    rows.extend(trigger_source_rows(t, probe));
+    rows.push(EditorRow {
+        display: "[Delete Trigger]".to_owned(),
+        action: EditorAction::DeleteSelected,
+    });
+    rows
+}
+
+fn trigger_tag_display(t: &TriggerManifest, base: String, target: &FieldTarget) -> String {
+    match meta::trigger_field_applicability(t, target).and_then(|a| a.editor_tag) {
+        Some(tag) => format!("{base} {tag}"),
+        None => base,
+    }
+}
+
+fn trigger_identity_rows(t: &TriggerManifest) -> Vec<EditorRow> {
+    let mode_choices = if t.connector == "http" {
+        vec!["push".to_owned()]
+    } else {
+        TRIGGER_MODES
+            .iter()
+            .map(|m| trigger_mode_str(*m).to_owned())
+            .collect()
+    };
     vec![
         EditorRow::text(
             format!("name: {}", t.name),
@@ -1135,20 +1458,33 @@ fn trigger_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
             false,
         ),
         EditorRow::choice(
-            format!("mode: {}", trigger_mode_str(t.mode)),
+            trigger_tag_display(
+                t,
+                format!("mode: {}", trigger_mode_str(t.mode)),
+                &FieldTarget::TriggerMode,
+            ),
             FieldTarget::TriggerMode,
             "Trigger mode",
-            TRIGGER_MODES
-                .iter()
-                .map(|m| trigger_mode_str(*m).to_owned())
-                .collect(),
+            mode_choices,
             false,
             false,
         ),
+    ]
+}
+
+fn trigger_source_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
+    let poll_int = t
+        .poll_interval
+        .map(|d| humantime::format_duration(d).to_string());
+    vec![
         EditorRow::choice(
-            format!(
-                "webhook_credential: {}",
-                t.webhook_credential.as_deref().unwrap_or("(none)")
+            trigger_tag_display(
+                t,
+                format!(
+                    "webhook_credential: {}",
+                    t.webhook_credential.as_deref().unwrap_or("(none)")
+                ),
+                &FieldTarget::TriggerWebhookCred,
             ),
             FieldTarget::TriggerWebhookCred,
             "webhook_credential",
@@ -1157,9 +1493,13 @@ fn trigger_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
             true,
         ),
         EditorRow::choice(
-            format!(
-                "poll_credential: {}",
-                t.poll_credential.as_deref().unwrap_or("(none)")
+            trigger_tag_display(
+                t,
+                format!(
+                    "poll_credential: {}",
+                    t.poll_credential.as_deref().unwrap_or("(none)")
+                ),
+                &FieldTarget::TriggerPollCred,
             ),
             FieldTarget::TriggerPollCred,
             "poll_credential",
@@ -1168,21 +1508,33 @@ fn trigger_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
             true,
         ),
         EditorRow::text(
-            format!("poll_interval: {}", poll_int.as_deref().unwrap_or("(none)")),
+            trigger_tag_display(
+                t,
+                format!("poll_interval: {}", poll_int.as_deref().unwrap_or("(none)")),
+                &FieldTarget::TriggerPollInterval,
+            ),
             FieldTarget::TriggerPollInterval,
             "poll_interval (e.g. 60s, blank = none)",
             TextRule::OptionalDuration,
             poll_int.as_deref().unwrap_or(""),
         ),
         EditorRow::text(
-            format!("schedule: {}", t.schedule.as_deref().unwrap_or("(none)")),
+            trigger_tag_display(
+                t,
+                format!("schedule: {}", t.schedule.as_deref().unwrap_or("(none)")),
+                &FieldTarget::TriggerSchedule,
+            ),
             FieldTarget::TriggerSchedule,
             "cron schedule (blank = none)",
             TextRule::OptionalString,
             t.schedule.as_deref().unwrap_or(""),
         ),
         EditorRow::text(
-            format!("repos: [{}]", t.repos.join(", ")),
+            trigger_tag_display(
+                t,
+                format!("repos: [{}]", t.repos.join(", ")),
+                &FieldTarget::TriggerRepos,
+            ),
             FieldTarget::TriggerRepos,
             "repos (comma-separated)",
             TextRule::CommaList,
@@ -1195,10 +1547,6 @@ fn trigger_rows(t: &TriggerManifest, probe: &RuntimeProbe) -> Vec<EditorRow> {
             TextRule::CommaList,
             &t.events.join(", "),
         ),
-        EditorRow {
-            display: "[Delete Trigger]".to_owned(),
-            action: EditorAction::DeleteSelected,
-        },
     ]
 }
 
@@ -1448,6 +1796,9 @@ fn apply_trigger_outcome(t: &mut TriggerManifest, outcome: ModalOutcome) {
             value: Some(v),
         } => {
             t.connector = v;
+            if t.connector == "http" {
+                t.mode = TriggerMode::Push;
+            }
         }
         ModalOutcome::CommitChoice {
             target: FieldTarget::TriggerMode,
@@ -1652,5 +2003,271 @@ fn apply_flow_outcome(f: &mut FlowManifest, outcome: ModalOutcome) {
         ModalOutcome::CommitFlowConsultations(map) => f.consultations = map,
         ModalOutcome::CommitFlowSteps(steps) => f.steps = steps,
         _ => {}
+    }
+}
+
+enum ExternalEditOutcome {
+    NoChanges,
+    Committed(Box<ModalOutcome>, &'static str),
+    InvalidDraft { draft: String, error: String },
+    Error(String),
+}
+
+fn handle_validation_detail_key(d: &mut ValidationDetailModal, key: KeyEvent) -> ModalOutcome {
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => ModalOutcome::Pop,
+        KeyCode::Up | KeyCode::Char('k') => {
+            d.scroll = d.scroll.saturating_sub(1);
+            ModalOutcome::None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            d.scroll = d.scroll.saturating_add(1);
+            ModalOutcome::None
+        }
+        KeyCode::PageUp => {
+            d.scroll = d.scroll.saturating_sub(10);
+            ModalOutcome::None
+        }
+        KeyCode::PageDown => {
+            d.scroll = d.scroll.saturating_add(10);
+            ModalOutcome::None
+        }
+        _ => ModalOutcome::None,
+    }
+}
+
+fn meta_label(target: &FieldTarget) -> &'static str {
+    meta::lookup_field_meta(target).name
+}
+
+fn lines_from_text(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        vec![String::new()]
+    } else {
+        text.lines().map(ToOwned::to_owned).collect()
+    }
+}
+
+fn resolve_external_editor_cmd(
+    env_vars: &std::collections::BTreeMap<String, String>,
+) -> Result<(String, Vec<String>), String> {
+    let raw = env_vars
+        .get("VISUAL")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env_vars
+                .get("EDITOR")
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("vi");
+    let mut parts = split_shell_words(raw)?;
+    if parts.is_empty() {
+        return Err("external editor command must not be empty".to_owned());
+    }
+    let program = parts.remove(0);
+    Ok((program, parts))
+}
+
+fn split_shell_words(raw: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut has_token = false;
+
+    for ch in raw.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            has_token = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => escaped = true,
+                _ => current.push(ch),
+            }
+            has_token = true;
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                escaped = true;
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token {
+                    words.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            c => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+
+    if escaped || in_single || in_double {
+        return Err(format!(
+            "unterminated quote or escape in editor command '{raw}'"
+        ));
+    }
+    if has_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::cli::manifest::{serialize_agent_yaml, starter_agent};
+
+    struct RecordingSuspender {
+        events: Vec<&'static str>,
+    }
+
+    impl TerminalSuspend for RecordingSuspender {
+        fn suspend(&mut self) -> Result<(), String> {
+            self.events.push("suspend");
+            Ok(())
+        }
+
+        fn restore(&mut self) -> Result<(), String> {
+            self.events.push("restore");
+            Ok(())
+        }
+    }
+
+    struct RecordingEnv {
+        env_vars: BTreeMap<String, String>,
+        exit_code: i32,
+        new_content: Option<String>,
+    }
+
+    impl ManifestEnvironment for RecordingEnv {
+        fn is_tty(&self) -> bool {
+            true
+        }
+
+        fn env_vars(&self) -> BTreeMap<String, String> {
+            self.env_vars.clone()
+        }
+
+        fn run_external_editor(
+            &self,
+            _program: &str,
+            _args: &[String],
+            file_path: &Path,
+        ) -> Result<i32, String> {
+            if let Some(content) = &self.new_content {
+                fs::write(file_path, content).map_err(|e| e.to_string())?;
+            }
+            Ok(self.exit_code)
+        }
+    }
+
+    #[test]
+    fn external_editor_suspends_and_restores_around_editor_execution() {
+        let tmp = TempDir::new().unwrap();
+        let bundle_dir = tmp.path().join("bundle");
+        fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+        let agent = starter_agent(
+            "bot",
+            "1.0.0",
+            CliProfile::Claude,
+            OutputMode::File,
+            "local/bot:dev",
+        );
+        fs::write(
+            bundle_dir.join("agents/bot.yaml"),
+            serialize_agent_yaml(&agent).unwrap(),
+        )
+        .unwrap();
+
+        let env = RecordingEnv {
+            env_vars: BTreeMap::from([("EDITOR".to_owned(), "nano".to_owned())]),
+            exit_code: 1,
+            new_content: None,
+        };
+        let mut app = ManifestTuiApp::new(bundle_dir, true, RuntimeProbe::default(), &env).unwrap();
+        let mut suspender = RecordingSuspender { events: Vec::new() };
+
+        let _ = app.handle_key_with_suspender(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            &mut suspender,
+        );
+        let _ = app.handle_key_with_suspender(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &mut suspender,
+        );
+        for _ in 0..17 {
+            let _ = app.handle_key_with_suspender(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut suspender,
+            );
+        }
+        let _ = app.handle_key_with_suspender(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            &mut suspender,
+        );
+
+        assert_eq!(suspender.events, vec!["suspend", "restore"]);
+    }
+
+    #[test]
+    fn resolve_external_editor_prefers_visual_then_editor_then_vi_with_flags() {
+        let empty = BTreeMap::new();
+        assert_eq!(
+            resolve_external_editor_cmd(&empty).unwrap(),
+            ("vi".to_owned(), Vec::new())
+        );
+
+        let blank_visual = BTreeMap::from([
+            ("VISUAL".to_owned(), "   ".to_owned()),
+            ("EDITOR".to_owned(), "\"my editor\" --wait".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_external_editor_cmd(&blank_visual).unwrap(),
+            ("my editor".to_owned(), vec!["--wait".to_owned()])
+        );
+
+        let both = BTreeMap::from([
+            ("VISUAL".to_owned(), "code --wait -n".to_owned()),
+            ("EDITOR".to_owned(), "vim".to_owned()),
+        ]);
+        assert_eq!(
+            resolve_external_editor_cmd(&both).unwrap(),
+            (
+                "code".to_owned(),
+                vec!["--wait".to_owned(), "-n".to_owned()]
+            )
+        );
     }
 }

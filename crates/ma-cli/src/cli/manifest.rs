@@ -42,6 +42,12 @@ pub struct ManifestArgs {
     /// Start live validation in local development mode (allows mutable OCI image tags and `local_path` workspaces).
     #[arg(long)]
     pub dev: bool,
+    /// Initialize a new manifest bundle in `<dir>` (fails if `<dir>` is non-empty unless `--force` is passed).
+    #[arg(long)]
+    pub new: bool,
+    /// Allow `--new` to proceed when `<dir>` already contains files or directories.
+    #[arg(long, requires = "new")]
+    pub force: bool,
 }
 
 /// Invocation options forwarded from top-level CLI flags to `micro-agents manifest`.
@@ -61,8 +67,26 @@ pub struct ManifestRunOptions<'a> {
 pub trait ManifestEnvironment: Send + Sync {
     /// Returns `true` when both stdin and stdout are attached to an interactive terminal.
     fn is_tty(&self) -> bool;
-    /// Process environment variables (`MICRO_AGENTS__*`).
+    /// Process environment variables (`MICRO_AGENTS__*`, `VISUAL`, `EDITOR`).
     fn env_vars(&self) -> BTreeMap<String, String>;
+    /// Launches an external editor with `program`, `args`, and `file_path`, returning its exit code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if the editor process fails to spawn or wait.
+    fn run_external_editor(
+        &self,
+        program: &str,
+        args: &[String],
+        file_path: &Path,
+    ) -> Result<i32, String> {
+        let status = std::process::Command::new(program)
+            .args(args)
+            .arg(file_path)
+            .status()
+            .map_err(|err| format!("failed launching editor '{program}': {err}"))?;
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 /// Real host [`ManifestEnvironment`].
@@ -266,8 +290,8 @@ pub fn execute(args: &ManifestArgs, opts: &ManifestRunOptions<'_>) -> Result<Str
 ///
 /// # Errors
 ///
-/// Returns [`CliError::validation`] on non-TTY/`--json`/`--context`/malformed `runtime.toml`, or
-/// [`CliError::operational`] on terminal/file I/O failure.
+/// Returns [`CliError::validation`] on non-TTY/`--json`/`--context`/`--new` guard/malformed
+/// `runtime.toml`, or [`CliError::operational`] on terminal/file I/O failure.
 pub fn execute_with_env(
     args: &ManifestArgs,
     opts: &ManifestRunOptions<'_>,
@@ -283,6 +307,12 @@ pub fn execute_with_env(
             "`--json` cannot be combined with interactive `micro-agents manifest` (use `micro-agents validate --json` for machine output)",
         ));
     }
+    if args.force && !args.new {
+        return Err(CliError::validation("`--force` requires `--new`"));
+    }
+    if args.new {
+        validate_new_manifest_dir(&args.dir, args.force)?;
+    }
     if !env.is_tty() {
         return Err(CliError::validation(
             "`micro-agents manifest` requires an interactive terminal (stdin and stdout must both be a TTY)",
@@ -292,6 +322,51 @@ pub fn execute_with_env(
     let env_vars = env.env_vars();
     let probe = probe_runtime_context(opts.config_path, opts.runtime_dir_override, &env_vars)?;
     manifest_tui::run_interactive_tui(&args.dir, args.dev, probe, env)
+}
+
+/// Checks whether `dir` is safe for `--new` manifest initialization unless `force` is set.
+///
+/// Ignores `.git` and `.DS_Store` when checking for existing entries.
+///
+/// # Errors
+///
+/// Returns [`CliError::validation`] if `dir` exists as a non-directory or is non-empty without
+/// `force`, or [`CliError::operational`] if reading `dir` fails.
+pub fn validate_new_manifest_dir(dir: &Path, force: bool) -> Result<(), CliError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    if !dir.is_dir() {
+        return Err(CliError::validation(format!(
+            "manifest path '{}' exists and is not a directory",
+            dir.display()
+        )));
+    }
+    if force {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|err| {
+        CliError::operational(format!(
+            "failed reading directory '{}': {err}",
+            dir.display()
+        ))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            CliError::operational(format!(
+                "failed iterating directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        if name != ".git" && name != ".DS_Store" {
+            return Err(CliError::validation(format!(
+                "manifest directory '{}' is not empty; pass `--force` to proceed or choose an empty directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a manifest `name` or `FlowStep.id` as a safe single path-component slug.
@@ -648,18 +723,34 @@ fn collect_advisory_warnings(
         .flat_map(|f| f.triggers.iter().map(|t| t.trigger_ref.as_str()))
         .collect();
     for slot in &session.triggers {
-        if let ManifestSlot::Valid(v) = slot
-            && !referenced_triggers.contains(v.manifest.name.as_str())
-        {
-            warnings.push(ManifestDiagnostic {
-                severity: DiagnosticSeverity::Warning,
-                code: "orphaned_trigger".to_owned(),
-                path: format!("triggers.{}", v.manifest.name),
-                message: format!(
-                    "trigger '{}' is not bound by any flow in this bundle",
-                    v.manifest.name
-                ),
-            });
+        if let ManifestSlot::Valid(v) = slot {
+            if !referenced_triggers.contains(v.manifest.name.as_str()) {
+                warnings.push(ManifestDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "orphaned_trigger".to_owned(),
+                    path: format!("triggers.{}", v.manifest.name),
+                    message: format!(
+                        "trigger '{}' is not bound by any flow in this bundle",
+                        v.manifest.name
+                    ),
+                });
+            }
+            if v.manifest.connector == "http" && v.manifest.mode != TriggerMode::Push {
+                let mode_label = match v.manifest.mode {
+                    TriggerMode::Push => "push",
+                    TriggerMode::Poll => "poll",
+                    TriggerMode::PushOrPoll => "push_or_poll",
+                };
+                warnings.push(ManifestDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "http_trigger_non_push_mode".to_owned(),
+                    path: format!("triggers.{}.mode", v.manifest.name),
+                    message: format!(
+                        "http trigger '{}' has mode '{}', but http only supports inbound push webhooks (`push`)",
+                        v.manifest.name, mode_label
+                    ),
+                });
+            }
         }
     }
 

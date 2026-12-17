@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ma_cli::cli::config_tui::TuiControlFlow;
@@ -18,9 +19,14 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
-#[derive(Debug, Clone, Default)]
+type EditorCallLog = Arc<Mutex<Vec<(String, Vec<String>, PathBuf)>>>;
+type EditorHandler = Arc<dyn Fn(&Path) -> Result<(i32, Option<String>), String> + Send + Sync>;
+
+#[derive(Clone, Default)]
 struct FakeTuiEnv {
     env_vars: BTreeMap<String, String>,
+    editor_calls: EditorCallLog,
+    editor_handler: Option<EditorHandler>,
 }
 
 impl ManifestEnvironment for FakeTuiEnv {
@@ -30,6 +36,28 @@ impl ManifestEnvironment for FakeTuiEnv {
 
     fn env_vars(&self) -> BTreeMap<String, String> {
         self.env_vars.clone()
+    }
+
+    fn run_external_editor(
+        &self,
+        program: &str,
+        args: &[String],
+        file_path: &Path,
+    ) -> Result<i32, String> {
+        self.editor_calls.lock().unwrap().push((
+            program.to_owned(),
+            args.to_vec(),
+            file_path.to_path_buf(),
+        ));
+        if let Some(handler) = &self.editor_handler {
+            let (code, maybe_new_content) = handler(file_path)?;
+            if let Some(new_content) = maybe_new_content {
+                fs::write(file_path, new_content).map_err(|e| e.to_string())?;
+            }
+            Ok(code)
+        } else {
+            Ok(0)
+        }
     }
 }
 
@@ -478,5 +506,512 @@ fn tui_choice_picker_custom_value_updates_agent_image_and_persists() {
     assert!(
         updated_screen.contains("fixed@sha256:aaaaaaaa"),
         "{updated_screen}"
+    );
+}
+
+#[test]
+fn tui_inspector_updates_with_field_metadata_and_applicability_notes() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("triggers")).unwrap();
+    fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+    fs::create_dir_all(bundle_dir.join("flows")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let trig = starter_trigger("gh-trig", "github", TriggerMode::Push);
+    let agent = starter_agent(
+        "helper-bot",
+        "1.0.0",
+        CliProfile::Claude,
+        OutputMode::File,
+        "local/helper:dev",
+    );
+    let flow = starter_flow("main-flow");
+    fs::write(
+        bundle_dir.join("triggers/gh-trig.yaml"),
+        serialize_trigger_yaml(&trig).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("agents/helper-bot.yaml"),
+        serialize_agent_yaml(&agent).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        bundle_dir.join("flows/main-flow.yaml"),
+        serialize_flow_yaml(&flow).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, true, &env);
+
+    // Focused on list pane: Inspector retains the entity summary
+    let list_screen = render_text(&app);
+    assert!(list_screen.contains("Trigger: gh-trig"), "{list_screen}");
+
+    // Focus Editor on Trigger: row 0 (`name`), then move to row 2 (`mode`), then row 4 (`poll_credential`)
+    let _ = app.handle_key(key(KeyCode::Right));
+    let name_screen = render_text(&app);
+    assert!(name_screen.contains("Field: name"), "{name_screen}");
+    assert!(name_screen.contains("Type:"), "{name_screen}");
+
+    let _ = app.handle_key(key(KeyCode::Down)); // connector
+    let conn_screen = render_text(&app);
+    assert!(conn_screen.contains("Field: connector"), "{conn_screen}");
+    assert!(
+        conn_screen.contains("github | gitlab | http | cron"),
+        "{conn_screen}"
+    );
+
+    let _ = app.handle_key(key(KeyCode::Down)); // mode
+    let mode_screen = render_text(&app);
+    assert!(mode_screen.contains("Field: mode"), "{mode_screen}");
+    assert!(
+        mode_screen.contains("push | poll | push_or_poll"),
+        "{mode_screen}"
+    );
+
+    let _ = app.handle_key(key(KeyCode::Down)); // webhook_credential
+    let _ = app.handle_key(key(KeyCode::Down)); // poll_credential -> n/a in push mode
+    let poll_screen = render_text(&app);
+    assert!(
+        poll_screen.contains("Field: poll_credential"),
+        "{poll_screen}"
+    );
+    assert!(
+        poll_screen.contains("Not applicable") || poll_screen.contains("push"),
+        "{poll_screen}"
+    );
+
+    // Switch to Agent Editor -> check `cli.output_mode` default/allowed values
+    let _ = app.handle_key(key(KeyCode::Char('2')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    for _ in 0..9 {
+        let _ = app.handle_key(key(KeyCode::Down));
+    }
+    let out_mode_screen = render_text(&app);
+    assert!(
+        out_mode_screen.contains("Field: cli.output_mode"),
+        "{out_mode_screen}"
+    );
+    assert!(
+        out_mode_screen.contains("file | stdout_json"),
+        "{out_mode_screen}"
+    );
+    assert!(
+        out_mode_screen.contains("Default: file"),
+        "{out_mode_screen}"
+    );
+
+    // Switch to Flow Editor -> check `fail_fast` default/description
+    let _ = app.handle_key(key(KeyCode::Char('3')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    for _ in 0..3 {
+        let _ = app.handle_key(key(KeyCode::Down));
+    }
+    let ff_screen = render_text(&app);
+    assert!(ff_screen.contains("Field: fail_fast"), "{ff_screen}");
+    assert!(ff_screen.contains("Default: false"), "{ff_screen}");
+}
+
+#[test]
+fn tui_http_trigger_constrains_mode_to_push_and_warns_on_loaded_non_push() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("triggers")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    // Loaded http trigger with mode: poll -> emits advisory warning
+    let bad_http = starter_trigger("hook", "http", TriggerMode::Poll);
+    fs::write(
+        bundle_dir.join("triggers/hook.yaml"),
+        serialize_trigger_yaml(&bad_http).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, false, &env);
+    assert!(
+        app.validation()
+            .warnings
+            .iter()
+            .any(|w| w.code == "http_trigger_non_push_mode"),
+        "{:?}",
+        app.validation().warnings
+    );
+
+    // Enter Editor, move to `connector` (row 1), cycle to `cron`, then `github`, `gitlab`, `http`
+    let _ = app.handle_key(key(KeyCode::Right));
+    let _ = app.handle_key(key(KeyCode::Down)); // connector (currently http)
+    let _ = app.handle_key(key(KeyCode::Char(' '))); // -> cron
+    let _ = app.handle_key(key(KeyCode::Char(' '))); // -> github
+    let _ = app.handle_key(key(KeyCode::Down)); // mode
+    let _ = app.handle_key(key(KeyCode::Char(' '))); // -> poll on github
+    let _ = app.handle_key(key(KeyCode::Up)); // connector
+    let _ = app.handle_key(key(KeyCode::Char(' '))); // -> gitlab
+    let _ = app.handle_key(key(KeyCode::Char(' '))); // -> http: must normalize mode -> push!
+
+    assert!(
+        !app.validation()
+            .warnings
+            .iter()
+            .any(|w| w.code == "http_trigger_non_push_mode"),
+        "switching connector to http must normalize mode to push: {:?}",
+        app.validation().warnings
+    );
+
+    // Move to `mode` (row 2) on `http` trigger: Space must keep `push`, picker only offers `push`
+    let _ = app.handle_key(key(KeyCode::Down));
+    let _ = app.handle_key(key(KeyCode::Char(' ')));
+    assert!(
+        !app.validation()
+            .warnings
+            .iter()
+            .any(|w| w.code == "http_trigger_non_push_mode")
+    );
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let picker_screen = render_text(&app);
+    assert!(picker_screen.contains("allowed: push"), "{picker_screen}");
+    assert!(
+        !picker_screen
+            .lines()
+            .any(|line| line.contains("│poll ") || line.contains("│push_or_poll")),
+        "{picker_screen}"
+    );
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // Editor annotations for `http`: poll_credential / poll_interval / repos / schedule marked n/a
+    let http_editor_screen = render_text(&app);
+    assert!(
+        http_editor_screen.contains("[n/a: http]"),
+        "{http_editor_screen}"
+    );
+}
+
+#[test]
+fn tui_cron_trigger_annotates_ignored_fields_in_editor_and_inspector() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("triggers")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let cron_trig = starter_trigger("nightly", "cron", TriggerMode::Push);
+    fs::write(
+        bundle_dir.join("triggers/nightly.yaml"),
+        serialize_trigger_yaml(&cron_trig).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, false, &env);
+    let _ = app.handle_key(key(KeyCode::Right)); // Editor
+    let _ = app.handle_key(key(KeyCode::Down)); // connector
+    let _ = app.handle_key(key(KeyCode::Down)); // mode
+    let screen = render_text(&app);
+    assert!(screen.contains("[ignored by cron]"), "{screen}");
+    assert!(screen.contains("[n/a: cron]"), "{screen}");
+    assert!(screen.contains("Ignored at runtime"), "{screen}");
+}
+
+#[test]
+fn tui_nested_modals_render_focused_field_hint_strips() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("flows")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let flow = starter_flow("f1");
+    fs::write(
+        bundle_dir.join("flows/f1.yaml"),
+        serialize_flow_yaml(&flow).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, true, &env);
+
+    // 1. NewTriggerForm hint strip
+    let _ = app.handle_key(key(KeyCode::Char('a')));
+    let new_trig_0 = render_text(&app);
+    assert!(new_trig_0.contains("Hint:"), "{new_trig_0}");
+    let _ = app.handle_key(key(KeyCode::Tab)); // connector
+    let _ = app.handle_key(key(KeyCode::Tab)); // mode
+    let new_trig_mode = render_text(&app);
+    assert!(new_trig_mode.contains("Hint:"), "{new_trig_mode}");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // 2. NewAgentForm hint strip
+    let _ = app.handle_key(key(KeyCode::Char('2')));
+    let _ = app.handle_key(key(KeyCode::Char('a')));
+    let new_agent_screen = render_text(&app);
+    assert!(new_agent_screen.contains("Hint:"), "{new_agent_screen}");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // 3. Flow modals: ConcurrencyModal, LimitsModal, StepEditorModal, WorkspaceModal
+    let _ = app.handle_key(key(KeyCode::Char('3')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    let _ = app.handle_key(key(KeyCode::Down)); // triggers
+    let _ = app.handle_key(key(KeyCode::Down)); // concurrency
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let conc_screen = render_text(&app);
+    assert!(conc_screen.contains("Hint:"), "{conc_screen}");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    let _ = app.handle_key(key(KeyCode::Down)); // fail_fast
+    let _ = app.handle_key(key(KeyCode::Down)); // consultation_limits
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let limits_screen = render_text(&app);
+    assert!(limits_screen.contains("Hint:"), "{limits_screen}");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    let _ = app.handle_key(key(KeyCode::Down)); // consultations
+    let _ = app.handle_key(key(KeyCode::Down)); // steps
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let _ = app.handle_key(key(KeyCode::Enter)); // StepEditorModal
+    let step_screen = render_text(&app);
+    assert!(step_screen.contains("Hint:"), "{step_screen}");
+
+    // Open WorkspaceModal (row 9 on invocation step)
+    for _ in 0..9 {
+        let _ = app.handle_key(key(KeyCode::Down));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let ws_screen = render_text(&app);
+    assert!(ws_screen.contains("Hint:"), "{ws_screen}");
+}
+
+#[test]
+fn tui_external_editor_commits_valid_schema_and_handles_noop_or_nonzero_exit() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let agent = starter_agent(
+        "schema-bot",
+        "1.0.0",
+        CliProfile::Claude,
+        OutputMode::File,
+        "local/schema-bot:dev",
+    );
+    fs::write(
+        bundle_dir.join("agents/schema-bot.yaml"),
+        serialize_agent_yaml(&agent).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Valid edit via $VISUAL (with flags), commits & pretty-prints JSON Schema
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let env = FakeTuiEnv {
+        env_vars: BTreeMap::from([
+            ("VISUAL".to_owned(), "code --wait".to_owned()),
+            ("EDITOR".to_owned(), "nano".to_owned()),
+        ]),
+        editor_calls: Arc::clone(&calls),
+        editor_handler: Some(Arc::new(|path| {
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("json"));
+            Ok((
+                0,
+                Some(
+                    r#"{"type":"object","additionalProperties":false,"required":["task"],"properties":{"task":{"type":"string"}}}"#
+                        .to_owned(),
+                ),
+            ))
+        })),
+    };
+    let mut app = make_app(&bundle_dir, &rt_dir, true, &env);
+    let _ = app.handle_key(key(KeyCode::Char('2')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    for _ in 0..17 {
+        let _ = app.handle_key(key(KeyCode::Down)); // row 17: input_schema
+    }
+    let _ = app.handle_key(key(KeyCode::Char('e')));
+    let recorded = calls.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "code");
+    assert_eq!(recorded[0].1, vec!["--wait".to_owned()]);
+    assert!(app.is_dirty());
+    // Pressing Enter opens MultilineModal showing pretty-printed committed schema
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let pretty_screen = render_text(&app);
+    assert!(pretty_screen.contains("\"task\""), "{pretty_screen}");
+    let _ = app.handle_key(key(KeyCode::Esc));
+
+    // 2. No-op exit leaves field untouched and reports "No changes"
+    let noop_env = FakeTuiEnv {
+        env_vars: BTreeMap::from([("EDITOR".to_owned(), "vim -f".to_owned())]),
+        editor_calls: Arc::new(Mutex::new(Vec::new())),
+        editor_handler: Some(Arc::new(|_| Ok((0, None)))),
+    };
+    let mut app2 = make_app(&bundle_dir, &rt_dir, true, &noop_env);
+    let _ = app2.handle_key(key(KeyCode::Char('2')));
+    let _ = app2.handle_key(key(KeyCode::Right));
+    for _ in 0..18 {
+        let _ = app2.handle_key(key(KeyCode::Down)); // row 18: output_schema
+    }
+    let _ = app2.handle_key(key(KeyCode::Char('e')));
+    assert!(!app2.is_dirty());
+    let noop_screen = render_text(&app2);
+    assert!(noop_screen.contains("No changes"), "{noop_screen}");
+
+    // 3. Non-zero exit keeps field unchanged and surfaces error in status bar
+    let fail_env = FakeTuiEnv {
+        env_vars: BTreeMap::new(), // falls back to `vi`
+        editor_calls: Arc::new(Mutex::new(Vec::new())),
+        editor_handler: Some(Arc::new(|_path| Ok((1, Some("{broken".to_owned()))))),
+    };
+    let mut app3 = make_app(&bundle_dir, &rt_dir, true, &fail_env);
+    let _ = app3.handle_key(key(KeyCode::Char('2')));
+    let _ = app3.handle_key(key(KeyCode::Right));
+    for _ in 0..18 {
+        let _ = app3.handle_key(key(KeyCode::Down));
+    }
+    let _ = app3.handle_key(key(KeyCode::Char('e')));
+    assert_eq!(fail_env.editor_calls.lock().unwrap()[0].0, "vi");
+    assert!(!app3.is_dirty());
+    let fail_screen = render_text(&app3);
+    assert!(
+        fail_screen.contains("exited with status 1"),
+        "{fail_screen}"
+    );
+}
+
+#[test]
+fn tui_external_editor_recovers_invalid_draft_in_multiline_modal() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    let mut agent = starter_agent(
+        "prompt-bot",
+        "1.0.0",
+        CliProfile::Claude,
+        OutputMode::File,
+        "local/prompt-bot:dev",
+    );
+    "Initial prompt without output file mention.".clone_into(&mut agent.prompt_template);
+    fs::write(
+        bundle_dir.join("agents/prompt-bot.yaml"),
+        serialize_agent_yaml(&agent).unwrap(),
+    )
+    .unwrap();
+
+    let attempt = Arc::new(Mutex::new(0usize));
+    let attempt_clone = Arc::clone(&attempt);
+    let recover_env = FakeTuiEnv {
+        env_vars: BTreeMap::from([("EDITOR".to_owned(), "nvim".to_owned())]),
+        editor_calls: Arc::new(Mutex::new(Vec::new())),
+        editor_handler: Some(Arc::new(move |path| {
+            let mut n = attempt_clone.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                assert_eq!(path.extension().and_then(|e| e.to_str()), Some("j2"));
+                Ok((0, Some("Bad {{ unclosed".to_owned())))
+            } else {
+                let draft = fs::read_to_string(path).unwrap();
+                assert!(draft.contains("Bad {{ unclosed"), "{draft}");
+                Ok((
+                    0,
+                    Some("Fixed {{ input | tojson }} /run/output.json".to_owned()),
+                ))
+            }
+        })),
+    };
+    let mut app = make_app(&bundle_dir, &rt_dir, true, &recover_env);
+    let _ = app.handle_key(key(KeyCode::Char('2')));
+    let _ = app.handle_key(key(KeyCode::Right));
+    for _ in 0..19 {
+        let _ = app.handle_key(key(KeyCode::Down)); // row 19: prompt_template
+    }
+    let _ = app.handle_key(key(KeyCode::Char('e')));
+    let err_modal_screen = render_text(&app);
+    assert!(
+        err_modal_screen.contains("Bad {{ unclosed"),
+        "{err_modal_screen}"
+    );
+    assert!(err_modal_screen.contains("Error:"), "{err_modal_screen}");
+
+    // Esc discards invalid draft cleanly without modifying manifest
+    let _ = app.handle_key(key(KeyCode::Esc));
+    assert!(!app.is_dirty());
+
+    // Ctrl+E from inside MultilineModal: invalid -> Ctrl+E -> fixed -> commits!
+    *attempt.lock().unwrap() = 0;
+    let _ = app.handle_key(key(KeyCode::Char('e'))); // invalid -> opens MultilineModal
+    let _ = app.handle_key(ctrl('e')); // re-opens external editor with draft -> fixes it!
+    assert!(app.is_dirty());
+    assert!(
+        !app.validation()
+            .warnings
+            .iter()
+            .any(|w| w.code == "missing_output_file_mention"),
+        "{:?}",
+        app.validation().warnings
+    );
+}
+
+#[test]
+fn tui_validation_detail_modal_displays_wrapped_diagnostic_and_scrolls() {
+    let tmp = TempDir::new().unwrap();
+    let bundle_dir = tmp.path().join("bundle");
+    let rt_dir = tmp.path().join("rt");
+    fs::create_dir_all(bundle_dir.join("agents")).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+
+    // Very long image ref triggers a long `unpinned_oci_image` error that gets truncated in the pane
+    let long_tag = format!("ghcr.io/acme/{}:dev", "very-long-segment-".repeat(6));
+    let agent = starter_agent(
+        "long-err-bot",
+        "1.0.0",
+        CliProfile::Claude,
+        OutputMode::File,
+        &long_tag,
+    );
+    fs::write(
+        bundle_dir.join("agents/long-err-bot.yaml"),
+        serialize_agent_yaml(&agent).unwrap(),
+    )
+    .unwrap();
+
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&bundle_dir, &rt_dir, false, &env);
+    assert_ne!(app.validation().errors, Vec::new());
+
+    // Tab to Validation pane (Triggers -> Agents -> Flows -> Editor -> Validation = 4 Tabs)
+    for _ in 0..4 {
+        let _ = app.handle_key(key(KeyCode::Tab));
+    }
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let detail_screen = render_text(&app);
+    assert!(
+        detail_screen.contains("Validation Diagnostic"),
+        "{detail_screen}"
+    );
+    assert!(detail_screen.contains("ERROR"), "{detail_screen}");
+    assert!(
+        detail_screen.contains("unpinned_oci_image"),
+        "{detail_screen}"
+    );
+    assert!(
+        detail_screen.contains("very-long-segment-"),
+        "{detail_screen}"
+    );
+
+    // Scroll down/up and close with Esc
+    let _ = app.handle_key(key(KeyCode::Char('j')));
+    let _ = app.handle_key(key(KeyCode::Char('k')));
+    let _ = app.handle_key(key(KeyCode::Esc));
+    let closed_screen = render_text(&app);
+    assert!(
+        !closed_screen.contains("Validation Diagnostic"),
+        "{closed_screen}"
     );
 }
