@@ -596,31 +596,13 @@ pub(crate) fn handle_new_trigger_key(form: &mut NewTriggerForm, key: KeyEvent) -
             }
             form.focus_idx = (form.focus_idx + 1) % FIELD_COUNT;
         }
-        KeyCode::Left if form.focus_idx == 1 => {
-            form.connector_idx = wrap_prev(form.connector_idx, TRIGGER_CONNECTORS.len());
-            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
-                form.mode_idx = 0;
-            }
-        }
+        KeyCode::Left if form.focus_idx == 1 => cycle_new_trigger_connector(form, false),
         KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 1 => {
-            form.connector_idx = (form.connector_idx + 1) % TRIGGER_CONNECTORS.len();
-            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
-                form.mode_idx = 0;
-            }
+            cycle_new_trigger_connector(form, true);
         }
-        KeyCode::Left if form.focus_idx == 2 => {
-            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
-                form.mode_idx = 0;
-            } else {
-                form.mode_idx = wrap_prev(form.mode_idx, TRIGGER_MODES.len());
-            }
-        }
+        KeyCode::Left if form.focus_idx == 2 => cycle_new_trigger_mode(form, false),
         KeyCode::Right | KeyCode::Char(' ') if form.focus_idx == 2 => {
-            if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
-                form.mode_idx = 0;
-            } else {
-                form.mode_idx = (form.mode_idx + 1) % TRIGGER_MODES.len();
-            }
+            cycle_new_trigger_mode(form, true);
         }
         _ if form.focus_idx == 0 => {
             let mut cursor = form.name.chars().count();
@@ -630,6 +612,27 @@ pub(crate) fn handle_new_trigger_key(form: &mut NewTriggerForm, key: KeyEvent) -
         _ => {}
     }
     ModalOutcome::None
+}
+
+fn cycle_new_trigger_connector(form: &mut NewTriggerForm, forward: bool) {
+    form.connector_idx = if forward {
+        (form.connector_idx + 1) % TRIGGER_CONNECTORS.len()
+    } else {
+        wrap_prev(form.connector_idx, TRIGGER_CONNECTORS.len())
+    };
+    if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+        form.mode_idx = 0;
+    }
+}
+
+fn cycle_new_trigger_mode(form: &mut NewTriggerForm, forward: bool) {
+    if TRIGGER_CONNECTORS[form.connector_idx] == "http" {
+        form.mode_idx = 0;
+    } else if forward {
+        form.mode_idx = (form.mode_idx + 1) % TRIGGER_MODES.len();
+    } else {
+        form.mode_idx = wrap_prev(form.mode_idx, TRIGGER_MODES.len());
+    }
 }
 
 fn submit_new_trigger(form: &mut NewTriggerForm) -> ModalOutcome {

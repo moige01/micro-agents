@@ -5,7 +5,7 @@ use ma_core::manifest::{
     WorkspaceSpec,
 };
 
-use super::modals::FieldTarget;
+use super::modals::{CONSULT_MODES, FieldTarget, TRIGGER_CONNECTORS};
 
 /// Static metadata describing a single manifest or nested modal field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,11 +33,9 @@ pub(crate) struct FieldApplicability {
     pub note: String,
 }
 
-const CONNECTORS: &[&str] = &["github", "gitlab", "http", "cron"];
 const TRIGGER_MODES: &[&str] = &["push", "poll", "push_or_poll"];
 const CLI_PROFILES: &[&str] = &["claude", "codex", "opencode", "custom"];
 const OUTPUT_MODES: &[&str] = &["file", "stdout_json"];
-const CONSULT_MODES: &[&str] = &["sync", "async"];
 const STEP_KINDS: &[&str] = &["invocation", "action"];
 const BACKOFF_KINDS: &[&str] = &["exponential", "fixed"];
 const ACTION_APPROVALS: &[&str] = &["auto", "require_human", "dry_run"];
@@ -59,7 +57,7 @@ const META_TRIGGER_NAME: ManifestFieldMeta = ManifestFieldMeta {
 const META_TRIGGER_CONNECTOR: ManifestFieldMeta = ManifestFieldMeta {
     name: "connector",
     value_kind: "enum",
-    allowed_values: CONNECTORS,
+    allowed_values: &TRIGGER_CONNECTORS,
     default_value: None,
     description: "Event source connector. `github`/`gitlab` support webhooks and ETag polling; `http` accepts inbound push webhooks only; `cron` fires on a UTC schedule.",
 };
@@ -707,7 +705,7 @@ const META_AGENT_CONSULT_AGENT: ManifestFieldMeta = ManifestFieldMeta {
 const META_AGENT_CONSULT_MODES: ManifestFieldMeta = ManifestFieldMeta {
     name: "consults[].modes",
     value_kind: "enum[]",
-    allowed_values: CONSULT_MODES,
+    allowed_values: &CONSULT_MODES,
     default_value: Some("[\"sync\"]"),
     description: "Permitted consultation call modes (`sync` waits for result; `async` polls via `ma-consult`).",
 };
@@ -731,7 +729,7 @@ const META_FLOW_CONSULT_AGENT: ManifestFieldMeta = ManifestFieldMeta {
 const META_FLOW_CONSULT_MODES: ManifestFieldMeta = ManifestFieldMeta {
     name: "consultations.<name>.modes",
     value_kind: "enum[]",
-    allowed_values: CONSULT_MODES,
+    allowed_values: &CONSULT_MODES,
     default_value: Some("[\"sync\"]"),
     description: "Permitted consultation modes (`sync`, `async`) for this Flow binding.",
 };

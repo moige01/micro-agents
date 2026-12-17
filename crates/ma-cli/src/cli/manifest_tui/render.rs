@@ -40,6 +40,12 @@ const LIST_AGENTS_PERCENT: u16 = 34;
 const LIST_FLOWS_PERCENT: u16 = 33;
 /// Visible text lines per page inside the multiline schema/prompt modal.
 const MULTILINE_PAGE_ROWS: usize = 20;
+/// Minimum rows kept for the selectable list above the modal hint strip.
+const LIST_MODAL_MIN_ROWS: u16 = 3;
+/// Minimum and maximum rows reserved for wrapped compact field hints inside list modals.
+const MODAL_HINT_MIN_ROWS: usize = 2;
+const MODAL_HINT_MAX_ROWS: usize = 4;
+const MODAL_HINT_MAX_ROWS_U16: u16 = 4;
 /// Centered dialog dimensions (`width%`, `height%`) tuned to keep surrounding context visible.
 const MODAL_COMPACT: (u16, u16) = (60, 32);
 const MODAL_FORM: (u16, u16) = (70, 46);
@@ -1464,12 +1470,21 @@ fn render_list_modal_with_hint(
 
     let hint_text = format!("Hint: {hint}");
     let width = usize::from(inner.width.max(1));
-    let hint_rows =
-        u16::try_from(hint_text.chars().count().div_ceil(width).clamp(2, 4)).unwrap_or(4);
+    let hint_rows = u16::try_from(
+        hint_text
+            .chars()
+            .count()
+            .div_ceil(width)
+            .clamp(MODAL_HINT_MIN_ROWS, MODAL_HINT_MAX_ROWS),
+    )
+    .unwrap_or(MODAL_HINT_MAX_ROWS_U16);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(hint_rows)])
+        .constraints([
+            Constraint::Min(LIST_MODAL_MIN_ROWS),
+            Constraint::Length(hint_rows),
+        ])
         .split(inner);
 
     let list = List::new(items).highlight_style(highlight_style(true));

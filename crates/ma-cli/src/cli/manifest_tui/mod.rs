@@ -46,6 +46,8 @@ use modals::{
 
 /// Terminal input poll interval; short enough for responsive keys without idle CPU spin.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Lines scrolled per `PageUp`/`PageDown` in [`ValidationDetailModal`], roughly half a modal page.
+const VALIDATION_PAGE_SCROLL_LINES: u16 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManifestKind {
@@ -537,12 +539,8 @@ impl<'a> ManifestTuiApp<'a> {
             return;
         };
         match self.run_external_editor_flow(target, *kind, initial, suspender) {
-            ExternalEditOutcome::NoChanges => {
-                "No changes".clone_into(&mut self.status_message);
-            }
-            ExternalEditOutcome::Committed(outcome, label) => {
-                self.apply_root_outcome(*outcome);
-                self.status_message = format!("Updated {label} via external editor");
+            outcome @ (ExternalEditOutcome::NoChanges | ExternalEditOutcome::Committed(..)) => {
+                let _ = self.apply_common_external_edit(outcome);
             }
             ExternalEditOutcome::InvalidDraft { draft, error } => {
                 self.status_message = format!("External edit validation failed: {error}");
@@ -1152,14 +1150,8 @@ impl<'a> ManifestTuiApp<'a> {
     ) -> bool {
         let draft = m.lines.join("\n");
         match self.run_external_editor_flow(&m.target, m.kind, &draft, suspender) {
-            ExternalEditOutcome::NoChanges => {
-                "No changes".clone_into(&mut self.status_message);
-                false
-            }
-            ExternalEditOutcome::Committed(outcome, label) => {
-                self.apply_root_outcome(*outcome);
-                self.status_message = format!("Updated {label} via external editor");
-                true
+            outcome @ (ExternalEditOutcome::NoChanges | ExternalEditOutcome::Committed(..)) => {
+                self.apply_common_external_edit(outcome)
             }
             ExternalEditOutcome::InvalidDraft { draft: next, error } => {
                 m.lines = lines_from_text(&next);
@@ -1175,6 +1167,21 @@ impl<'a> ManifestTuiApp<'a> {
                 self.status_message = err;
                 false
             }
+        }
+    }
+
+    fn apply_common_external_edit(&mut self, outcome: ExternalEditOutcome) -> bool {
+        match outcome {
+            ExternalEditOutcome::NoChanges => {
+                "No changes".clone_into(&mut self.status_message);
+                false
+            }
+            ExternalEditOutcome::Committed(modal_outcome, label) => {
+                self.apply_root_outcome(*modal_outcome);
+                self.status_message = format!("Updated {label} via external editor");
+                true
+            }
+            ExternalEditOutcome::InvalidDraft { .. } | ExternalEditOutcome::Error(_) => false,
         }
     }
 
@@ -2025,11 +2032,11 @@ fn handle_validation_detail_key(d: &mut ValidationDetailModal, key: KeyEvent) ->
             ModalOutcome::None
         }
         KeyCode::PageUp => {
-            d.scroll = d.scroll.saturating_sub(10);
+            d.scroll = d.scroll.saturating_sub(VALIDATION_PAGE_SCROLL_LINES);
             ModalOutcome::None
         }
         KeyCode::PageDown => {
-            d.scroll = d.scroll.saturating_add(10);
+            d.scroll = d.scroll.saturating_add(VALIDATION_PAGE_SCROLL_LINES);
             ModalOutcome::None
         }
         _ => ModalOutcome::None,
