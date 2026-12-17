@@ -8,12 +8,13 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand, ValueEnum};
 use ma_core::config::{ConfigOverrides, load_runtime_config};
 use ma_workspace::block_builder::{
-    BlockImageBuilder, E2fsckStatus, Mke2fsImageBuilder, find_e2fsck_binary,
-    verify_ext4_image_with_binary,
+    BlockImageBuilder, E2fsckStatus, Mke2fsImageBuilder, compute_dir_size_bytes,
+    find_e2fsck_binary, verify_ext4_image_verbose,
 };
 use ma_workspace::error::WorkspaceError;
 use ma_workspace::oci::{
@@ -100,6 +101,10 @@ impl Display for ContainerEngine {
 
 /// Arguments for `micro-agents image convert`.
 #[derive(Debug, Clone, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "clap CLI flag options represent independent image convert command flags"
+)]
 pub struct ImageConvertArgs {
     /// Source input: Dockerfile/dir, local image ref, Docker save tar, OCI layout dir/tar, or rootfs tar.
     pub input: String,
@@ -127,6 +132,12 @@ pub struct ImageConvertArgs {
     /// Fail with exit code `2` when Guest Supervisor rootfs prerequisites are missing.
     #[arg(long)]
     pub strict: bool,
+    /// Stream detailed step metadata and live subprocess output to stderr.
+    #[arg(short = 'v', long = "verbose", conflicts_with = "quiet")]
+    pub verbose: bool,
+    /// Suppress default progress lines and non-fatal warnings on stderr.
+    #[arg(short = 'q', long = "quiet", conflicts_with = "verbose")]
+    pub quiet: bool,
 }
 
 /// Detected `<INPUT>` source category for `micro-agents image convert`.
@@ -179,6 +190,38 @@ pub struct ImageConvertReport {
     pub manifest_image: String,
 }
 
+/// Request parameters for building a container image via [`ContainerRunner`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContainerBuildRequest<'a> {
+    /// Selected container CLI engine.
+    pub engine: ContainerEngine,
+    /// Resolved path to the container CLI executable.
+    pub engine_bin: &'a Path,
+    /// Build context directory passed to `<engine> build`.
+    pub context_dir: &'a Path,
+    /// Optional explicit Dockerfile path (`-f`).
+    pub dockerfile: Option<&'a Path>,
+    /// Target image tag (`-t`).
+    pub tag: &'a str,
+    /// Target OCI platform (`--platform`).
+    pub platform: &'a OciPlatformSpec,
+}
+
+/// Request parameters for exporting a container image filesystem via [`ContainerRunner`].
+#[derive(Debug, Clone, Copy)]
+pub struct ContainerExportRequest<'a> {
+    /// Selected container CLI engine.
+    pub engine: ContainerEngine,
+    /// Resolved path to the container CLI executable.
+    pub engine_bin: &'a Path,
+    /// Container image reference or tag to create and export.
+    pub image_ref: &'a str,
+    /// Optional explicit target OCI platform (`--platform`).
+    pub platform: Option<&'a OciPlatformSpec>,
+    /// Destination path for the flattened tar archive.
+    pub dest_tar: &'a Path,
+}
+
 /// Injectable container CLI runner seam for deterministic `image convert` tests.
 pub trait ContainerRunner: Send + Sync {
     /// Searches `PATH` for `docker` or `podman`.
@@ -202,6 +245,27 @@ pub trait ContainerRunner: Send + Sync {
         platform: &OciPlatformSpec,
     ) -> std::result::Result<(), CliError>;
 
+    /// Builds an image like [`Self::build_image`], optionally streaming engine output to `verbose_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if the build command fails to spawn or exits non-zero.
+    fn build_image_verbose(
+        &self,
+        req: &ContainerBuildRequest<'_>,
+        verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> std::result::Result<(), CliError> {
+        let _ = verbose_out;
+        self.build_image(
+            req.engine,
+            req.engine_bin,
+            req.context_dir,
+            req.dockerfile,
+            req.tag,
+            req.platform,
+        )
+    }
+
     /// Exports the flattened filesystem of `image_ref` into `dest_tar`.
     ///
     /// # Errors
@@ -215,6 +279,26 @@ pub trait ContainerRunner: Send + Sync {
         platform: Option<&OciPlatformSpec>,
         dest_tar: &Path,
     ) -> std::result::Result<(), CliError>;
+
+    /// Exports an image like [`Self::export_image_tar`], optionally streaming engine diagnostics to `verbose_out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if container creation or tar export fails.
+    fn export_image_tar_verbose(
+        &self,
+        req: &ContainerExportRequest<'_>,
+        verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> std::result::Result<(), CliError> {
+        let _ = verbose_out;
+        self.export_image_tar(
+            req.engine,
+            req.engine_bin,
+            req.image_ref,
+            req.platform,
+            req.dest_tar,
+        )
+    }
 
     /// Best-effort cleanup of a temporary image tag created for a `Dockerfile` build.
     fn remove_image(&self, engine_bin: &Path, image_ref: &str) {
@@ -244,31 +328,44 @@ impl ContainerRunner for SystemContainerRunner {
         tag: &str,
         platform: &OciPlatformSpec,
     ) -> std::result::Result<(), CliError> {
-        let platform_str = platform.to_string();
-        let mut cmd = Command::new(engine_bin);
+        self.build_image_verbose(
+            &ContainerBuildRequest {
+                engine,
+                engine_bin,
+                context_dir,
+                dockerfile,
+                tag,
+                platform,
+            },
+            None,
+        )
+    }
+
+    fn build_image_verbose(
+        &self,
+        req: &ContainerBuildRequest<'_>,
+        verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> std::result::Result<(), CliError> {
+        let platform_str = req.platform.to_string();
+        let mut cmd = Command::new(req.engine_bin);
         cmd.arg("build").arg("--platform").arg(&platform_str);
-        if let Some(df) = dockerfile {
+        if let Some(df) = req.dockerfile {
             cmd.arg("-f").arg(df);
         }
-        cmd.arg("-t").arg(tag).arg(context_dir);
+        cmd.arg("-t").arg(req.tag).arg(req.context_dir);
 
-        let output = cmd.output().map_err(|err| {
+        let output = run_command_with_streaming(&mut cmd, verbose_out, true).map_err(|err| {
             CliError::operational(format!(
-                "failed executing {engine} build '{}': {err}",
-                engine_bin.display()
+                "failed executing {} build '{}': {err}",
+                req.engine,
+                req.engine_bin.display()
             ))
         })?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let detail = if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                stderr.trim()
-            };
+            let detail = command_failure_detail(&output);
             return Err(CliError::operational(format!(
-                "{engine} build failed ({}): {detail}",
-                output.status
+                "{} build failed ({}): {detail}",
+                req.engine, output.status
             )));
         }
         Ok(())
@@ -282,34 +379,56 @@ impl ContainerRunner for SystemContainerRunner {
         platform: Option<&OciPlatformSpec>,
         dest_tar: &Path,
     ) -> std::result::Result<(), CliError> {
-        let cid = create_export_container(engine, engine_bin, image_ref, platform)?;
+        self.export_image_tar_verbose(
+            &ContainerExportRequest {
+                engine,
+                engine_bin,
+                image_ref,
+                platform,
+                dest_tar,
+            },
+            None,
+        )
+    }
+
+    fn export_image_tar_verbose(
+        &self,
+        req: &ContainerExportRequest<'_>,
+        mut verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> std::result::Result<(), CliError> {
+        let cid = create_export_container(
+            req.engine,
+            req.engine_bin,
+            req.image_ref,
+            req.platform,
+            verbose_out.as_deref_mut(),
+        )?;
         let _guard = ContainerCleanupGuard {
-            engine_bin: engine_bin.to_path_buf(),
+            engine_bin: req.engine_bin.to_path_buf(),
             cid: cid.clone(),
         };
 
-        let out_file = File::create(dest_tar).map_err(|err| {
+        let out_file = File::create(req.dest_tar).map_err(|err| {
             CliError::operational(format!(
                 "failed creating temporary export tar '{}': {err}",
-                dest_tar.display()
+                req.dest_tar.display()
             ))
         })?;
-        let output = Command::new(engine_bin)
-            .arg("export")
-            .arg(&cid)
-            .stdout(Stdio::from(out_file))
-            .output()
+        let mut cmd = Command::new(req.engine_bin);
+        cmd.arg("export").arg(&cid).stdout(Stdio::from(out_file));
+        let (status, stderr_bytes) = run_export_command_streaming_stderr(&mut cmd, verbose_out)
             .map_err(|err| {
                 CliError::operational(format!(
-                    "failed executing {engine} export '{}': {err}",
-                    engine_bin.display()
+                    "failed executing {} export '{}': {err}",
+                    req.engine,
+                    req.engine_bin.display()
                 ))
             })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             return Err(CliError::operational(format!(
-                "{engine} export failed ({}): {}",
-                output.status,
+                "{} export failed ({status}): {}",
+                req.engine,
                 stderr.trim()
             )));
         }
@@ -340,38 +459,59 @@ impl Drop for ContainerCleanupGuard {
     }
 }
 
-fn create_export_container(
+fn run_create_container_cmd<'w>(
+    engine: ContainerEngine,
+    engine_bin: &Path,
+    image_ref: &str,
+    platform_str: Option<&str>,
+    with_fallback_cmd: bool,
+    verbose_out: Option<&mut (dyn Write + Send + 'w)>,
+) -> std::result::Result<std::process::Output, CliError> {
+    let mut cmd = Command::new(engine_bin);
+    cmd.arg("create");
+    if let Some(plat) = platform_str {
+        cmd.arg("--platform").arg(plat);
+    }
+    cmd.arg(image_ref);
+    if with_fallback_cmd {
+        cmd.arg("/bin/true");
+    }
+    run_command_with_streaming(&mut cmd, verbose_out, false).map_err(|err| {
+        CliError::operational(format!(
+            "failed executing {engine} create '{}': {err}",
+            engine_bin.display()
+        ))
+    })
+}
+
+fn create_export_container<'w>(
     engine: ContainerEngine,
     engine_bin: &Path,
     image_ref: &str,
     platform: Option<&OciPlatformSpec>,
+    mut verbose_out: Option<&mut (dyn Write + Send + 'w)>,
 ) -> std::result::Result<String, CliError> {
     let platform_str = platform.map(ToString::to_string);
-    let run_create =
-        |with_fallback_cmd: bool| -> std::result::Result<std::process::Output, CliError> {
-            let mut cmd = Command::new(engine_bin);
-            cmd.arg("create");
-            if let Some(plat) = &platform_str {
-                cmd.arg("--platform").arg(plat);
-            }
-            cmd.arg(image_ref);
-            if with_fallback_cmd {
-                cmd.arg("/bin/true");
-            }
-            cmd.output().map_err(|err| {
-                CliError::operational(format!(
-                    "failed executing {engine} create '{}': {err}",
-                    engine_bin.display()
-                ))
-            })
-        };
-
-    let first = run_create(false)?;
+    let first = run_create_container_cmd(
+        engine,
+        engine_bin,
+        image_ref,
+        platform_str.as_deref(),
+        false,
+        verbose_out.as_deref_mut(),
+    )?;
     let output = if first.status.success() {
         first
     } else {
         // `FROM scratch` images without CMD/ENTRYPOINT require a dummy command for `create`.
-        let fallback = run_create(true)?;
+        let fallback = run_create_container_cmd(
+            engine,
+            engine_bin,
+            image_ref,
+            platform_str.as_deref(),
+            true,
+            verbose_out,
+        )?;
         if !fallback.status.success() {
             let stderr = String::from_utf8_lossy(&fallback.stderr);
             return Err(CliError::operational(format!(
@@ -392,6 +532,208 @@ fn create_export_container(
     Ok(cid)
 }
 
+fn run_command_with_streaming<'w>(
+    cmd: &mut Command,
+    verbose_out: Option<&mut (dyn Write + Send + 'w)>,
+    forward_stdout: bool,
+) -> io::Result<std::process::Output> {
+    let Some(sink) = verbose_out else {
+        return cmd.output();
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let sink = parking_lot::Mutex::new(sink);
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let out_handle =
+            scope.spawn(|| read_and_forward_stream(stdout, forward_stdout.then_some(&sink)));
+        let err_handle = scope.spawn(|| read_and_forward_stream(stderr, Some(&sink)));
+        let out_res = out_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked")));
+        let err_res = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader thread panicked")));
+        (out_res, err_res)
+    });
+    let status = child.wait()?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_res?,
+        stderr: stderr_res?,
+    })
+}
+
+fn run_export_command_streaming_stderr<'w>(
+    cmd: &mut Command,
+    verbose_out: Option<&mut (dyn Write + Send + 'w)>,
+) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stderr = child.stderr.take();
+    let stderr_res = if let Some(sink) = verbose_out {
+        let sink = parking_lot::Mutex::new(sink);
+        read_and_forward_stream(stderr, Some(&sink))
+    } else {
+        read_and_forward_stream(stderr, None)
+    };
+    let status = child.wait()?;
+    Ok((status, stderr_res?))
+}
+
+fn read_and_forward_stream<'a, 'w, R: io::Read>(
+    reader: Option<R>,
+    sink: Option<&parking_lot::Mutex<&'a mut (dyn Write + Send + 'w)>>,
+) -> io::Result<Vec<u8>> {
+    let Some(mut reader) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut captured = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        captured.extend_from_slice(chunk);
+        if let Some(sink) = sink {
+            let mut guard = sink.lock();
+            let _ = guard.write_all(chunk);
+            let _ = guard.flush();
+        }
+    }
+    Ok(captured)
+}
+
+fn command_failure_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed_err = stderr.trim();
+    if trimmed_err.is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        trimmed_err.to_owned()
+    }
+}
+
+/// Dependencies and output sink for [`convert_image_with_output`].
+pub struct ConvertDeps<'a> {
+    /// Host or fake container CLI runner.
+    pub runner: &'a dyn ContainerRunner,
+    /// Read-only block image builder (`mke2fs` or archive builder).
+    pub block_builder: &'a dyn BlockImageBuilder,
+    /// Optional `e2fsck` binary path for filesystem verification.
+    pub e2fsck_binary: Option<&'a Path>,
+    /// Whether `--json` was requested (suppresses default progress and warnings unless `-v` is set).
+    pub json_output: bool,
+    /// Writer receiving phase progress, verbose diagnostics, subprocess output, and warnings (`stderr`).
+    pub stderr: &'a mut (dyn Write + Send),
+}
+
+impl fmt::Debug for ConvertDeps<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConvertDeps")
+            .field("block_builder", &self.block_builder)
+            .field("e2fsck_binary", &self.e2fsck_binary)
+            .field("json_output", &self.json_output)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Standard,
+    Quiet,
+    Verbose,
+}
+
+impl OutputMode {
+    fn from_flags(
+        verbose: bool,
+        quiet: bool,
+        json_output: bool,
+    ) -> std::result::Result<Self, CliError> {
+        if verbose && quiet {
+            return Err(CliError::validation(
+                "cannot use --verbose (-v) and --quiet (-q) together",
+            ));
+        }
+        if verbose {
+            Ok(Self::Verbose)
+        } else if quiet || json_output {
+            Ok(Self::Quiet)
+        } else {
+            Ok(Self::Standard)
+        }
+    }
+}
+
+struct ConvertSink<'a> {
+    mode: OutputMode,
+    stderr: &'a mut (dyn Write + Send),
+}
+
+impl<'a> ConvertSink<'a> {
+    fn new(mode: OutputMode, stderr: &'a mut (dyn Write + Send)) -> Self {
+        Self { mode, stderr }
+    }
+
+    fn is_verbose(&self) -> bool {
+        self.mode == OutputMode::Verbose
+    }
+
+    fn start_stage(&mut self, index: usize, total: usize, label: &str) {
+        if self.mode != OutputMode::Quiet {
+            let _ = writeln!(self.stderr, "[{index}/{total}] {label}...");
+            let _ = self.stderr.flush();
+        }
+    }
+
+    fn detail(&mut self, args: fmt::Arguments<'_>) {
+        if self.mode == OutputMode::Verbose {
+            let _ = writeln!(self.stderr, "  {args}");
+            let _ = self.stderr.flush();
+        }
+    }
+
+    fn meta(&mut self, args: fmt::Arguments<'_>) {
+        if self.mode == OutputMode::Verbose {
+            let _ = writeln!(self.stderr, "{args}");
+            let _ = self.stderr.flush();
+        }
+    }
+
+    fn finish_stage(&mut self, elapsed: Duration) {
+        if self.mode == OutputMode::Verbose {
+            let _ = writeln!(self.stderr, "  done ({})", format_duration(elapsed));
+            let _ = self.stderr.flush();
+        }
+    }
+
+    fn verbose_writer(&mut self) -> Option<&mut (dyn Write + Send)> {
+        (self.mode == OutputMode::Verbose).then_some(self.stderr)
+    }
+
+    fn emit_warnings(&mut self, warnings: &[String], json_output: bool, quiet: bool) {
+        if !json_output && !quiet {
+            for warning in warnings {
+                let _ = writeln!(self.stderr, "warning: {warning}");
+            }
+            let _ = self.stderr.flush();
+        }
+    }
+}
+
+fn format_duration(d: Duration) -> String {
+    if d.as_secs() >= 1 {
+        format!("{:.2}s", d.as_secs_f64())
+    } else {
+        format!("{}ms", d.as_millis())
+    }
+}
+
 /// Executes `micro-agents image ...` offline and returns formatted output.
 ///
 /// # Errors
@@ -405,6 +747,7 @@ pub async fn execute(
 ) -> std::result::Result<String, CliError> {
     match &args.command {
         ImageCommand::Convert(convert_args) => {
+            let _ = OutputMode::from_flags(convert_args.verbose, convert_args.quiet, json_output)?;
             let runtime_dir = resolve_runtime_dir(config_path, runtime_dir_override)?;
             validate_output_destination(convert_args.output.as_deref(), convert_args.force)?;
             if let Some(raw_platform) = &convert_args.platform {
@@ -419,13 +762,15 @@ pub async fn execute(
                     .map_err(|err| map_workspace_error(&err))?
                     .with_headroom_percent(args_cloned.headroom);
                 let e2fsck_bin = find_e2fsck_binary();
-                convert_image_with_deps(
-                    &args_cloned,
-                    &runtime_dir,
-                    &runner,
-                    &builder,
-                    e2fsck_bin.as_deref(),
-                )
+                let mut stderr = io::stderr();
+                let mut deps = ConvertDeps {
+                    runner: &runner,
+                    block_builder: &builder,
+                    e2fsck_binary: e2fsck_bin.as_deref(),
+                    json_output,
+                    stderr: &mut stderr,
+                };
+                convert_image_with_output(&args_cloned, &runtime_dir, &mut deps)
             })
             .await
             .map_err(|err| {
@@ -436,20 +781,19 @@ pub async fn execute(
                 serde_json::to_string_pretty(&report)
                     .map_err(|err| CliError::operational(err.to_string()))
             } else {
-                emit_warnings_to_stderr(&report.warnings);
                 Ok(format_convert_report(&report))
             }
         }
     }
 }
 
-/// Converts `<INPUT>` using explicit dependencies (used by production execution and tests).
+/// Converts `<INPUT>` using explicit dependencies, writing progress to `stderr`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] with:
 /// - `1` (`Operational`) on missing `docker`/`podman`/`mke2fs`, build/export failure, or I/O/digest errors.
-/// - `2` (`Validation`) on bad `--platform`, missing local file, invalid `--tag`, or `--strict` failure.
+/// - `2` (`Validation`) on bad `--platform`, missing local file, invalid `--tag`, conflicting flags, or `--strict` failure.
 /// - `4` (`AuthOrPolicy`) when `--output` already exists and `--force` is not set.
 pub fn convert_image_with_deps(
     args: &ImageConvertArgs,
@@ -458,6 +802,28 @@ pub fn convert_image_with_deps(
     block_builder: &dyn BlockImageBuilder,
     e2fsck_binary: Option<&Path>,
 ) -> std::result::Result<ImageConvertReport, CliError> {
+    let mut stderr = io::stderr();
+    let mut deps = ConvertDeps {
+        runner,
+        block_builder,
+        e2fsck_binary,
+        json_output: false,
+        stderr: &mut stderr,
+    };
+    convert_image_with_output(args, runtime_dir, &mut deps)
+}
+
+/// Converts `<INPUT>` using explicit dependencies and an injectable output sink.
+///
+/// # Errors
+///
+/// Returns [`CliError`] with the same semantic exit codes as [`convert_image_with_deps`].
+pub fn convert_image_with_output(
+    args: &ImageConvertArgs,
+    runtime_dir: &Path,
+    deps: &mut ConvertDeps<'_>,
+) -> std::result::Result<ImageConvertReport, CliError> {
+    let mode = OutputMode::from_flags(args.verbose, args.quiet, deps.json_output)?;
     let platform = match &args.platform {
         Some(raw) => OciPlatformSpec::parse(raw).map_err(|err| map_workspace_error(&err))?,
         None => OciPlatformSpec::host_linux(),
@@ -465,6 +831,7 @@ pub fn convert_image_with_deps(
     validate_output_destination(args.output.as_deref(), args.force)?;
 
     let source = classify_input(args)?;
+    let total_steps = total_stages(&source);
     let staging = TempDir::new().map_err(|err| {
         CliError::operational(format!("failed creating temporary staging dir: {err}"))
     })?;
@@ -473,17 +840,30 @@ pub fn convert_image_with_deps(
         CliError::operational(format!("failed creating staging rootfs dir: {err}"))
     })?;
 
-    let (source_kind, repo_hint) =
-        unpack_classified_source(source, args, &platform, runner, staging.path(), &rootfs_dir)?;
+    let mut sink = ConvertSink::new(mode, deps.stderr);
+    sink.meta(format_args!(
+        "source: {} (input: {})",
+        source.label(),
+        args.input.trim()
+    ));
+    sink.meta(format_args!("platform: {platform}"));
+    sink.meta(format_args!("staging: {}", staging.path().display()));
 
-    prepare_guest_rootfs(&rootfs_dir)?;
-    let warnings = validate_guest_rootfs(&rootfs_dir)?;
-    if args.strict && !warnings.is_empty() {
-        return Err(CliError::validation(format!(
-            "guest rootfs validation failed (--strict): {}",
-            warnings.join("; ")
-        )));
-    }
+    let (source_kind, repo_hint, next_step) = unpack_classified_source(
+        source,
+        &UnpackContext {
+            args,
+            platform: &platform,
+            runner: deps.runner,
+            staging_dir: staging.path(),
+            rootfs_dir: &rootfs_dir,
+            total_steps,
+        },
+        &mut sink,
+    )?;
+
+    let warnings =
+        prepare_and_validate_stage(&rootfs_dir, args.strict, next_step, total_steps, &mut sink)?;
 
     let dest_parent = match &args.output {
         Some(out) => effective_parent_dir(out),
@@ -497,30 +877,30 @@ pub fn convert_image_with_deps(
     })?;
 
     let tmp_image = dest_parent.join(format!(".tmp.{}.ext4", Ulid::new()));
-    let info =
-        match block_builder.build_ro_image(&rootfs_dir, &tmp_image, DEFAULT_MAX_OCI_IMAGE_BYTES) {
-            Ok(info) => info,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_image);
-                return Err(map_workspace_error(&err));
-            }
-        };
+    let (info, e2fsck_status) = build_and_verify_image_stage(
+        &BuildStageInput {
+            rootfs_dir: &rootfs_dir,
+            tmp_image: &tmp_image,
+            headroom: args.headroom,
+            block_builder: deps.block_builder,
+            e2fsck_binary: deps.e2fsck_binary,
+            build_step: next_step + 1,
+            total_steps,
+        },
+        &mut sink,
+    )?;
 
-    let e2fsck_status = match verify_ext4_image_with_binary(e2fsck_binary, &tmp_image) {
-        Ok(status) => status,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_image);
-            return Err(map_workspace_error(&err));
-        }
-    };
-
-    let output_path = install_built_image(
+    let output_path = install_image_stage(
         &tmp_image,
         &dest_parent,
         &info.sha256,
-        args.output.as_deref(),
-        args.force,
+        args,
+        next_step + 3,
+        total_steps,
+        &mut sink,
     )?;
+
+    sink.emit_warnings(&warnings, deps.json_output, args.quiet);
 
     let manifest_image = format_manifest_image(
         repo_hint.as_deref(),
@@ -541,6 +921,129 @@ pub fn convert_image_with_deps(
     })
 }
 
+fn prepare_and_validate_stage(
+    rootfs_dir: &Path,
+    strict: bool,
+    step: usize,
+    total_steps: usize,
+    sink: &mut ConvertSink<'_>,
+) -> std::result::Result<Vec<String>, CliError> {
+    let started = Instant::now();
+    sink.start_stage(step, total_steps, "Preparing and validating guest rootfs");
+    prepare_guest_rootfs(rootfs_dir)?;
+    let warnings = validate_guest_rootfs(rootfs_dir)?;
+    if sink.is_verbose() {
+        let tree_bytes =
+            compute_dir_size_bytes(rootfs_dir).map_err(|err| map_workspace_error(&err))?;
+        sink.detail(format_args!("tree_bytes: {tree_bytes}"));
+        sink.detail(format_args!("warnings: {}", warnings.len()));
+    }
+    if strict && !warnings.is_empty() {
+        return Err(CliError::validation(format!(
+            "guest rootfs validation failed (--strict): {}",
+            warnings.join("; ")
+        )));
+    }
+    sink.finish_stage(started.elapsed());
+    Ok(warnings)
+}
+
+struct BuildStageInput<'a> {
+    rootfs_dir: &'a Path,
+    tmp_image: &'a Path,
+    headroom: u32,
+    block_builder: &'a dyn BlockImageBuilder,
+    e2fsck_binary: Option<&'a Path>,
+    build_step: usize,
+    total_steps: usize,
+}
+
+fn build_and_verify_image_stage(
+    input: &BuildStageInput<'_>,
+    sink: &mut ConvertSink<'_>,
+) -> std::result::Result<(ma_workspace::block_builder::BlockImageInfo, E2fsckStatus), CliError> {
+    let build_started = Instant::now();
+    sink.start_stage(input.build_step, input.total_steps, "Building ext4 image");
+    sink.detail(format_args!(
+        "builder: {}, headroom: {}%",
+        input.block_builder.format_name(),
+        input.headroom
+    ));
+    let info = match input.block_builder.build_ro_image_verbose(
+        input.rootfs_dir,
+        input.tmp_image,
+        DEFAULT_MAX_OCI_IMAGE_BYTES,
+        sink.verbose_writer(),
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            let _ = fs::remove_file(input.tmp_image);
+            return Err(map_workspace_error(&err));
+        }
+    };
+    sink.detail(format_args!(
+        "image_size: {} bytes, sha256: {}",
+        info.size_bytes, info.sha256
+    ));
+    sink.finish_stage(build_started.elapsed());
+
+    let verify_started = Instant::now();
+    sink.start_stage(
+        input.build_step + 1,
+        input.total_steps,
+        "Verifying ext4 image",
+    );
+    if let Some(bin) = input.e2fsck_binary {
+        sink.detail(format_args!("e2fsck: {}", bin.display()));
+    } else {
+        sink.detail(format_args!("e2fsck: not found"));
+    }
+    let e2fsck_status = match verify_ext4_image_verbose(
+        input.e2fsck_binary,
+        input.tmp_image,
+        sink.verbose_writer(),
+    ) {
+        Ok(status) => status,
+        Err(err) => {
+            let _ = fs::remove_file(input.tmp_image);
+            return Err(map_workspace_error(&err));
+        }
+    };
+    sink.detail(format_args!(
+        "status: {}",
+        match e2fsck_status {
+            E2fsckStatus::Verified => "verified",
+            E2fsckStatus::Skipped => "skipped",
+        }
+    ));
+    sink.finish_stage(verify_started.elapsed());
+
+    Ok((info, e2fsck_status))
+}
+
+fn install_image_stage(
+    tmp_image: &Path,
+    dest_parent: &Path,
+    sha256: &str,
+    args: &ImageConvertArgs,
+    step: usize,
+    total_steps: usize,
+    sink: &mut ConvertSink<'_>,
+) -> std::result::Result<PathBuf, CliError> {
+    let started = Instant::now();
+    sink.start_stage(step, total_steps, "Installing image");
+    let output_path = install_built_image(
+        tmp_image,
+        dest_parent,
+        sha256,
+        args.output.as_deref(),
+        args.force,
+    )?;
+    sink.detail(format_args!("output: {}", output_path.display()));
+    sink.finish_stage(started.elapsed());
+    Ok(output_path)
+}
+
 enum ClassifiedInput {
     Dockerfile {
         context_dir: PathBuf,
@@ -550,6 +1053,28 @@ enum ClassifiedInput {
     LocalArchive(PathBuf),
     RootfsTar(PathBuf),
     ImageRef(String),
+}
+
+impl ClassifiedInput {
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::Dockerfile { .. } => "dockerfile",
+            Self::OciLayoutDir(_) => "oci_layout",
+            Self::LocalArchive(_) => "local_archive",
+            Self::RootfsTar(_) => "rootfs_tar",
+            Self::ImageRef(_) => "image_ref",
+        }
+    }
+}
+
+const fn total_stages(source: &ClassifiedInput) -> usize {
+    match source {
+        ClassifiedInput::Dockerfile { .. } => 7,
+        ClassifiedInput::ImageRef(_) => 6,
+        ClassifiedInput::OciLayoutDir(_)
+        | ClassifiedInput::LocalArchive(_)
+        | ClassifiedInput::RootfsTar(_) => 5,
+    }
 }
 
 fn classify_input(args: &ImageConvertArgs) -> std::result::Result<ClassifiedInput, CliError> {
@@ -628,65 +1153,52 @@ fn looks_like_missing_file_path(input: &str) -> bool {
         || input.ends_with("Dockerfile")
 }
 
+struct UnpackContext<'a> {
+    args: &'a ImageConvertArgs,
+    platform: &'a OciPlatformSpec,
+    runner: &'a dyn ContainerRunner,
+    staging_dir: &'a Path,
+    rootfs_dir: &'a Path,
+    total_steps: usize,
+}
+
 fn unpack_classified_source(
     source: ClassifiedInput,
-    args: &ImageConvertArgs,
-    platform: &OciPlatformSpec,
-    runner: &dyn ContainerRunner,
-    staging_dir: &Path,
-    rootfs_dir: &Path,
-) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
+    ctx: &UnpackContext<'_>,
+    sink: &mut ConvertSink<'_>,
+) -> std::result::Result<(ImageSourceKind, Option<String>, usize), CliError> {
     match source {
         ClassifiedInput::Dockerfile {
             context_dir,
             dockerfile,
-        } => unpack_dockerfile_source(
-            &context_dir,
-            dockerfile.as_deref(),
-            args,
-            platform,
-            runner,
-            staging_dir,
-            rootfs_dir,
-        ),
-        ClassifiedInput::ImageRef(image_ref) => {
-            let (engine, engine_bin) = resolve_container_engine(args.engine, runner)?;
-            let export_tar = staging_dir.join("export.tar");
-            let explicit_platform = args.platform.as_ref().map(|_| platform);
-            runner.export_image_tar(
-                engine,
-                &engine_bin,
-                &image_ref,
-                explicit_platform,
-                &export_tar,
-            )?;
-            unpack_flattened_rootfs_tar(
-                &export_tar,
-                rootfs_dir,
-                DEFAULT_MAX_OCI_IMAGE_BYTES,
-                SpecialEntryPolicy::Skip,
-            )
-            .map_err(|err| map_workspace_error(&err))?;
-            Ok((ImageSourceKind::ImageRef, Some(image_ref)))
+        } => {
+            let (kind, hint) =
+                unpack_dockerfile_source(&context_dir, dockerfile.as_deref(), ctx, sink)?;
+            Ok((kind, hint, 4))
         }
-        ClassifiedInput::OciLayoutDir(layout_dir) => {
+        ClassifiedInput::ImageRef(image_ref) => {
+            let (kind, hint) = unpack_image_ref_source(image_ref, ctx, sink)?;
+            Ok((kind, hint, 3))
+        }
+        ClassifiedInput::OciLayoutDir(layout_dir) => run_unpack_stage(1, ctx, sink, || {
             let res = unpack_oci_layout_dir(
                 &layout_dir,
-                rootfs_dir,
-                platform,
-                args.tag.as_deref(),
+                ctx.rootfs_dir,
+                ctx.platform,
+                ctx.args.tag.as_deref(),
                 DEFAULT_MAX_OCI_IMAGE_BYTES,
                 SpecialEntryPolicy::Skip,
             )
             .map_err(|err| map_workspace_error(&err))?;
             Ok((ImageSourceKind::OciLayout, res.repo_tag_hint))
-        }
-        ClassifiedInput::LocalArchive(archive_path) => {
+        })
+        .map(|(kind, hint)| (kind, hint, 2)),
+        ClassifiedInput::LocalArchive(archive_path) => run_unpack_stage(1, ctx, sink, || {
             let res = unpack_local_archive(
                 &archive_path,
-                rootfs_dir,
-                platform,
-                args.tag.as_deref(),
+                ctx.rootfs_dir,
+                ctx.platform,
+                ctx.args.tag.as_deref(),
                 DEFAULT_MAX_OCI_IMAGE_BYTES,
                 SpecialEntryPolicy::Skip,
             )
@@ -697,31 +1209,86 @@ fn unpack_classified_source(
                 LocalArchiveFormat::FlattenedRootfs => ImageSourceKind::RootfsTar,
             };
             Ok((kind, res.repo_tag_hint))
-        }
-        ClassifiedInput::RootfsTar(tar_path) => {
+        })
+        .map(|(kind, hint)| (kind, hint, 2)),
+        ClassifiedInput::RootfsTar(tar_path) => run_unpack_stage(1, ctx, sink, || {
             unpack_flattened_rootfs_tar(
                 &tar_path,
-                rootfs_dir,
+                ctx.rootfs_dir,
                 DEFAULT_MAX_OCI_IMAGE_BYTES,
                 SpecialEntryPolicy::Skip,
             )
             .map_err(|err| map_workspace_error(&err))?;
             Ok((ImageSourceKind::RootfsTar, None))
-        }
+        })
+        .map(|(kind, hint)| (kind, hint, 2)),
     }
+}
+
+fn unpack_image_ref_source(
+    image_ref: String,
+    ctx: &UnpackContext<'_>,
+    sink: &mut ConvertSink<'_>,
+) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
+    let (engine, engine_bin) = resolve_container_engine(ctx.args.engine, ctx.runner)?;
+    let export_tar = ctx.staging_dir.join("export.tar");
+    let explicit_platform = ctx.args.platform.as_ref().map(|_| ctx.platform);
+
+    let export_started = Instant::now();
+    sink.start_stage(1, ctx.total_steps, "Exporting container image");
+    sink.detail(format_args!("engine: {engine} ({})", engine_bin.display()));
+    sink.detail(format_args!("image: {image_ref}"));
+    sink.detail(format_args!("dest: {}", export_tar.display()));
+    ctx.runner.export_image_tar_verbose(
+        &ContainerExportRequest {
+            engine,
+            engine_bin: &engine_bin,
+            image_ref: &image_ref,
+            platform: explicit_platform,
+            dest_tar: &export_tar,
+        },
+        sink.verbose_writer(),
+    )?;
+    sink.finish_stage(export_started.elapsed());
+
+    run_unpack_stage(2, ctx, sink, || {
+        unpack_flattened_rootfs_tar(
+            &export_tar,
+            ctx.rootfs_dir,
+            DEFAULT_MAX_OCI_IMAGE_BYTES,
+            SpecialEntryPolicy::Skip,
+        )
+        .map_err(|err| map_workspace_error(&err))?;
+        Ok((ImageSourceKind::ImageRef, Some(image_ref)))
+    })
+}
+
+fn run_unpack_stage(
+    step: usize,
+    ctx: &UnpackContext<'_>,
+    sink: &mut ConvertSink<'_>,
+    action: impl FnOnce() -> std::result::Result<(ImageSourceKind, Option<String>), CliError>,
+) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
+    let started = Instant::now();
+    sink.start_stage(step, ctx.total_steps, "Unpacking rootfs");
+    sink.detail(format_args!("dest: {}", ctx.rootfs_dir.display()));
+    let (kind, hint) = action()?;
+    sink.detail(format_args!("source_kind: {kind}"));
+    if let Some(repo_hint) = &hint {
+        sink.detail(format_args!("repo_hint: {repo_hint}"));
+    }
+    sink.finish_stage(started.elapsed());
+    Ok((kind, hint))
 }
 
 fn unpack_dockerfile_source(
     context_dir: &Path,
     dockerfile: Option<&Path>,
-    args: &ImageConvertArgs,
-    platform: &OciPlatformSpec,
-    runner: &dyn ContainerRunner,
-    staging_dir: &Path,
-    rootfs_dir: &Path,
+    ctx: &UnpackContext<'_>,
+    sink: &mut ConvertSink<'_>,
 ) -> std::result::Result<(ImageSourceKind, Option<String>), CliError> {
-    let (engine, engine_bin) = resolve_container_engine(args.engine, runner)?;
-    let (effective_tag, temporary_tag) = match &args.tag {
+    let (engine, engine_bin) = resolve_container_engine(ctx.args.engine, ctx.runner)?;
+    let (effective_tag, temporary_tag) = match &ctx.args.tag {
         Some(explicit) => (explicit.clone(), false),
         None => (
             format!(
@@ -731,40 +1298,59 @@ fn unpack_dockerfile_source(
             true,
         ),
     };
-    runner.build_image(
-        engine,
-        &engine_bin,
-        context_dir,
-        dockerfile,
-        &effective_tag,
-        platform,
+
+    let build_started = Instant::now();
+    sink.start_stage(1, ctx.total_steps, "Building container image");
+    sink.detail(format_args!("engine: {engine} ({})", engine_bin.display()));
+    sink.detail(format_args!("tag: {effective_tag}"));
+    ctx.runner.build_image_verbose(
+        &ContainerBuildRequest {
+            engine,
+            engine_bin: &engine_bin,
+            context_dir,
+            dockerfile,
+            tag: &effective_tag,
+            platform: ctx.platform,
+        },
+        sink.verbose_writer(),
     )?;
-    let export_tar = staging_dir.join("export.tar");
-    let export_res = runner.export_image_tar(
-        engine,
-        &engine_bin,
-        &effective_tag,
-        Some(platform),
-        &export_tar,
+    sink.finish_stage(build_started.elapsed());
+
+    let export_tar = ctx.staging_dir.join("export.tar");
+    let export_started = Instant::now();
+    sink.start_stage(2, ctx.total_steps, "Exporting container image");
+    sink.detail(format_args!("dest: {}", export_tar.display()));
+    let export_res = ctx.runner.export_image_tar_verbose(
+        &ContainerExportRequest {
+            engine,
+            engine_bin: &engine_bin,
+            image_ref: &effective_tag,
+            platform: Some(ctx.platform),
+            dest_tar: &export_tar,
+        },
+        sink.verbose_writer(),
     );
     if temporary_tag {
-        runner.remove_image(&engine_bin, &effective_tag);
+        ctx.runner.remove_image(&engine_bin, &effective_tag);
     }
     export_res?;
+    sink.finish_stage(export_started.elapsed());
 
-    unpack_flattened_rootfs_tar(
-        &export_tar,
-        rootfs_dir,
-        DEFAULT_MAX_OCI_IMAGE_BYTES,
-        SpecialEntryPolicy::Skip,
-    )
-    .map_err(|err| map_workspace_error(&err))?;
     let hint = if temporary_tag {
         None
     } else {
         Some(effective_tag)
     };
-    Ok((ImageSourceKind::Dockerfile, hint))
+    run_unpack_stage(3, ctx, sink, || {
+        unpack_flattened_rootfs_tar(
+            &export_tar,
+            ctx.rootfs_dir,
+            DEFAULT_MAX_OCI_IMAGE_BYTES,
+            SpecialEntryPolicy::Skip,
+        )
+        .map_err(|err| map_workspace_error(&err))?;
+        Ok((ImageSourceKind::Dockerfile, hint))
+    })
 }
 
 fn resolve_container_engine(
@@ -1185,13 +1771,6 @@ fn map_workspace_error(err: &WorkspaceError) -> CliError {
         CliError::validation(err.to_string())
     } else {
         CliError::operational(err.to_string())
-    }
-}
-
-fn emit_warnings_to_stderr(warnings: &[String]) {
-    let mut stderr = io::stderr();
-    for warning in warnings {
-        let _ = writeln!(stderr, "warning: {warning}");
     }
 }
 

@@ -5,8 +5,9 @@ use std::sync::Mutex;
 
 use ma_cli::cli::context::{CliError, CliExitCode};
 use ma_cli::cli::image::{
-    ContainerEngine, ContainerRunner, ImageConvertArgs, ImageConvertReport, ImageSourceKind,
-    convert_image_with_deps,
+    ContainerBuildRequest, ContainerEngine, ContainerExportRequest, ContainerRunner, ConvertDeps,
+    ImageConvertArgs, ImageConvertReport, ImageSourceKind, SystemContainerRunner,
+    convert_image_with_deps, convert_image_with_output,
 };
 use ma_cli::cli::run_cli_with_exit;
 use ma_workspace::block_builder::{
@@ -36,6 +37,8 @@ struct FakeContainerRunner {
     engines: BTreeMap<ContainerEngine, PathBuf>,
     env: BTreeMap<String, String>,
     tar_payload: Mutex<Vec<u8>>,
+    build_stream_output: Option<String>,
+    export_stream_output: Option<String>,
     build_calls: Mutex<Vec<BuildCall>>,
     export_calls: Mutex<Vec<ExportCall>>,
     removed_images: Mutex<Vec<String>>,
@@ -49,6 +52,8 @@ impl FakeContainerRunner {
             engines,
             env: BTreeMap::new(),
             tar_payload: Mutex::new(tar_bytes),
+            build_stream_output: None,
+            export_stream_output: None,
             build_calls: Mutex::new(Vec::new()),
             export_calls: Mutex::new(Vec::new()),
             removed_images: Mutex::new(Vec::new()),
@@ -83,6 +88,25 @@ impl ContainerRunner for FakeContainerRunner {
         Ok(())
     }
 
+    fn build_image_verbose(
+        &self,
+        req: &ContainerBuildRequest<'_>,
+        verbose_out: Option<&mut (dyn std::io::Write + Send)>,
+    ) -> Result<(), CliError> {
+        if let (Some(out), Some(msg)) = (verbose_out, &self.build_stream_output) {
+            let _ = out.write_all(msg.as_bytes());
+            let _ = out.flush();
+        }
+        self.build_image(
+            req.engine,
+            req.engine_bin,
+            req.context_dir,
+            req.dockerfile,
+            req.tag,
+            req.platform,
+        )
+    }
+
     fn export_image_tar(
         &self,
         engine: ContainerEngine,
@@ -100,6 +124,24 @@ impl ContainerRunner for FakeContainerRunner {
         fs::write(dest_tar, &*self.tar_payload.lock().unwrap())
             .map_err(|err| CliError::operational(format!("fake export write failed: {err}")))?;
         Ok(())
+    }
+
+    fn export_image_tar_verbose(
+        &self,
+        req: &ContainerExportRequest<'_>,
+        verbose_out: Option<&mut (dyn std::io::Write + Send)>,
+    ) -> Result<(), CliError> {
+        if let (Some(out), Some(msg)) = (verbose_out, &self.export_stream_output) {
+            let _ = out.write_all(msg.as_bytes());
+            let _ = out.flush();
+        }
+        self.export_image_tar(
+            req.engine,
+            req.engine_bin,
+            req.image_ref,
+            req.platform,
+            req.dest_tar,
+        )
     }
 
     fn remove_image(&self, _engine_bin: &Path, image_ref: &str) {
@@ -175,6 +217,8 @@ fn default_convert_args(input: impl Into<String>) -> ImageConvertArgs {
         from_tar: false,
         headroom: 35,
         strict: false,
+        verbose: false,
+        quiet: false,
     }
 }
 
@@ -769,5 +813,403 @@ fn warns_when_ca_certs_or_path_binary_are_not_world_accessible() {
         linked_report.warnings.is_empty(),
         "{:?}",
         linked_report.warnings
+    );
+}
+
+#[tokio::test]
+async fn cli_rejects_conflicting_verbose_and_quiet_flags_with_exit_2() {
+    use clap::Parser as _;
+    use ma_cli::cli::{Cli, Command, image::ImageCommand};
+
+    let verbose_cli =
+        Cli::try_parse_from(["micro-agents", "image", "convert", "-v", "local/agent:dev"])
+            .expect("-v should parse");
+    assert!(matches!(
+        verbose_cli.command,
+        Command::Image(ma_cli::cli::image::ImageArgs {
+            command: ImageCommand::Convert(ref args)
+        }) if args.verbose && !args.quiet
+    ));
+
+    let quiet_cli =
+        Cli::try_parse_from(["micro-agents", "image", "convert", "-q", "local/agent:dev"])
+            .expect("-q should parse");
+    assert!(matches!(
+        quiet_cli.command,
+        Command::Image(ma_cli::cli::image::ImageArgs {
+            command: ImageCommand::Convert(ref args)
+        }) if !args.verbose && args.quiet
+    ));
+
+    let conflict = Cli::try_parse_from([
+        "micro-agents",
+        "image",
+        "convert",
+        "-v",
+        "-q",
+        "local/agent:dev",
+    ])
+    .unwrap_err();
+    assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+    let err = run_cli_with_exit([
+        "micro-agents",
+        "image",
+        "convert",
+        "-v",
+        "-q",
+        "local/agent:dev",
+    ])
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit_code(), CliExitCode::Validation);
+}
+
+#[test]
+fn default_mode_emits_dynamic_phase_progress_and_warnings_to_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+
+    // 1. Dockerfile -> 7 phases
+    let build_dir = tmp.path().join("df-ctx");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(build_dir.join("Dockerfile"), "FROM scratch\n").unwrap();
+    let runner = FakeContainerRunner::with_tar(valid_guest_rootfs_tar());
+    let df_args = default_convert_args(build_dir.to_string_lossy().into_owned());
+    let mut df_stderr = Vec::new();
+    let mut df_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: None,
+        json_output: false,
+        stderr: &mut df_stderr,
+    };
+    convert_image_with_output(&df_args, &runtime_dir, &mut df_deps).unwrap();
+    let df_text = String::from_utf8(df_stderr).unwrap();
+    assert!(df_text.ends_with('\n'), "{df_text:?}");
+    assert!(
+        !df_text.contains('\x1b') && !df_text.contains('\r'),
+        "{df_text:?}"
+    );
+    for step in 1..=7 {
+        let prefix = format!("[{step}/7] ");
+        assert!(df_text.contains(&prefix), "missing {prefix} in:\n{df_text}");
+    }
+
+    // 2. ImageRef -> 6 phases
+    let ref_args = default_convert_args("local/opencode:dev");
+    let mut ref_stderr = Vec::new();
+    let mut ref_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: None,
+        json_output: false,
+        stderr: &mut ref_stderr,
+    };
+    convert_image_with_output(&ref_args, &runtime_dir, &mut ref_deps).unwrap();
+    let ref_text = String::from_utf8(ref_stderr).unwrap();
+    for step in 1..=6 {
+        let prefix = format!("[{step}/6] ");
+        assert!(
+            ref_text.contains(&prefix),
+            "missing {prefix} in:\n{ref_text}"
+        );
+    }
+
+    // 3. RootfsTar with missing guest prerequisites -> 5 phases + warnings on stderr
+    let incomplete_tar = tmp.path().join("incomplete.tar");
+    fs::write(
+        &incomplete_tar,
+        make_rootfs_tar(&[TarEntrySpec::File("etc/readme.txt", b"hi", 0o644)]),
+    )
+    .unwrap();
+    let tar_args = default_convert_args(incomplete_tar.to_string_lossy().into_owned());
+    let mut tar_stderr = Vec::new();
+    let mut tar_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: None,
+        json_output: false,
+        stderr: &mut tar_stderr,
+    };
+    convert_image_with_output(&tar_args, &runtime_dir, &mut tar_deps).unwrap();
+    let tar_text = String::from_utf8(tar_stderr).unwrap();
+    for step in 1..=5 {
+        let prefix = format!("[{step}/5] ");
+        assert!(
+            tar_text.contains(&prefix),
+            "missing {prefix} in:\n{tar_text}"
+        );
+    }
+    assert!(tar_text.contains("warning:"), "{tar_text}");
+}
+
+#[test]
+fn quiet_mode_suppresses_progress_and_warnings_while_json_mode_suppresses_default_stderr() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let incomplete_tar = tmp.path().join("incomplete.tar");
+    fs::write(
+        &incomplete_tar,
+        make_rootfs_tar(&[TarEntrySpec::File("etc/readme.txt", b"hi", 0o644)]),
+    )
+    .unwrap();
+    let runner = FakeContainerRunner::default();
+
+    let mut quiet_args = default_convert_args(incomplete_tar.to_string_lossy().into_owned());
+    quiet_args.quiet = true;
+    let mut quiet_stderr = Vec::new();
+    let mut quiet_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: None,
+        json_output: false,
+        stderr: &mut quiet_stderr,
+    };
+    let report = convert_image_with_output(&quiet_args, &runtime_dir, &mut quiet_deps).unwrap();
+    assert_ne!(report.warnings, Vec::<String>::new());
+    assert_eq!(quiet_stderr, b"");
+
+    let json_args = default_convert_args(incomplete_tar.to_string_lossy().into_owned());
+    let mut json_stderr = Vec::new();
+    let mut json_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: None,
+        json_output: true,
+        stderr: &mut json_stderr,
+    };
+    convert_image_with_output(&json_args, &runtime_dir, &mut json_deps).unwrap();
+    assert_eq!(json_stderr, b"");
+}
+
+#[tokio::test]
+async fn verbose_mode_emits_step_metadata_streams_runner_output_and_keeps_json_valid() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let build_dir = tmp.path().join("df-verbose");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(build_dir.join("Dockerfile"), "FROM scratch\n").unwrap();
+
+    let fake_e2fsck = tmp.path().join("fake-e2fsck.sh");
+    fs::write(&fake_e2fsck, "#!/bin/sh\necho \"e2fsck: clean pass\"\n").unwrap();
+    fs::set_permissions(&fake_e2fsck, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut runner = FakeContainerRunner::with_tar(valid_guest_rootfs_tar());
+    runner.build_stream_output = Some("Step 1/1 : FROM scratch\n".to_owned());
+    runner.export_stream_output = Some("exporting layers...\n".to_owned());
+
+    let mut args = default_convert_args(build_dir.to_string_lossy().into_owned());
+    args.verbose = true;
+    let mut stderr_buf = Vec::new();
+    let mut deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: Some(&fake_e2fsck),
+        json_output: false,
+        stderr: &mut stderr_buf,
+    };
+    let report = convert_image_with_output(&args, &runtime_dir, &mut deps).unwrap();
+    assert_eq!(report.e2fsck_status, E2fsckStatus::Verified);
+
+    let stderr_text = String::from_utf8(stderr_buf).unwrap();
+    for expected in [
+        "source: dockerfile",
+        "platform: linux/amd64",
+        "engine: docker (/usr/bin/docker)",
+        "Step 1/1 : FROM scratch",
+        "exporting layers...",
+        "source_kind: dockerfile",
+        "tree_bytes:",
+        "headroom: 35%",
+        "image_size:",
+        &report.sha256,
+        "e2fsck: clean pass",
+        "status: verified",
+        "done (",
+    ] {
+        assert!(
+            stderr_text.contains(expected),
+            "missing '{expected}' in:\n{stderr_text}"
+        );
+    }
+
+    // With --json and -v, verbose diagnostics still write to stderr while stdout stays valid JSON.
+    let mut json_v_stderr = Vec::new();
+    let mut json_v_deps = ConvertDeps {
+        runner: &runner,
+        block_builder: &ArchiveBlockBuilder,
+        e2fsck_binary: Some(&fake_e2fsck),
+        json_output: true,
+        stderr: &mut json_v_stderr,
+    };
+    let json_v_report = convert_image_with_output(&args, &runtime_dir, &mut json_v_deps).unwrap();
+    assert!(
+        String::from_utf8(json_v_stderr)
+            .unwrap()
+            .contains("Step 1/1 : FROM scratch")
+    );
+    assert_eq!(json_v_report.sha256, report.sha256);
+
+    if find_mke2fs_binary().is_some() {
+        let tar_path = tmp.path().join("bin-e2e.tar");
+        fs::write(&tar_path, valid_guest_rootfs_tar()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_micro-agents"))
+            .args([
+                "--json",
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap(),
+                "image",
+                "convert",
+                "-v",
+                "--from-tar",
+                tar_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout_report: ImageConvertReport =
+            serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+        assert_eq!(stdout_report.source_kind, ImageSourceKind::RootfsTar);
+        let bin_stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            bin_stderr.contains("[1/5] Unpacking rootfs..."),
+            "{bin_stderr}"
+        );
+        assert!(bin_stderr.contains("mke2fs:"), "{bin_stderr}");
+    }
+}
+
+#[test]
+fn system_container_runner_streams_build_and_export_and_preserves_failure_context() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let payload = valid_guest_rootfs_tar();
+    let payload_file = tmp.path().join("payload.tar");
+    fs::write(&payload_file, &payload).unwrap();
+
+    let fake_docker = tmp.path().join("docker");
+    fs::write(
+        &fake_docker,
+        format!(
+            "#!/bin/sh\ncmd=\"$1\"\nshift\ncase \"$cmd\" in\n  build)\n    echo \"build-stdout: step 1\"\n    echo \"build-stderr: warning\" >&2\n    exit 0\n    ;;\n  create)\n    echo \"create-stderr: preparing\" >&2\n    echo \"cid_12345\"\n    exit 0\n    ;;\n  export)\n    echo \"export-stderr: streaming tar\" >&2\n    cat \"{}\"\n    exit 0\n    ;;\n  rm|rmi)\n    exit 0\n    ;;\nesac\nexit 1\n",
+            payload_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = SystemContainerRunner;
+    let platform = OciPlatformSpec::parse("linux/amd64").unwrap();
+    let mut build_buf = Vec::new();
+    runner
+        .build_image_verbose(
+            &ContainerBuildRequest {
+                engine: ContainerEngine::Docker,
+                engine_bin: &fake_docker,
+                context_dir: tmp.path(),
+                dockerfile: None,
+                tag: "local/test:dev",
+                platform: &platform,
+            },
+            Some(&mut build_buf),
+        )
+        .unwrap();
+    let build_logged = String::from_utf8(build_buf).unwrap();
+    assert!(
+        build_logged.contains("build-stdout: step 1"),
+        "{build_logged}"
+    );
+    assert!(
+        build_logged.contains("build-stderr: warning"),
+        "{build_logged}"
+    );
+
+    let dest_tar = tmp.path().join("exported.tar");
+    let mut export_buf = Vec::new();
+    runner
+        .export_image_tar_verbose(
+            &ContainerExportRequest {
+                engine: ContainerEngine::Docker,
+                engine_bin: &fake_docker,
+                image_ref: "local/test:dev",
+                platform: Some(&platform),
+                dest_tar: &dest_tar,
+            },
+            Some(&mut export_buf),
+        )
+        .unwrap();
+    assert_eq!(fs::read(&dest_tar).unwrap(), payload);
+    let export_logged = String::from_utf8(export_buf).unwrap();
+    assert!(
+        export_logged.contains("create-stderr: preparing"),
+        "{export_logged}"
+    );
+    assert!(
+        export_logged.contains("export-stderr: streaming tar"),
+        "{export_logged}"
+    );
+    assert!(!export_logged.contains("cid_12345"), "{export_logged}");
+}
+
+#[test]
+fn system_container_runner_preserves_failure_context_when_verbose() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = TempDir::new().unwrap();
+    let runner = SystemContainerRunner;
+    let platform = OciPlatformSpec::parse("linux/amd64").unwrap();
+    let failing_docker = tmp.path().join("docker-fail");
+    fs::write(
+        &failing_docker,
+        "#!/bin/sh\ncmd=\"$1\"\ncase \"$cmd\" in\n  build)\n    echo \"build failed detail\" >&2\n    exit 1\n    ;;\n  create)\n    echo \"cid_fail\"\n    exit 0\n    ;;\n  export)\n    echo \"export failed detail\" >&2\n    exit 1\n    ;;\n  rm|rmi)\n    exit 0\n    ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&failing_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut fail_build_buf = Vec::new();
+    let build_err = runner
+        .build_image_verbose(
+            &ContainerBuildRequest {
+                engine: ContainerEngine::Docker,
+                engine_bin: &failing_docker,
+                context_dir: tmp.path(),
+                dockerfile: None,
+                tag: "local/test:dev",
+                platform: &platform,
+            },
+            Some(&mut fail_build_buf),
+        )
+        .unwrap_err();
+    assert_eq!(build_err.exit_code(), CliExitCode::Operational);
+    assert!(
+        build_err.to_string().contains("build failed detail"),
+        "{build_err}"
+    );
+
+    let mut fail_export_buf = Vec::new();
+    let export_err = runner
+        .export_image_tar_verbose(
+            &ContainerExportRequest {
+                engine: ContainerEngine::Docker,
+                engine_bin: &failing_docker,
+                image_ref: "local/test:dev",
+                platform: Some(&platform),
+                dest_tar: &tmp.path().join("fail-export.tar"),
+            },
+            Some(&mut fail_export_buf),
+        )
+        .unwrap_err();
+    assert_eq!(export_err.exit_code(), CliExitCode::Operational);
+    assert!(
+        export_err.to_string().contains("export failed detail"),
+        "{export_err}"
     );
 }

@@ -60,6 +60,24 @@ pub trait BlockImageBuilder: Send + Sync + std::fmt::Debug {
         output_image: &Path,
         max_size_bytes: u64,
     ) -> Result<BlockImageInfo, WorkspaceError>;
+
+    /// Builds a read-only block image while optionally streaming verbose diagnostics to `verbose_out`.
+    ///
+    /// Implementations that do not support verbose streaming forward to [`Self::build_ro_image`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceError`] under the same conditions as [`Self::build_ro_image`].
+    fn build_ro_image_verbose(
+        &self,
+        source_dir: &Path,
+        output_image: &Path,
+        max_size_bytes: u64,
+        verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> Result<BlockImageInfo, WorkspaceError> {
+        let _ = verbose_out;
+        self.build_ro_image(source_dir, output_image, max_size_bytes)
+    }
 }
 
 /// Pure-Rust deterministic UID-normalized tar archive block builder.
@@ -194,6 +212,16 @@ impl BlockImageBuilder for Mke2fsImageBuilder {
         output_image: &Path,
         max_size_bytes: u64,
     ) -> Result<BlockImageInfo, WorkspaceError> {
+        self.build_ro_image_verbose(source_dir, output_image, max_size_bytes, None)
+    }
+
+    fn build_ro_image_verbose(
+        &self,
+        source_dir: &Path,
+        output_image: &Path,
+        max_size_bytes: u64,
+        verbose_out: Option<&mut (dyn Write + Send)>,
+    ) -> Result<BlockImageInfo, WorkspaceError> {
         validate_source_dir(source_dir)?;
         let tree = scan_tree(source_dir)?;
         if tree.file_bytes > max_size_bytes {
@@ -216,6 +244,7 @@ impl BlockImageBuilder for Mke2fsImageBuilder {
             output_image,
             tree,
             self.headroom_percent,
+            verbose_out,
         )
     }
 }
@@ -292,28 +321,33 @@ pub fn verify_ext4_image_with_binary(
     e2fsck_binary: Option<&Path>,
     image_path: impl AsRef<Path>,
 ) -> Result<E2fsckStatus, WorkspaceError> {
+    verify_ext4_image_verbose(e2fsck_binary, image_path, None)
+}
+
+/// Verifies an `ext4` block image with `e2fsck -fn`, streaming output to `verbose_out` when provided.
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
+pub fn verify_ext4_image_verbose(
+    e2fsck_binary: Option<&Path>,
+    image_path: impl AsRef<Path>,
+    verbose_out: Option<&mut (dyn Write + Send)>,
+) -> Result<E2fsckStatus, WorkspaceError> {
     let image_path = image_path.as_ref();
     let Some(binary) = e2fsck_binary else {
         return Ok(E2fsckStatus::Skipped);
     };
-    let output = std::process::Command::new(binary)
-        .arg("-fn")
-        .arg(image_path)
-        .output()
-        .map_err(|err| {
-            WorkspaceError::oci(format!(
-                "failed executing e2fsck '{}': {err}",
-                binary.display()
-            ))
-        })?;
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("-fn").arg(image_path);
+    let output = run_command_with_streaming(&mut cmd, verbose_out).map_err(|err| {
+        WorkspaceError::oci(format!(
+            "failed executing e2fsck '{}': {err}",
+            binary.display()
+        ))
+    })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
+        let detail = command_failure_detail(&output);
         return Err(WorkspaceError::oci(format!(
             "e2fsck verification failed for '{}' ({}): {detail}",
             image_path.display(),
@@ -691,6 +725,7 @@ fn build_ext4_with_mke2fs(
     output_image: &Path,
     tree: TreeStats,
     headroom_percent: u32,
+    mut verbose_out: Option<&mut (dyn Write + Send)>,
 ) -> Result<BlockImageInfo, WorkspaceError> {
     use std::process::Command;
 
@@ -702,8 +737,8 @@ fn build_ext4_with_mke2fs(
         .max(1024);
     let inodes = tree.entries.saturating_add(EXT4_SPARE_INODES);
 
-    let output = Command::new(binary)
-        .arg("-d")
+    let mut cmd = Command::new(binary);
+    cmd.arg("-d")
         .arg(source_dir)
         .arg("-t")
         .arg("ext4")
@@ -714,11 +749,25 @@ fn build_ext4_with_mke2fs(
         .arg("-O")
         .arg("^has_journal")
         .arg("-E")
-        .arg("root_owner=0:0")
-        .arg("-q")
-        .arg(&tmp_path)
-        .arg(format!("{size_kib}K"))
-        .output();
+        .arg("root_owner=0:0");
+    if let Some(sink) = verbose_out.as_deref_mut() {
+        let _ = writeln!(
+            sink,
+            "  mke2fs: {} (payload={} B, entries={}, headroom={}%, size={} KiB, inodes={})",
+            binary.display(),
+            tree.file_bytes,
+            tree.entries,
+            headroom_percent,
+            size_kib,
+            inodes,
+        );
+        let _ = sink.flush();
+    } else {
+        cmd.arg("-q");
+    }
+    cmd.arg(&tmp_path).arg(format!("{size_kib}K"));
+
+    let output = run_command_with_streaming(&mut cmd, verbose_out);
 
     let output = match output {
         Ok(out) => out,
@@ -733,11 +782,10 @@ fn build_ext4_with_mke2fs(
 
     if !output.status.success() {
         let _ = fs::remove_file(&tmp_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = command_failure_detail(&output);
         return Err(WorkspaceError::oci(format!(
-            "mke2fs failed with {}: {}",
+            "mke2fs failed with {}: {detail}",
             output.status,
-            stderr.trim()
         )));
     }
 
@@ -759,6 +807,73 @@ fn build_ext4_with_mke2fs(
         size_bytes,
         sha256,
     })
+}
+
+fn run_command_with_streaming(
+    cmd: &mut std::process::Command,
+    verbose_out: Option<&mut (dyn Write + Send)>,
+) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+
+    let Some(sink) = verbose_out else {
+        return cmd.output();
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let sink = parking_lot::Mutex::new(sink);
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| read_and_forward_stream(stdout, &sink));
+        let err_handle = scope.spawn(|| read_and_forward_stream(stderr, &sink));
+        let out_res = out_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stdout reader thread panicked")));
+        let err_res = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader thread panicked")));
+        (out_res, err_res)
+    });
+    let status = child.wait()?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_res?,
+        stderr: stderr_res?,
+    })
+}
+
+fn read_and_forward_stream<R: io::Read>(
+    reader: Option<R>,
+    sink: &parking_lot::Mutex<&mut (dyn Write + Send)>,
+) -> io::Result<Vec<u8>> {
+    let Some(mut reader) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut captured = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        captured.extend_from_slice(chunk);
+        let mut guard = sink.lock();
+        let _ = guard.write_all(chunk);
+        let _ = guard.flush();
+    }
+    Ok(captured)
+}
+
+fn command_failure_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let trimmed_err = stderr.trim();
+    if trimmed_err.is_empty() {
+        stdout.trim().to_owned()
+    } else {
+        trimmed_err.to_owned()
+    }
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String), WorkspaceError> {
