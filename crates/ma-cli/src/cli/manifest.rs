@@ -332,7 +332,8 @@ pub fn execute_with_env(
 ///
 /// Returns [`CliError::validation`] if `dir` exists as a non-directory or is non-empty without
 /// `force`, or [`CliError::operational`] if reading `dir` fails.
-pub fn validate_new_manifest_dir(dir: &Path, force: bool) -> Result<(), CliError> {
+pub fn validate_new_manifest_dir(dir: impl AsRef<Path>, force: bool) -> Result<(), CliError> {
+    let dir = dir.as_ref();
     if !dir.exists() {
         return Ok(());
     }

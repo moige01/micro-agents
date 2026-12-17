@@ -1462,9 +1462,14 @@ fn render_list_modal_with_hint(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    let hint_text = format!("Hint: {hint}");
+    let width = usize::from(inner.width.max(1));
+    let hint_rows =
+        u16::try_from(hint_text.chars().count().div_ceil(width).clamp(2, 4)).unwrap_or(4);
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .constraints([Constraint::Min(3), Constraint::Length(hint_rows)])
         .split(inner);
 
     let list = List::new(items).highlight_style(highlight_style(true));
@@ -1472,7 +1477,7 @@ fn render_list_modal_with_hint(
     frame.render_stateful_widget(list, chunks[0], &mut state);
 
     let hint_widget = Paragraph::new(Line::from(Span::styled(
-        format!("Hint: {hint}"),
+        hint_text,
         Style::default().fg(Color::Cyan),
     )))
     .wrap(Wrap { trim: false });
