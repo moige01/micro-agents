@@ -96,6 +96,27 @@ fn footer_rows(screen: &str) -> [&str; 3] {
     [lines[n - 3], lines[n - 2], lines[n - 1]]
 }
 
+fn assert_footer_hints_pinned(app: &ConfigTuiApp<'_>, expected_status: &str) {
+    let screen = render_text(app);
+    let [top_border, inner_row, _bottom_border] = footer_rows(&screen);
+    assert!(
+        top_border.starts_with("┌ Status "),
+        "missing left Status title: {top_border}"
+    );
+    assert!(
+        top_border.ends_with(EXPECTED_HINTS_SUFFIX),
+        "keybinding hints disappeared from top border: {top_border}"
+    );
+    assert!(
+        inner_row.contains(expected_status),
+        "expected status '{expected_status}' in inner row: {inner_row}"
+    );
+    assert!(
+        !inner_row.contains("Tab: switch pane"),
+        "inner status row should not embed keybinding hints: {inner_row}"
+    );
+}
+
 fn make_app<'a>(cfg_path: &std::path::Path, env: &'a FakeTuiEnv) -> ConfigTuiApp<'a> {
     let raw = fs::read_to_string(cfg_path).unwrap();
     let opts = ConfigRunOptions {
@@ -278,25 +299,7 @@ fn footer_renders_ready_inside_status_box_and_keybindings_on_top_border() {
     let env = FakeTuiEnv::default();
     let app = make_app(&cfg_path, &env);
 
-    let screen = render_text(&app);
-    let [top_border, inner_row, _bottom_border] = footer_rows(&screen);
-
-    assert!(
-        top_border.starts_with("┌ Status "),
-        "top border should start with Status title: {top_border}"
-    );
-    assert!(
-        top_border.ends_with(EXPECTED_HINTS_SUFFIX),
-        "top border should right-align keybinding hints: {top_border}"
-    );
-    assert!(
-        inner_row.starts_with("│Ready"),
-        "inner status row should start with Ready: {inner_row}"
-    );
-    assert!(
-        !inner_row.contains("Tab: switch pane"),
-        "inner status row must not embed keybinding hints: {inner_row}"
-    );
+    assert_footer_hints_pinned(&app, "│Ready");
 }
 
 #[test]
@@ -306,27 +309,6 @@ fn footer_keeps_keybinding_hints_visible_after_edit_unset_discard_and_save_actio
     fs::write(&cfg_path, BASE_TOML).unwrap();
     let env = FakeTuiEnv::default();
     let mut app = make_app(&cfg_path, &env);
-
-    let assert_hints_pinned = |app: &ConfigTuiApp<'_>, expected_status: &str| {
-        let screen = render_text(app);
-        let [top_border, inner_row, _bottom_border] = footer_rows(&screen);
-        assert!(
-            top_border.starts_with("┌ Status "),
-            "missing left Status title: {top_border}"
-        );
-        assert!(
-            top_border.ends_with(EXPECTED_HINTS_SUFFIX),
-            "keybinding hints disappeared from top border: {top_border}"
-        );
-        assert!(
-            inner_row.contains(expected_status),
-            "expected status '{expected_status}' in inner row: {inner_row}"
-        );
-        assert!(
-            !inner_row.contains("Tab: switch pane"),
-            "inner status row should not embed keybinding hints: {inner_row}"
-        );
-    };
 
     // Navigate to `listeners.operator` -> `http_bind`
     for _ in 0..3 {
@@ -339,20 +321,20 @@ fn footer_keeps_keybinding_hints_visible_after_edit_unset_discard_and_save_actio
     let _ = app.handle_key(key(KeyCode::Enter));
     type_str(&mut app, "127.0.0.1:8080");
     let _ = app.handle_key(key(KeyCode::Enter));
-    assert_hints_pinned(&app, "Updated listeners.operator.http_bind");
+    assert_footer_hints_pinned(&app, "Updated listeners.operator.http_bind");
 
     // Unset `http_bind`
     let _ = app.handle_key(key(KeyCode::Char('u')));
-    assert_hints_pinned(&app, "Unset listeners.operator.http_bind");
+    assert_footer_hints_pinned(&app, "Unset listeners.operator.http_bind");
 
     // Toggle boolean `listeners.operator.trust_proxy_tls` (next item)
     let _ = app.handle_key(key(KeyCode::Down));
     let _ = app.handle_key(key(KeyCode::Enter));
-    assert_hints_pinned(&app, "Toggled listeners.operator.trust_proxy_tls = true");
+    assert_footer_hints_pinned(&app, "Toggled listeners.operator.trust_proxy_tls = true");
 
     // Discard changes
     let _ = app.handle_key(key(KeyCode::Char('r')));
-    assert_hints_pinned(&app, "Discarded unsaved changes");
+    assert_footer_hints_pinned(&app, "Discarded unsaved changes");
 
     // Move back to `http_bind`, make invalid edit -> blocked save
     let _ = app.handle_key(key(KeyCode::Up));
@@ -360,7 +342,7 @@ fn footer_keeps_keybinding_hints_visible_after_edit_unset_discard_and_save_actio
     type_str(&mut app, "0.0.0.0:8080");
     let _ = app.handle_key(key(KeyCode::Enter));
     let _ = app.handle_key(key(KeyCode::Char('s')));
-    assert_hints_pinned(&app, "Save blocked: resolve validation errors first");
+    assert_footer_hints_pinned(&app, "Save blocked: resolve validation errors first");
 
     // Fix and save
     let _ = app.handle_key(key(KeyCode::Enter));
@@ -368,7 +350,7 @@ fn footer_keeps_keybinding_hints_visible_after_edit_unset_discard_and_save_actio
     type_str(&mut app, "127.0.0.1:8080");
     let _ = app.handle_key(key(KeyCode::Enter));
     let _ = app.handle_key(key(KeyCode::Char('s')));
-    assert_hints_pinned(&app, "Saved ");
+    assert_footer_hints_pinned(&app, "Saved ");
 }
 
 #[test]

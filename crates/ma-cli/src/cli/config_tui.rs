@@ -72,8 +72,12 @@ const FOOTER_KEYBINDING_HINTS: &str =
     "Tab: switch pane | Enter: edit | u: unset | s: save | r: discard | q: quit";
 /// Minimum border columns between the left `" Status "` title and the right-aligned hints.
 const FOOTER_TITLE_MIN_GAP: usize = 1;
-/// Minimum truncated hint length (excluding surrounding border spaces) worth displaying.
+/// Minimum truncated hint length (3 hint characters plus `…`) before hiding hints; shorter stubs add border noise without identifying a key.
 const MIN_TRUNCATED_HINT_CHARS: usize = 4;
+/// Horizontal columns consumed by the left and right box border lines (`┌`/`┐`).
+const BORDER_HORIZONTAL_COLS: u16 = 2;
+/// Leading and trailing single-space padding wrapping a border title, matching `" Status "`.
+const TITLE_PADDING_COLS: usize = 2;
 
 /// Centered modal dimensions (`width_percent`, `height_percent`) sized per dialog density.
 const MODAL_TEXT_EDIT: (u16, u16) = (70, 35);
@@ -1412,7 +1416,7 @@ impl<'a> ConfigTuiApp<'a> {
         let mut block = Block::default()
             .borders(Borders::ALL)
             .title(Line::from(STATUS_BLOCK_TITLE).left_aligned());
-        let inner_border_width = usize::from(area.width.saturating_sub(2));
+        let inner_border_width = usize::from(area.width.saturating_sub(BORDER_HORIZONTAL_COLS));
         if let Some(hints_title) = format_footer_hints_title(inner_border_width) {
             block = block.title(Line::from(hints_title).right_aligned());
         }
@@ -1424,8 +1428,7 @@ impl<'a> ConfigTuiApp<'a> {
 fn format_footer_hints_title(inner_border_width: usize) -> Option<String> {
     let left_width = STATUS_BLOCK_TITLE.chars().count();
     let available = inner_border_width.saturating_sub(left_width + FOOTER_TITLE_MIN_GAP);
-    // Reserve 2 columns for leading and trailing space padding on the border.
-    let max_hint_chars = available.saturating_sub(2);
+    let max_hint_chars = available.saturating_sub(TITLE_PADDING_COLS);
     if max_hint_chars < MIN_TRUNCATED_HINT_CHARS {
         return None;
     }
