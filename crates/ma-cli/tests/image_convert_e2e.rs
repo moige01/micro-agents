@@ -981,6 +981,41 @@ fn quiet_mode_suppresses_progress_and_warnings_while_json_mode_suppresses_defaul
     };
     convert_image_with_output(&json_args, &runtime_dir, &mut json_deps).unwrap();
     assert_eq!(json_stderr, b"");
+
+    if find_mke2fs_binary().is_some() {
+        let json_out = std::process::Command::new(env!("CARGO_BIN_EXE_micro-agents"))
+            .args([
+                "--json",
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap(),
+                "image",
+                "convert",
+                "--from-tar",
+                incomplete_tar.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(json_out.status.success());
+        assert_eq!(json_out.stderr, b"");
+        let parsed: ImageConvertReport = serde_json::from_slice(&json_out.stdout).unwrap();
+        assert_eq!(parsed.source_kind, ImageSourceKind::RootfsTar);
+
+        let quiet_out = std::process::Command::new(env!("CARGO_BIN_EXE_micro-agents"))
+            .args([
+                "--runtime-dir",
+                runtime_dir.to_str().unwrap(),
+                "image",
+                "convert",
+                "-q",
+                "--from-tar",
+                incomplete_tar.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(quiet_out.status.success());
+        assert_eq!(quiet_out.stderr, b"");
+        assert!(String::from_utf8_lossy(&quiet_out.stdout).contains("=== rootfs.ext4 ready ==="));
+    }
 }
 
 #[tokio::test]

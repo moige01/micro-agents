@@ -321,7 +321,7 @@ pub fn verify_ext4_image_with_binary(
     e2fsck_binary: Option<&Path>,
     image_path: impl AsRef<Path>,
 ) -> Result<E2fsckStatus, WorkspaceError> {
-    verify_ext4_image_verbose(e2fsck_binary, image_path, None)
+    verify_ext4_image_verbose(e2fsck_binary, image_path, None::<io::Sink>)
 }
 
 /// Verifies an `ext4` image with `e2fsck -fn`, optionally streaming output.
@@ -329,10 +329,10 @@ pub fn verify_ext4_image_with_binary(
 /// # Errors
 ///
 /// Returns [`WorkspaceError`] if `e2fsck` fails to execute or reports filesystem errors.
-pub fn verify_ext4_image_verbose(
+pub fn verify_ext4_image_verbose<W: Write + Send>(
     e2fsck_binary: Option<&Path>,
     image_path: impl AsRef<Path>,
-    verbose_out: Option<&mut (dyn Write + Send)>,
+    mut verbose_out: Option<W>,
 ) -> Result<E2fsckStatus, WorkspaceError> {
     let image_path = image_path.as_ref();
     let Some(binary) = e2fsck_binary else {
@@ -340,7 +340,11 @@ pub fn verify_ext4_image_verbose(
     };
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("-fn").arg(image_path);
-    let output = run_command_with_streaming(&mut cmd, verbose_out).map_err(|err| {
+    let sink: Option<&mut (dyn Write + Send)> = match verbose_out.as_mut() {
+        Some(w) => Some(w),
+        None => None,
+    };
+    let output = run_command_with_streaming(&mut cmd, sink).map_err(|err| {
         WorkspaceError::oci(format!(
             "failed executing e2fsck '{}': {err}",
             binary.display()

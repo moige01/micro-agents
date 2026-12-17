@@ -257,6 +257,10 @@ fn verify_ext4_image_verbose_streams_output_and_preserves_failure_context() {
         E2fsckStatus::Skipped
     );
     assert_eq!(skipped_buf, b"");
+    assert_eq!(
+        verify_ext4_image_verbose(None, &img, None::<std::io::Sink>).unwrap(),
+        E2fsckStatus::Skipped
+    );
 
     let fail_e2fsck = tmp.path().join("fail-e2fsck.sh");
     fs::write(
