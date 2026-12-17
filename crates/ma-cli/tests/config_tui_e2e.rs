@@ -68,8 +68,11 @@ fn clear_input(app: &mut ConfigTuiApp<'_>, count: usize) {
     }
 }
 
-fn render_text(app: &ConfigTuiApp<'_>) -> String {
-    let backend = TestBackend::new(120, 40);
+const EXPECTED_HINTS_SUFFIX: &str =
+    " Tab: switch pane | Enter: edit | u: unset | s: save | r: discard | q: quit ┐";
+
+fn render_text_sized(app: &ConfigTuiApp<'_>, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.render(frame)).unwrap();
     let buf = terminal.backend().buffer();
@@ -81,6 +84,16 @@ fn render_text(app: &ConfigTuiApp<'_>) -> String {
         out.push('\n');
     }
     out
+}
+
+fn render_text(app: &ConfigTuiApp<'_>) -> String {
+    render_text_sized(app, 120, 40)
+}
+
+fn footer_rows(screen: &str) -> [&str; 3] {
+    let lines: Vec<&str> = screen.lines().collect();
+    let n = lines.len();
+    [lines[n - 3], lines[n - 2], lines[n - 1]]
 }
 
 fn make_app<'a>(cfg_path: &std::path::Path, env: &'a FakeTuiEnv) -> ConfigTuiApp<'a> {
@@ -255,4 +268,154 @@ fn tui_supports_credential_profile_and_operator_token_crud() {
     assert!(parsed.credentials.contains_key("openai"), "{saved}");
     assert_eq!(parsed.listeners.operator.tokens.len(), 1, "{saved}");
     assert_eq!(parsed.listeners.operator.tokens[0].name, "ops-admin");
+}
+
+#[test]
+fn footer_renders_ready_inside_status_box_and_keybindings_on_top_border() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("runtime.toml");
+    fs::write(&cfg_path, BASE_TOML).unwrap();
+    let env = FakeTuiEnv::default();
+    let app = make_app(&cfg_path, &env);
+
+    let screen = render_text(&app);
+    let [top_border, inner_row, _bottom_border] = footer_rows(&screen);
+
+    assert!(
+        top_border.starts_with("┌ Status "),
+        "top border should start with Status title: {top_border}"
+    );
+    assert!(
+        top_border.ends_with(EXPECTED_HINTS_SUFFIX),
+        "top border should right-align keybinding hints: {top_border}"
+    );
+    assert!(
+        inner_row.starts_with("│Ready"),
+        "inner status row should start with Ready: {inner_row}"
+    );
+    assert!(
+        !inner_row.contains("Tab: switch pane"),
+        "inner status row must not embed keybinding hints: {inner_row}"
+    );
+}
+
+#[test]
+fn footer_keeps_keybinding_hints_visible_after_edit_unset_discard_and_save_actions() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("runtime.toml");
+    fs::write(&cfg_path, BASE_TOML).unwrap();
+    let env = FakeTuiEnv::default();
+    let mut app = make_app(&cfg_path, &env);
+
+    let assert_hints_pinned = |app: &ConfigTuiApp<'_>, expected_status: &str| {
+        let screen = render_text(app);
+        let [top_border, inner_row, _bottom_border] = footer_rows(&screen);
+        assert!(
+            top_border.starts_with("┌ Status "),
+            "missing left Status title: {top_border}"
+        );
+        assert!(
+            top_border.ends_with(EXPECTED_HINTS_SUFFIX),
+            "keybinding hints disappeared from top border: {top_border}"
+        );
+        assert!(
+            inner_row.contains(expected_status),
+            "expected status '{expected_status}' in inner row: {inner_row}"
+        );
+        assert!(
+            !inner_row.contains("Tab: switch pane"),
+            "inner status row should not embed keybinding hints: {inner_row}"
+        );
+    };
+
+    // Navigate to `listeners.operator` -> `http_bind`
+    for _ in 0..3 {
+        let _ = app.handle_key(key(KeyCode::Down));
+    }
+    let _ = app.handle_key(key(KeyCode::Tab));
+    let _ = app.handle_key(key(KeyCode::Down));
+
+    // Edit `http_bind`
+    let _ = app.handle_key(key(KeyCode::Enter));
+    type_str(&mut app, "127.0.0.1:8080");
+    let _ = app.handle_key(key(KeyCode::Enter));
+    assert_hints_pinned(&app, "Updated listeners.operator.http_bind");
+
+    // Unset `http_bind`
+    let _ = app.handle_key(key(KeyCode::Char('u')));
+    assert_hints_pinned(&app, "Unset listeners.operator.http_bind");
+
+    // Toggle boolean `listeners.operator.trust_proxy_tls` (next item)
+    let _ = app.handle_key(key(KeyCode::Down));
+    let _ = app.handle_key(key(KeyCode::Enter));
+    assert_hints_pinned(&app, "Toggled listeners.operator.trust_proxy_tls = true");
+
+    // Discard changes
+    let _ = app.handle_key(key(KeyCode::Char('r')));
+    assert_hints_pinned(&app, "Discarded unsaved changes");
+
+    // Move back to `http_bind`, make invalid edit -> blocked save
+    let _ = app.handle_key(key(KeyCode::Up));
+    let _ = app.handle_key(key(KeyCode::Enter));
+    type_str(&mut app, "0.0.0.0:8080");
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let _ = app.handle_key(key(KeyCode::Char('s')));
+    assert_hints_pinned(&app, "Save blocked: resolve validation errors first");
+
+    // Fix and save
+    let _ = app.handle_key(key(KeyCode::Enter));
+    clear_input(&mut app, 20);
+    type_str(&mut app, "127.0.0.1:8080");
+    let _ = app.handle_key(key(KeyCode::Enter));
+    let _ = app.handle_key(key(KeyCode::Char('s')));
+    assert_hints_pinned(&app, "Saved ");
+}
+
+#[test]
+fn footer_degrades_cleanly_at_narrow_terminal_widths() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("runtime.toml");
+    fs::write(&cfg_path, BASE_TOML).unwrap();
+    let env = FakeTuiEnv::default();
+    let app = make_app(&cfg_path, &env);
+
+    // 87 columns: 2 corners + 8 (" Status ") + 1 ("─") + 76 (" Tab: ... q: quit ")
+    let screen_87 = render_text_sized(&app, 87, 24);
+    let [top_87, inner_87, _] = footer_rows(&screen_87);
+    assert!(top_87.starts_with("┌ Status ─"), "{top_87}");
+    assert!(top_87.ends_with(EXPECTED_HINTS_SUFFIX), "{top_87}");
+    assert!(inner_87.starts_with("│Ready"), "{inner_87}");
+
+    // 85 columns: just below full-fit width; truncates cleanly without overwriting Status
+    let screen_85 = render_text_sized(&app, 85, 24);
+    let [top_85, _, _] = footer_rows(&screen_85);
+    assert_eq!(top_85.chars().count(), 85, "{top_85}");
+    assert!(top_85.starts_with("┌ Status ─"), "{top_85}");
+    assert!(top_85.ends_with("… ┐"), "{top_85}");
+
+    // 60 columns: Status stays intact, hints truncate cleanly with ellipsis on the same border line
+    let screen_60 = render_text_sized(&app, 60, 24);
+    let [top_60, inner_60, _] = footer_rows(&screen_60);
+    assert_eq!(top_60.chars().count(), 60, "{top_60}");
+    assert!(top_60.starts_with("┌ Status ─"), "{top_60}");
+    assert!(top_60.ends_with("… ┐"), "{top_60}");
+    assert!(top_60.contains("Tab: switch pane"), "{top_60}");
+    assert!(inner_60.starts_with("│Ready"), "{inner_60}");
+
+    // 40 columns: Status stays intact, hints truncate further without overlapping
+    let screen_40 = render_text_sized(&app, 40, 24);
+    let [top_40, _, _] = footer_rows(&screen_40);
+    assert_eq!(top_40.chars().count(), 40, "{top_40}");
+    assert!(top_40.starts_with("┌ Status ─"), "{top_40}");
+    assert!(top_40.ends_with("… ┐"), "{top_40}");
+
+    // 14 columns: insufficient width for hints, so hints drop completely
+    let screen_14 = render_text_sized(&app, 14, 24);
+    let [top_14, _, _] = footer_rows(&screen_14);
+    assert_eq!(top_14, "┌ Status ────┐");
+
+    // 10 columns: exact fit for left " Status " title
+    let screen_10 = render_text_sized(&app, 10, 24);
+    let [top_10, _, _] = footer_rows(&screen_10);
+    assert_eq!(top_10, "┌ Status ┐");
 }

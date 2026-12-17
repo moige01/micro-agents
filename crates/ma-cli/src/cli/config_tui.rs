@@ -63,6 +63,17 @@ const BODY_MIN_HEIGHT: u16 = 10;
 /// Height percentage of the right column given to the Inspector pane (remainder goes to Validation).
 const INSPECTOR_HEIGHT_PERCENT: u16 = 60;
 const VALIDATION_HEIGHT_PERCENT: u16 = 40;
+/// Initial transient status text shown inside the Status footer box.
+const INITIAL_STATUS_MESSAGE: &str = "Ready";
+/// Left-aligned title on the footer Status block border.
+const STATUS_BLOCK_TITLE: &str = " Status ";
+/// Persistent keybinding hints shown right-aligned on the footer Status block border.
+const FOOTER_KEYBINDING_HINTS: &str =
+    "Tab: switch pane | Enter: edit | u: unset | s: save | r: discard | q: quit";
+/// Minimum border columns between the left `" Status "` title and the right-aligned hints.
+const FOOTER_TITLE_MIN_GAP: usize = 1;
+/// Minimum truncated hint length (excluding surrounding border spaces) worth displaying.
+const MIN_TRUNCATED_HINT_CHARS: usize = 4;
 
 /// Centered modal dimensions (`width_percent`, `height_percent`) sized per dialog density.
 const MODAL_TEXT_EDIT: (u16, u16) = (70, 35);
@@ -286,9 +297,7 @@ impl<'a> ConfigTuiApp<'a> {
             edited_keys: BTreeSet::new(),
             validation,
             modal: ActiveModal::None,
-            status_message:
-                "Ready (Tab: switch pane | Enter: edit | u: unset | s: save | r: discard | q: quit)"
-                    .to_owned(),
+            status_message: INITIAL_STATUS_MESSAGE.to_owned(),
             saved_any: false,
         })
     }
@@ -1400,10 +1409,34 @@ impl<'a> ConfigTuiApp<'a> {
     }
 
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
-        let footer = Paragraph::new(self.status_message.as_str())
-            .block(Block::default().borders(Borders::ALL).title(" Status "));
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .title(Line::from(STATUS_BLOCK_TITLE).left_aligned());
+        let inner_border_width = usize::from(area.width.saturating_sub(2));
+        if let Some(hints_title) = format_footer_hints_title(inner_border_width) {
+            block = block.title(Line::from(hints_title).right_aligned());
+        }
+        let footer = Paragraph::new(self.status_message.as_str()).block(block);
         frame.render_widget(footer, area);
     }
+}
+
+fn format_footer_hints_title(inner_border_width: usize) -> Option<String> {
+    let left_width = STATUS_BLOCK_TITLE.chars().count();
+    let available = inner_border_width.saturating_sub(left_width + FOOTER_TITLE_MIN_GAP);
+    // Reserve 2 columns for leading and trailing space padding on the border.
+    let max_hint_chars = available.saturating_sub(2);
+    if max_hint_chars < MIN_TRUNCATED_HINT_CHARS {
+        return None;
+    }
+    if max_hint_chars >= FOOTER_KEYBINDING_HINTS.chars().count() {
+        return Some(format!(" {FOOTER_KEYBINDING_HINTS} "));
+    }
+    let prefix: String = FOOTER_KEYBINDING_HINTS
+        .chars()
+        .take(max_hint_chars - 1)
+        .collect();
+    Some(format!(" {}… ", prefix.trim_end_matches([' ', '|'])))
 }
 
 fn render_text_edit_modal(frame: &mut Frame<'_>, title: &str, buffer: &str, error: Option<&str>) {
