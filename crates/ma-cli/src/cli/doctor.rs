@@ -31,6 +31,7 @@ use crate::server::listeners::validate_operator_http_bind;
 const LINUX_SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system";
 
 /// Writable canonical subdirectories under `<runtime_dir>` checked for service-user ownership.
+/// `assets/` is intentionally excluded because it holds pinned read-only guest/VMM binaries.
 const WRITABLE_RUNTIME_SUBDIRS: &[&str] = &[
     "state",
     "telemetry",
@@ -44,7 +45,23 @@ const WRITABLE_RUNTIME_SUBDIRS: &[&str] = &[
 /// Recommended host-side master key location outside `/home`, `/root`, and `chroot_base_dir`.
 const DEFAULT_MASTER_KEY_PATH: &str = "/etc/micro-agents/master.key";
 
-/// Outcome of reading a host file such as an OS service unit or `launchd` plist.
+/// Maximum number of checks emitted in a single Linux `jailer` `doctor` run
+/// (config, drvfs, kvm, cgroup, 5 tools, assets, bind, service, 4 jailer, `runtime_dir`, `master_key`).
+const MAX_DOCTOR_CHECKS: usize = 18;
+
+/// Unix permission bits mask (excludes file type bits such as `S_IFREG` / `S_IFDIR`).
+const MODE_PERM_BITS: u32 = 0o7777;
+
+/// Group- and world-writable permission bits forbidden on `jailer.chroot_base_dir` (ADR-0011).
+const MODE_GROUP_WORLD_WRITE: u32 = 0o022;
+
+/// Group and world permission bits forbidden on the host-side master key file.
+const MODE_GROUP_WORLD_ALL: u32 = 0o077;
+
+/// Any execute bit (user, group, or other) required on an explicit `CONTAINER_CLI` executable.
+const MODE_ANY_EXEC: u32 = 0o111;
+
+/// Outcome of reading a host service unit or plist file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileReadResult {
     /// File was read successfully.
@@ -373,12 +390,18 @@ pub fn run_doctor(
     let platform = env.platform();
     let is_wsl = env.is_wsl();
     let env_vars = env.config_env_vars();
-    let mut checks = Vec::with_capacity(14);
+    let mut checks = Vec::with_capacity(MAX_DOCTOR_CHECKS);
 
     let (config, config_check) = check_runtime_config(config_path, runtime_dir_override, &env_vars);
     checks.push(config_check);
 
     checks.push(check_drvfs(&config.runtime_dir, is_wsl));
+
+    let probe_ctx = DoctorProbeContext {
+        config_path,
+        runtime_dir_override,
+        platform,
+    };
 
     let kvm_path = kvm_device_override.unwrap_or_else(|| Path::new(DEFAULT_KVM_DEVICE_PATH));
     checks.push(check_kvm(
@@ -393,21 +416,10 @@ pub fn run_doctor(
     checks.push(check_git_lfs_tool(env));
     checks.push(check_mke2fs_tool(env, platform));
     checks.push(check_e2fsck_tool(env, platform));
-    checks.push(check_container_cli_tool(
-        env,
-        &env_vars,
-        config_path,
-        runtime_dir_override,
-        platform,
-    ));
+    checks.push(check_container_cli_tool(env, &env_vars, &probe_ctx));
     checks.push(check_asset_checksums(&config.runtime_dir));
     checks.push(check_operator_http_bind(&config));
 
-    let probe_ctx = DoctorProbeContext {
-        config_path,
-        runtime_dir_override,
-        platform,
-    };
     let (service_state, service_check) = check_service_unit(env, &config, &probe_ctx);
     checks.push(service_check);
 
@@ -812,164 +824,168 @@ fn check_e2fsck_tool(env: &dyn DoctorEnvironment, platform: TargetPlatform) -> D
     }
 }
 
+fn container_cli_check(
+    status: CheckStatus,
+    summary: String,
+    remediation: Option<String>,
+) -> DoctorCheck {
+    DoctorCheck {
+        id: "tools.container_cli".to_owned(),
+        status,
+        summary,
+        remediation,
+    }
+}
+
+fn wsl_interop_note(path: &Path) -> &'static str {
+    if path.starts_with("/mnt/") {
+        " (WSL /mnt/* Windows interop binary)"
+    } else {
+        ""
+    }
+}
+
+fn check_explicit_container_cli(
+    env: &dyn DoctorEnvironment,
+    trimmed: &str,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> DoctorCheck {
+    let install_cmd = container_cli_install_cmd(probe_ctx.platform);
+    let archive_note = "OCI/Docker archive conversion works without a container CLI.";
+    let invalid_remediation = format!(
+        "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
+    );
+    let candidate = Path::new(trimmed);
+    if candidate.components().count() > 1 {
+        return match env.stat_path(candidate) {
+            MetadataProbeResult::Found(meta) if meta.is_file && meta.mode & MODE_ANY_EXEC != 0 => {
+                container_cli_check(
+                    CheckStatus::Pass,
+                    format!(
+                        "CONTAINER_CLI='{trimmed}' found{}",
+                        wsl_interop_note(candidate)
+                    ),
+                    None,
+                )
+            }
+            MetadataProbeResult::Found(meta) if meta.is_file => container_cli_check(
+                CheckStatus::Warn,
+                format!("CONTAINER_CLI='{trimmed}' is not executable; {archive_note}"),
+                Some(invalid_remediation),
+            ),
+            MetadataProbeResult::PermissionDenied(detail) => container_cli_check(
+                CheckStatus::Warn,
+                format!("permission denied inspecting CONTAINER_CLI='{trimmed}': {detail}"),
+                Some(format!(
+                    "Re-run `{}` or verify permissions on {}.",
+                    probe_ctx.sudo_doctor_cmd(),
+                    shell_quote(trimmed)
+                )),
+            ),
+            MetadataProbeResult::Found(_) => container_cli_check(
+                CheckStatus::Warn,
+                format!("CONTAINER_CLI='{trimmed}' is not a regular file; {archive_note}"),
+                Some(invalid_remediation),
+            ),
+            MetadataProbeResult::NotFound => container_cli_check(
+                CheckStatus::Warn,
+                format!("CONTAINER_CLI='{trimmed}' does not exist; {archive_note}"),
+                Some(invalid_remediation),
+            ),
+            MetadataProbeResult::Error(detail) => container_cli_check(
+                CheckStatus::Warn,
+                format!("failed inspecting CONTAINER_CLI='{trimmed}': {detail}"),
+                Some(invalid_remediation),
+            ),
+        };
+    }
+
+    let resolved_name = if trimmed.contains("podman") {
+        Some("podman")
+    } else if trimmed.contains("docker") {
+        Some("docker")
+    } else {
+        None
+    };
+    if let Some(engine) = resolved_name
+        && let Some(path) = env.find_binary(engine)
+    {
+        return container_cli_check(
+            CheckStatus::Pass,
+            format!(
+                "{engine} (from CONTAINER_CLI='{trimmed}') found at '{}'{}",
+                path.display(),
+                wsl_interop_note(&path)
+            ),
+            None,
+        );
+    }
+
+    container_cli_check(
+        CheckStatus::Warn,
+        format!(
+            "CONTAINER_CLI='{trimmed}' did not resolve to an available `docker` or `podman` binary; {archive_note}"
+        ),
+        Some(format!(
+            "Unset `CONTAINER_CLI` or install a container CLI (`{install_cmd}` or Docker)."
+        )),
+    )
+}
+
 fn check_container_cli_tool(
     env: &dyn DoctorEnvironment,
     env_vars: &BTreeMap<String, String>,
-    config_path: Option<&Path>,
-    runtime_dir_override: Option<&Path>,
-    platform: TargetPlatform,
+    probe_ctx: &DoctorProbeContext<'_>,
 ) -> DoctorCheck {
-    let install_cmd = container_cli_install_cmd(platform);
-    let archive_note = "OCI/Docker archive conversion works without a container CLI.";
-
     if let Some(raw_cli) = env_vars.get("CONTAINER_CLI") {
         let trimmed = raw_cli.trim();
         if !trimmed.is_empty() {
-            let candidate = Path::new(trimmed);
-            if candidate.components().count() > 1 {
-                return match env.stat_path(candidate) {
-                    MetadataProbeResult::Found(meta) if meta.is_file => {
-                        let summary = if candidate.starts_with("/mnt/") {
-                            format!(
-                                "CONTAINER_CLI='{trimmed}' found (WSL /mnt/* Windows interop binary)"
-                            )
-                        } else {
-                            format!("CONTAINER_CLI='{trimmed}' found")
-                        };
-                        DoctorCheck {
-                            id: "tools.container_cli".to_owned(),
-                            status: CheckStatus::Pass,
-                            summary,
-                            remediation: None,
-                        }
-                    }
-                    MetadataProbeResult::PermissionDenied(detail) => DoctorCheck {
-                        id: "tools.container_cli".to_owned(),
-                        status: CheckStatus::Warn,
-                        summary: format!(
-                            "permission denied inspecting CONTAINER_CLI='{trimmed}': {detail}"
-                        ),
-                        remediation: Some(format!(
-                            "Re-run `{}` or verify permissions on '{trimmed}'.",
-                            format_sudo_doctor_cmd(config_path, runtime_dir_override)
-                        )),
-                    },
-                    MetadataProbeResult::Found(_) => DoctorCheck {
-                        id: "tools.container_cli".to_owned(),
-                        status: CheckStatus::Warn,
-                        summary: format!(
-                            "CONTAINER_CLI='{trimmed}' is not a regular file; {archive_note}"
-                        ),
-                        remediation: Some(format!(
-                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
-                        )),
-                    },
-                    MetadataProbeResult::NotFound => DoctorCheck {
-                        id: "tools.container_cli".to_owned(),
-                        status: CheckStatus::Warn,
-                        summary: format!(
-                            "CONTAINER_CLI='{trimmed}' does not exist; {archive_note}"
-                        ),
-                        remediation: Some(format!(
-                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
-                        )),
-                    },
-                    MetadataProbeResult::Error(detail) => DoctorCheck {
-                        id: "tools.container_cli".to_owned(),
-                        status: CheckStatus::Warn,
-                        summary: format!("failed inspecting CONTAINER_CLI='{trimmed}': {detail}"),
-                        remediation: Some(format!(
-                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
-                        )),
-                    },
-                };
-            }
-
-            let resolved_name = if trimmed.contains("podman") {
-                Some("podman")
-            } else if trimmed.contains("docker") {
-                Some("docker")
-            } else {
-                None
-            };
-            if let Some(engine) = resolved_name
-                && let Some(path) = env.find_binary(engine)
-            {
-                let summary = if path.starts_with("/mnt/") {
-                    format!(
-                        "{engine} (from CONTAINER_CLI='{trimmed}') found at '{}' (WSL /mnt/* Windows interop binary)",
-                        path.display()
-                    )
-                } else {
-                    format!(
-                        "{engine} (from CONTAINER_CLI='{trimmed}') found at '{}'",
-                        path.display()
-                    )
-                };
-                return DoctorCheck {
-                    id: "tools.container_cli".to_owned(),
-                    status: CheckStatus::Pass,
-                    summary,
-                    remediation: None,
-                };
-            }
-
-            return DoctorCheck {
-                id: "tools.container_cli".to_owned(),
-                status: CheckStatus::Warn,
-                summary: format!(
-                    "CONTAINER_CLI='{trimmed}' did not resolve to an available `docker` or `podman` binary; {archive_note}"
-                ),
-                remediation: Some(format!(
-                    "Unset `CONTAINER_CLI` or install a container CLI (`{install_cmd}` or Docker)."
-                )),
-            };
+            return check_explicit_container_cli(env, trimmed, probe_ctx);
         }
     }
 
+    let install_cmd = container_cli_install_cmd(probe_ctx.platform);
+    let archive_note = "OCI/Docker archive conversion works without a container CLI.";
     let docker = env.find_binary("docker");
     let podman = env.find_binary("podman");
 
     if let Some(docker_path) = &docker
         && !docker_path.starts_with("/mnt/")
     {
-        return DoctorCheck {
-            id: "tools.container_cli".to_owned(),
-            status: CheckStatus::Pass,
-            summary: format!("docker found at '{}'", docker_path.display()),
-            remediation: None,
-        };
+        return container_cli_check(
+            CheckStatus::Pass,
+            format!("docker found at '{}'", docker_path.display()),
+            None,
+        );
     }
     if let Some(podman_path) = podman {
-        return DoctorCheck {
-            id: "tools.container_cli".to_owned(),
-            status: CheckStatus::Pass,
-            summary: format!("podman found at '{}'", podman_path.display()),
-            remediation: None,
-        };
+        return container_cli_check(
+            CheckStatus::Pass,
+            format!("podman found at '{}'", podman_path.display()),
+            None,
+        );
     }
     if let Some(docker_path) = docker {
-        return DoctorCheck {
-            id: "tools.container_cli".to_owned(),
-            status: CheckStatus::Pass,
-            summary: format!(
-                "docker found at '{}' via WSL /mnt/* Windows interop (native Linux docker or podman recommended)",
-                docker_path.display()
+        return container_cli_check(
+            CheckStatus::Pass,
+            format!(
+                "docker found at '{}'{}; native Linux docker or podman recommended",
+                docker_path.display(),
+                wsl_interop_note(&docker_path)
             ),
-            remediation: None,
-        };
+            None,
+        );
     }
 
-    DoctorCheck {
-        id: "tools.container_cli".to_owned(),
-        status: CheckStatus::Warn,
-        summary: format!(
+    container_cli_check(
+        CheckStatus::Warn,
+        format!(
             "neither `docker` nor `podman` found in PATH (needed for Dockerfile/image-ref conversion; {archive_note})"
         ),
-        remediation: Some(format!(
+        Some(format!(
             "Install a container CLI (`{install_cmd}` or Docker) if converting Dockerfiles or container image refs."
         )),
-    }
+    )
 }
 
 fn check_asset_checksums(runtime_dir: &Path) -> DoctorCheck {
@@ -1205,9 +1221,9 @@ fn check_jailer_chroot_base_dir(
 ) -> DoctorCheck {
     let chroot = &config.vmm.jailer.chroot_base_dir;
     let chroot_display = chroot.display();
-    let fix_perms_cmd =
-        format!("sudo chown root:root '{chroot_display}' && sudo chmod 0755 '{chroot_display}'");
-    let create_cmd = format!("sudo mkdir -p '{chroot_display}' && {fix_perms_cmd}");
+    let chroot_q = shell_quote(&chroot_display.to_string());
+    let fix_perms_cmd = format!("sudo chown root:root {chroot_q} && sudo chmod 0755 {chroot_q}");
+    let create_cmd = format!("sudo mkdir -p {chroot_q} && {fix_perms_cmd}");
 
     match env.stat_path(chroot) {
         MetadataProbeResult::NotFound => {
@@ -1263,7 +1279,7 @@ fn check_jailer_chroot_base_dir(
                     )),
                 };
             }
-            let perm_bits = meta.mode & 0o7777;
+            let perm_bits = meta.mode & MODE_PERM_BITS;
             let mut problems = Vec::new();
             if meta.uid != 0 {
                 problems.push(format!(
@@ -1271,7 +1287,7 @@ fn check_jailer_chroot_base_dir(
                     meta.uid
                 ));
             }
-            if meta.mode & 0o022 != 0 {
+            if meta.mode & MODE_GROUP_WORLD_WRITE != 0 {
                 problems.push(format!(
                     "mode {perm_bits:04o} is group/world-writable (must satisfy mode & 0o022 == 0)"
                 ));
@@ -1317,16 +1333,38 @@ impl DoctorProbeContext<'_> {
     }
 }
 
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn format_sudo_doctor_cmd(
     config_path: Option<&Path>,
     runtime_dir_override: Option<&Path>,
 ) -> String {
     let mut cmd = "sudo micro-agents".to_owned();
     if let Some(cfg) = config_path {
-        let _ = write!(cmd, " --config '{}'", cfg.display());
+        let _ = write!(cmd, " --config {}", shell_quote(&cfg.display().to_string()));
     }
     if let Some(rt) = runtime_dir_override {
-        let _ = write!(cmd, " --runtime-dir '{}'", rt.display());
+        let _ = write!(
+            cmd,
+            " --runtime-dir {}",
+            shell_quote(&rt.display().to_string())
+        );
     }
     cmd.push_str(" doctor");
     cmd
@@ -1400,8 +1438,7 @@ fn check_service_unit(
                     path.display()
                 ),
                 remediation: Some(format!(
-                    "Re-run `{}` or verify permissions/encoding on '{}'.",
-                    probe_ctx.sudo_doctor_cmd(),
+                    "Verify the unit file exists, is readable, and contains valid UTF-8 at '{}'.",
                     path.display()
                 )),
             },
@@ -1498,18 +1535,19 @@ fn validate_launchd_plist(
     config: &RuntimeConfig,
     probe_ctx: &DoctorProbeContext<'_>,
 ) -> DoctorCheck {
-    let expected_cfg = probe_ctx.expected_config_path(&config.runtime_dir);
+    let expected_cfg = normalize_lexical(&probe_ctx.expected_config_path(&config.runtime_dir));
+    let expected_rt = normalize_lexical(&config.runtime_dir);
+    let path_q = shell_quote(&path.display().to_string());
     let regen_cmd = format!(
-        "micro-agents init --service --platform macos && cp '<runtime_dir>/service/{LAUNCHD_PLIST_FILENAME}' '{}' && launchctl bootout gui/$(id -u)/io.micro-agents.daemon 2>/dev/null || true; launchctl bootstrap gui/$(id -u) '{}'",
-        path.display(),
-        path.display()
+        "micro-agents init --service --platform macos && cp '<runtime_dir>/service/{LAUNCHD_PLIST_FILENAME}' {path_q} && (launchctl bootout gui/$(id -u)/io.micro-agents.daemon 2>/dev/null || true) && launchctl bootstrap gui/$(id -u) {path_q}"
     );
 
     let mut problems = Vec::new();
     match plist.working_directory.as_deref() {
-        Some(wd) if Path::new(wd) == config.runtime_dir => {}
+        Some(wd) if normalize_lexical(wd) == expected_rt => {}
         Some(wd) => problems.push(format!(
-            "WorkingDirectory '{wd}' does not match runtime_dir '{}'",
+            "WorkingDirectory '{}' does not match runtime_dir '{}'",
+            wd.display(),
             config.runtime_dir.display()
         )),
         None => problems.push(format!(
@@ -1521,27 +1559,32 @@ fn validate_launchd_plist(
     if !plist.program_arguments.iter().any(|arg| arg == "daemon") {
         problems.push("ProgramArguments does not include `daemon`".to_owned());
     }
-    if let Some(pos) = plist
+    let config_arg = plist
         .program_arguments
         .iter()
-        .position(|arg| arg == "--config")
-    {
-        match plist.program_arguments.get(pos + 1) {
-            Some(cfg_arg) if Path::new(cfg_arg) == expected_cfg => {}
-            Some(cfg_arg) => problems.push(format!(
-                "ProgramArguments --config '{cfg_arg}' does not match '{}'",
-                expected_cfg.display()
-            )),
-            None => {
-                problems
-                    .push("ProgramArguments `--config` is missing its path argument".to_owned());
+        .enumerate()
+        .find_map(|(i, arg)| {
+            if arg == "--config" {
+                Some(plist.program_arguments.get(i + 1).map(String::as_str))
+            } else {
+                arg.strip_prefix("--config=").map(Some)
             }
-        }
-    } else {
-        problems.push(format!(
-            "ProgramArguments does not pass `--config '{}'`",
+        });
+    match config_arg {
+        Some(Some(cfg_arg)) if normalize_lexical(Path::new(cfg_arg)) == expected_cfg => {}
+        Some(Some(cfg_arg)) => problems.push(format!(
+            "ProgramArguments --config '{cfg_arg}' does not match '{}'",
             expected_cfg.display()
-        ));
+        )),
+        Some(None) => {
+            problems.push("ProgramArguments `--config` is missing its path argument".to_owned());
+        }
+        None => {
+            problems.push(format!(
+                "ProgramArguments does not pass `--config '{}'`",
+                expected_cfg.display()
+            ));
+        }
     }
 
     if problems.is_empty() {
@@ -1570,9 +1613,10 @@ fn validate_launchd_plist(
 }
 
 fn path_covered_by(target: &Path, allowed_paths: &[PathBuf]) -> bool {
+    let normalized_target = normalize_lexical(target);
     allowed_paths
         .iter()
-        .any(|allowed| target.starts_with(allowed))
+        .any(|allowed| normalized_target.starts_with(normalize_lexical(allowed)))
 }
 
 fn resolve_runtime_dir_service_account<'a>(
@@ -1624,7 +1668,8 @@ fn check_runtime_dir_permissions(
 
     let rt = &config.runtime_dir;
     let rt_display = rt.display();
-    let chown_cmd = format!("sudo chown -R {target_user}:{target_group} '{rt_display}'");
+    let rt_q = shell_quote(&rt_display.to_string());
+    let chown_cmd = format!("sudo chown -R {target_user}:{target_group} {rt_q}");
 
     let Some(expected_uid) = env.lookup_user_uid(target_user) else {
         return DoctorCheck {
@@ -1662,8 +1707,7 @@ fn check_runtime_dir_permissions(
             status: CheckStatus::Warn,
             summary: format!("failed inspecting runtime_dir '{rt_display}': {detail}"),
             remediation: Some(format!(
-                "Re-run `{}` or verify permissions on '{rt_display}'.",
-                probe_ctx.sudo_doctor_cmd()
+                "Check filesystem health and path validity for '{rt_display}'."
             )),
         },
         MetadataProbeResult::Found(meta) => evaluate_runtime_dir_tree(
@@ -1700,7 +1744,8 @@ fn evaluate_runtime_dir_tree(
     }
 
     let mut mismatches = Vec::new();
-    let mut unreadable = Vec::new();
+    let mut perm_denied = Vec::new();
+    let mut errors = Vec::new();
     if root_meta.uid != expected_uid {
         mismatches.push(format!(
             "'{rt_display}' owned by uid={} (expected {target_user} uid={expected_uid})",
@@ -1710,8 +1755,11 @@ fn evaluate_runtime_dir_tree(
     for sub in WRITABLE_RUNTIME_SUBDIRS {
         match env.stat_path(&rt.join(sub)) {
             MetadataProbeResult::NotFound => {}
-            MetadataProbeResult::PermissionDenied(detail) | MetadataProbeResult::Error(detail) => {
-                unreadable.push(format!("{sub} ({detail})"));
+            MetadataProbeResult::PermissionDenied(detail) => {
+                perm_denied.push(format!("{sub} ({detail})"));
+            }
+            MetadataProbeResult::Error(detail) => {
+                errors.push(format!("{sub} ({detail})"));
             }
             MetadataProbeResult::Found(sub_meta) => {
                 if sub_meta.uid != expected_uid {
@@ -1734,17 +1782,29 @@ fn evaluate_runtime_dir_tree(
             ),
             remediation: Some(format!("Fix ownership: `{chown_cmd}`.")),
         }
-    } else if !unreadable.is_empty() {
+    } else if !perm_denied.is_empty() {
         DoctorCheck {
             id: "runtime_dir.permissions".to_owned(),
             status: CheckStatus::Warn,
             summary: format!(
                 "permission denied inspecting runtime_dir subdirectories: {}",
-                unreadable.join("; ")
+                perm_denied.join("; ")
             ),
             remediation: Some(format!(
                 "Re-run `{}` to inspect all runtime_dir subdirectories.",
                 probe_ctx.sudo_doctor_cmd()
+            )),
+        }
+    } else if !errors.is_empty() {
+        DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "failed inspecting runtime_dir subdirectories: {}",
+                errors.join("; ")
+            ),
+            remediation: Some(format!(
+                "Check filesystem health and path validity under '{rt_display}'."
             )),
         }
     } else {
@@ -1787,6 +1847,24 @@ impl MasterKeySource {
     }
 }
 
+fn env_map_master_key_source(
+    map: &BTreeMap<String, String>,
+    file_ctor: fn(PathBuf) -> MasterKeySource,
+    inline_source: MasterKeySource,
+) -> Option<MasterKeySource> {
+    if let Some(file_env) = map.get(ENV_MASTER_KEY_FILE)
+        && !file_env.trim().is_empty()
+    {
+        return Some(file_ctor(PathBuf::from(file_env.trim())));
+    }
+    if let Some(key_env) = map.get(ENV_MASTER_KEY)
+        && !key_env.trim().is_empty()
+    {
+        return Some(inline_source);
+    }
+    None
+}
+
 fn resolve_master_key_source(
     env: &dyn DoctorEnvironment,
     config: &RuntimeConfig,
@@ -1803,7 +1881,7 @@ fn resolve_master_key_source(
             None
         };
         if let (Some(t), Some(c)) = (toml_file, cred_key)
-            && t != c
+            && normalize_lexical(t) != normalize_lexical(c)
         {
             divergence_warn = Some(format!(
                 "secrets.master_key_file ('{}') diverges from systemd LoadCredential=master.key ('{}'); validating winning secrets.master_key_file",
@@ -1820,52 +1898,35 @@ fn resolve_master_key_source(
                 divergence_warn,
             );
         }
-        match service_state {
+        let source = match service_state {
             ServiceState::Systemd(unit) => {
                 if unit.mode() == Some(ServiceIsolationKind::Direct)
                     && let Some(cred_path) = &unit.load_credential_master_key
                 {
-                    return (
-                        Some(MasterKeySource::SystemdLoadCredential(cred_path.clone())),
-                        divergence_warn,
-                    );
-                }
-                if let Some(file_env) = unit.environment.get(ENV_MASTER_KEY_FILE)
-                    && !file_env.trim().is_empty()
-                {
-                    return (
-                        Some(MasterKeySource::ServiceEnvFile(PathBuf::from(
-                            file_env.trim(),
-                        ))),
-                        divergence_warn,
-                    );
-                }
-                if let Some(key_env) = unit.environment.get(ENV_MASTER_KEY)
-                    && !key_env.trim().is_empty()
-                {
-                    return (Some(MasterKeySource::ServiceEnvInline), divergence_warn);
+                    Some(MasterKeySource::SystemdLoadCredential(cred_path.clone()))
+                } else {
+                    env_map_master_key_source(
+                        &unit.environment,
+                        MasterKeySource::ServiceEnvFile,
+                        MasterKeySource::ServiceEnvInline,
+                    )
                 }
             }
-            ServiceState::Launchd(plist) => {
-                if let Some(file_env) = plist.environment_variables.get(ENV_MASTER_KEY_FILE)
-                    && !file_env.trim().is_empty()
-                {
-                    return (
-                        Some(MasterKeySource::ServiceEnvFile(PathBuf::from(
-                            file_env.trim(),
-                        ))),
-                        divergence_warn,
-                    );
-                }
-                if let Some(key_env) = plist.environment_variables.get(ENV_MASTER_KEY)
-                    && !key_env.trim().is_empty()
-                {
-                    return (Some(MasterKeySource::ServiceEnvInline), divergence_warn);
-                }
-            }
-            ServiceState::NotInstalled | ServiceState::Unreadable => {}
-        }
-        return (None, divergence_warn);
+            ServiceState::Launchd(plist) => env_map_master_key_source(
+                &plist.environment_variables,
+                MasterKeySource::ServiceEnvFile,
+                MasterKeySource::ServiceEnvInline,
+            ),
+            ServiceState::NotInstalled | ServiceState::Unreadable => None,
+        };
+        return (source, divergence_warn);
+    }
+
+    if matches!(service_state, ServiceState::Unreadable) {
+        return (
+            toml_file.map(|path| MasterKeySource::ConfigFile(path.to_path_buf())),
+            None,
+        );
     }
 
     // No OS service installed: honor all MasterKey::load_from_sources sources.
@@ -1880,22 +1941,12 @@ fn resolve_master_key_source(
             return (Some(MasterKeySource::CredentialsDirFile(candidate)), None);
         }
     }
-    if let Some(file_env) = env_vars.get(ENV_MASTER_KEY_FILE)
-        && !file_env.trim().is_empty()
-    {
-        return (
-            Some(MasterKeySource::ShellEnvFile(PathBuf::from(
-                file_env.trim(),
-            ))),
-            None,
-        );
-    }
-    if let Some(key_env) = env_vars.get(ENV_MASTER_KEY)
-        && !key_env.trim().is_empty()
-    {
-        return (Some(MasterKeySource::ShellEnvInline), None);
-    }
-    (None, None)
+    let source = env_map_master_key_source(
+        env_vars,
+        MasterKeySource::ShellEnvFile,
+        MasterKeySource::ShellEnvInline,
+    );
+    (source, None)
 }
 
 fn master_key_gen_cmd(
@@ -1907,31 +1958,24 @@ fn master_key_gen_cmd(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("/"));
+    let parent_q = shell_quote(&parent.display().to_string());
+    let path_q = shell_quote(&path.display().to_string());
     match (platform, owner) {
         (TargetPlatform::Linux, Some((user, group))) => format!(
-            "sudo mkdir -p '{}' && openssl rand -hex 32 | sudo tee '{}' >/dev/null && sudo chown {user}:{group} '{}' && sudo chmod 0400 '{}'",
-            parent.display(),
-            path.display(),
-            path.display(),
-            path.display()
+            "sudo mkdir -p {parent_q} && (umask 077 && openssl rand -hex 32 | sudo tee {path_q} >/dev/null) && sudo chown {user}:{group} {path_q} && sudo chmod 0400 {path_q}"
         ),
         (TargetPlatform::Linux, None) => format!(
-            "sudo mkdir -p '{}' && openssl rand -hex 32 | sudo tee '{}' >/dev/null && sudo chmod 0400 '{}'",
-            parent.display(),
-            path.display(),
-            path.display()
+            "sudo mkdir -p {parent_q} && (umask 077 && openssl rand -hex 32 | sudo tee {path_q} >/dev/null) && sudo chmod 0400 {path_q}"
         ),
         (TargetPlatform::Macos, _) => format!(
-            "mkdir -p '{}' && openssl rand -hex 32 > '{}' && chmod 0400 '{}'",
-            parent.display(),
-            path.display(),
-            path.display()
+            "mkdir -p {parent_q} && (umask 077 && openssl rand -hex 32 > {path_q}) && chmod 0400 {path_q}"
         ),
     }
 }
 
 fn is_under_protected_home(path: &Path) -> bool {
-    path.starts_with("/home") || path.starts_with("/root")
+    let normalized = normalize_lexical(path);
+    normalized.starts_with("/home") || normalized.starts_with("/root")
 }
 
 fn expected_master_key_owner(
@@ -1975,35 +2019,84 @@ fn missing_master_key_check(
     config: &RuntimeConfig,
     service_state: &ServiceState,
     is_jailer_mode: bool,
-    platform: TargetPlatform,
+    probe_ctx: &DoctorProbeContext<'_>,
 ) -> DoctorCheck {
+    let platform = probe_ctx.platform;
     let default_key = Path::new(DEFAULT_MASTER_KEY_PATH);
-    let owner = if platform == TargetPlatform::Linux {
-        if is_jailer_mode {
-            Some((
+
+    if matches!(service_state, ServiceState::Unreadable) {
+        return DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Warn,
+            summary: "cannot verify master key source because the OS service unit is unreadable"
+                .to_owned(),
+            remediation: Some(format!(
+                "Re-run `{}` so service-visible master key sources can be inspected.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        };
+    }
+
+    if let ServiceState::Systemd(unit) = service_state
+        && !unit.environment_files.is_empty()
+    {
+        let files: Vec<String> = unit
+            .environment_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        return DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "no master key in runtime.toml or unit Environment=; EnvironmentFile={} is configured but not read by `doctor`",
+                files.join(", ")
+            ),
+            remediation: Some(format!(
+                "Ensure {ENV_MASTER_KEY} or {ENV_MASTER_KEY_FILE} is set in {} (or configure `secrets.master_key_file = \"{DEFAULT_MASTER_KEY_PATH}\"`).",
+                files.join(", ")
+            )),
+        };
+    }
+
+    if service_state.is_installed() {
+        let remediation = if platform == TargetPlatform::Linux && is_jailer_mode {
+            let owner = (
                 config.vmm.jailer.daemon_user.as_str(),
                 config.vmm.jailer.daemon_group.as_str(),
-            ))
-        } else if matches!(service_state, ServiceState::Systemd(_)) {
-            Some(("root", "root"))
+            );
+            let gen_cmd = master_key_gen_cmd(default_key, Some(owner), platform);
+            format!(
+                "Generate a key (`{gen_cmd}`) and set `secrets.master_key_file = \"{DEFAULT_MASTER_KEY_PATH}\"`."
+            )
+        } else if let ServiceState::Systemd(unit) = service_state {
+            let gen_cmd = master_key_gen_cmd(default_key, Some(("root", "root")), platform);
+            let user_hint = unit.user.as_deref().map_or_else(
+                || "the unit's `User=`".to_owned(),
+                |u| format!("{u}:{}", unit.effective_group().unwrap_or(u)),
+            );
+            format!(
+                "Generate a key (`{gen_cmd}`) and add `LoadCredential=master.key:{DEFAULT_MASTER_KEY_PATH}` to the systemd unit (if using `secrets.master_key_file` instead, chown it to {user_hint})."
+            )
         } else {
-            None
-        }
-    } else {
-        None
-    };
-    let gen_cmd = master_key_gen_cmd(default_key, owner, platform);
-    if service_state.is_installed() {
+            let gen_cmd = master_key_gen_cmd(default_key, None, platform);
+            format!(
+                "Generate a key (`{gen_cmd}`) and set `secrets.master_key_file = \"{DEFAULT_MASTER_KEY_PATH}\"`."
+            )
+        };
         DoctorCheck {
             id: "secrets.master_key".to_owned(),
             status: CheckStatus::Fail,
             summary: "no master key source visible to the installed OS service (caller shell MICRO_AGENTS_MASTER_KEY* env vars are ignored)"
                 .to_owned(),
-            remediation: Some(format!(
-                "Generate a key (`{gen_cmd}`) and configure `secrets.master_key_file = \"{DEFAULT_MASTER_KEY_PATH}\"` (or `LoadCredential=master.key:{DEFAULT_MASTER_KEY_PATH}` for direct systemd)."
-            )),
+            remediation: Some(remediation),
         }
     } else {
+        let owner = (platform == TargetPlatform::Linux && is_jailer_mode).then_some((
+            config.vmm.jailer.daemon_user.as_str(),
+            config.vmm.jailer.daemon_group.as_str(),
+        ));
+        let gen_cmd = master_key_gen_cmd(default_key, owner, platform);
         DoctorCheck {
             id: "secrets.master_key".to_owned(),
             status: CheckStatus::Warn,
@@ -2025,6 +2118,7 @@ fn evaluate_master_key_metadata(
     platform: TargetPlatform,
 ) -> DoctorCheck {
     let key_display = key_path.display();
+    let key_q = shell_quote(&key_display.to_string());
     if !meta.is_file {
         return DoctorCheck {
             id: "secrets.master_key".to_owned(),
@@ -2040,14 +2134,14 @@ fn evaluate_master_key_metadata(
 
     let mut fail_summaries = Vec::new();
     let mut fail_rems = Vec::new();
-    let perm_bits = meta.mode & 0o7777;
-    if meta.mode & 0o077 != 0 {
+    let perm_bits = meta.mode & MODE_PERM_BITS;
+    if meta.mode & MODE_GROUP_WORLD_ALL != 0 {
         fail_summaries.push(format!(
             "mode {perm_bits:04o} grants group/world access (must be owner-only, e.g. 0400 or 0600)"
         ));
         fail_rems.push(match platform {
-            TargetPlatform::Linux => format!("sudo chmod 0400 '{key_display}'"),
-            TargetPlatform::Macos => format!("chmod 0400 '{key_display}'"),
+            TargetPlatform::Linux => format!("sudo chmod 0400 {key_q}"),
+            TargetPlatform::Macos => format!("chmod 0400 {key_q}"),
         });
     }
 
@@ -2058,7 +2152,7 @@ fn evaluate_master_key_metadata(
                     "owned by uid={} (expected '{user}' uid={expected_uid})",
                     meta.uid
                 ));
-                fail_rems.push(format!("sudo chown {user}:{group} '{key_display}'"));
+                fail_rems.push(format!("sudo chown {user}:{group} {key_q}"));
             }
             None => {
                 fail_summaries.push(format!(
@@ -2115,8 +2209,10 @@ fn validate_master_key_placement(
         return Ok(None);
     }
     let key_display = key_path.display();
+    let key_q = shell_quote(&key_display.to_string());
+    let default_q = shell_quote(DEFAULT_MASTER_KEY_PATH);
     let chroot = &config.vmm.jailer.chroot_base_dir;
-    if key_path.starts_with(chroot) {
+    if normalize_lexical(key_path).starts_with(normalize_lexical(chroot)) {
         return Err(DoctorCheck {
             id: "secrets.master_key".to_owned(),
             status: CheckStatus::Fail,
@@ -2141,7 +2237,7 @@ fn validate_master_key_placement(
                     "master key '{key_display}' ({source_label}) is under /home or /root while systemd ProtectHome blocks access"
                 ),
                 remediation: Some(format!(
-                    "Move '{key_display}' to `{DEFAULT_MASTER_KEY_PATH}` (`sudo mv '{key_display}' '{DEFAULT_MASTER_KEY_PATH}' && sudo chmod 0400 '{DEFAULT_MASTER_KEY_PATH}'`) and update `secrets.master_key_file` or `LoadCredential=`."
+                    "Move '{key_display}' to `{DEFAULT_MASTER_KEY_PATH}` (`sudo mv {key_q} {default_q} && sudo chmod 0400 {default_q}`) and update `secrets.master_key_file` or `LoadCredential=`."
                 )),
             });
         }
@@ -2169,7 +2265,7 @@ fn check_secrets_master_key(
 ) -> DoctorCheck {
     let (source, divergence_warn) = resolve_master_key_source(env, config, env_vars, service_state);
     let Some(source) = source else {
-        return missing_master_key_check(config, service_state, is_jailer_mode, probe_ctx.platform);
+        return missing_master_key_check(config, service_state, is_jailer_mode, probe_ctx);
     };
 
     let (key_path, source_label) = match source.file_path_and_label() {
@@ -2327,7 +2423,7 @@ impl SystemdUnit {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct LaunchdPlist {
     program_arguments: Vec<String>,
-    working_directory: Option<String>,
+    working_directory: Option<PathBuf>,
     environment_variables: BTreeMap<String, String>,
 }
 
@@ -2493,17 +2589,14 @@ fn tokenize_plist_xml(input: &str) -> Vec<XmlToken> {
 
     while !rest.is_empty() {
         let Some(lt) = rest.find('<') else {
-            let text = rest.trim();
+            let text = rest;
             if !text.is_empty() {
                 tokens.push(XmlToken::Text(xml_unescape(text)));
             }
             break;
         };
         if lt > 0 {
-            let text = rest[..lt].trim();
-            if !text.is_empty() {
-                tokens.push(XmlToken::Text(xml_unescape(text)));
-            }
+            tokens.push(XmlToken::Text(xml_unescape(&rest[..lt])));
         }
         let after_lt = &rest[lt + 1..];
         if let Some(comment_rest) = after_lt.strip_prefix("!--") {
@@ -2550,7 +2643,11 @@ fn tokenize_plist_xml(input: &str) -> Vec<XmlToken> {
     tokens
 }
 
-fn read_xml_string_element(tokens: &[XmlToken], idx: &mut usize) -> Option<String> {
+fn read_xml_string_element(
+    tokens: &[XmlToken],
+    idx: &mut usize,
+    expected_tag: &str,
+) -> Option<String> {
     let mut text = String::new();
     while *idx < tokens.len() {
         match &tokens[*idx] {
@@ -2558,12 +2655,12 @@ fn read_xml_string_element(tokens: &[XmlToken], idx: &mut usize) -> Option<Strin
                 text.push_str(s);
                 *idx += 1;
             }
-            XmlToken::Close(name) if name == "string" || name == "key" => {
+            XmlToken::Close(name) if name == expected_tag => {
                 *idx += 1;
                 return Some(text);
             }
             _ => {
-                *idx += 1;
+                return None;
             }
         }
     }
@@ -2588,7 +2685,7 @@ fn parse_plist_string_array(tokens: &[XmlToken], idx: &mut usize) -> Vec<String>
         match &tokens[*idx] {
             XmlToken::Open(name) if name == "string" => {
                 *idx += 1;
-                if let Some(s) = read_xml_string_element(tokens, idx) {
+                if let Some(s) = read_xml_string_element(tokens, idx, "string") {
                     items.push(s);
                 }
             }
@@ -2616,11 +2713,11 @@ fn parse_plist_string_dict(tokens: &[XmlToken], idx: &mut usize) -> BTreeMap<Str
         match &tokens[*idx] {
             XmlToken::Open(name) if name == "key" => {
                 *idx += 1;
-                current_key = read_xml_string_element(tokens, idx);
+                current_key = read_xml_string_element(tokens, idx, "key");
             }
             XmlToken::Open(name) if name == "string" => {
                 *idx += 1;
-                if let Some(val) = read_xml_string_element(tokens, idx)
+                if let Some(val) = read_xml_string_element(tokens, idx, "string")
                     && let Some(key) = current_key.take()
                 {
                     map.insert(key, val);
@@ -2666,7 +2763,7 @@ fn parse_launchd_plist(contents: &str) -> LaunchdPlist {
         match &tokens[idx] {
             XmlToken::Open(name) if name == "key" => {
                 idx += 1;
-                current_key = read_xml_string_element(&tokens, &mut idx);
+                current_key = read_xml_string_element(&tokens, &mut idx, "key");
             }
             XmlToken::Open(name) if name == "array" => {
                 idx += 1;
@@ -2679,10 +2776,10 @@ fn parse_launchd_plist(contents: &str) -> LaunchdPlist {
             }
             XmlToken::Open(name) if name == "string" => {
                 idx += 1;
-                if let Some(val) = read_xml_string_element(&tokens, &mut idx)
+                if let Some(val) = read_xml_string_element(&tokens, &mut idx, "string")
                     && current_key.as_deref() == Some("WorkingDirectory")
                 {
-                    plist.working_directory = Some(val);
+                    plist.working_directory = Some(PathBuf::from(val));
                 }
                 current_key = None;
             }
@@ -2966,7 +3063,10 @@ CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT
                 "daemon",
             ]
         );
-        assert_eq!(parsed.working_directory.as_deref(), Some("/Users/dev/a&b"));
+        assert_eq!(
+            parsed.working_directory,
+            Some(PathBuf::from("/Users/dev/a&b"))
+        );
         assert_eq!(
             parsed
                 .environment_variables
