@@ -300,16 +300,21 @@ async fn try_execute_offline(
     style: OutputStyle,
 ) -> Option<std::result::Result<String, CliError>> {
     match &cli.command {
-        Command::Init(i_args) => Some(
-            init::execute(
-                i_args,
-                cli.config.as_deref(),
-                cli.runtime_dir.as_deref(),
-                cli.json,
+        Command::Init(i_args) => {
+            if let Err(err) = init::validate_init_args(i_args) {
+                return Some(Err(CliError::validation(err.to_string())));
+            }
+            Some(
+                init::execute(
+                    i_args,
+                    cli.config.as_deref(),
+                    cli.runtime_dir.as_deref(),
+                    cli.json,
+                )
+                .await
+                .map_err(CliError::from),
             )
-            .await
-            .map_err(CliError::from),
-        ),
+        }
         Command::Assets(a_args) => Some(assets::execute(a_args, cli.json)),
         Command::Image(img_args) => {
             if cli.context.is_some() {

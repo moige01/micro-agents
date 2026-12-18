@@ -1599,3 +1599,709 @@ fn dev_log_file_resolves_default_appends_and_tees_plain_text_alongside_stderr() 
         "file sink must not include ANSI escape sequences: {file_out:?}"
     );
 }
+
+#[tokio::test]
+async fn init_rejects_empty_and_relative_override_paths_with_validation_exit_code() {
+    let tmp = TempDir::new().unwrap();
+    let runtime_dir = tmp.path().join("rt");
+
+    for (flag, bad_value) in [
+        ("--service-binary", ""),
+        ("--service-binary", "bin/micro-agents"),
+        ("--jailer-chroot-base-dir", ""),
+        ("--jailer-chroot-base-dir", "./jailer"),
+        ("--master-key-file", ""),
+        ("--master-key-file", "master.key"),
+    ] {
+        let err = run_cli_with_exit([
+            "micro-agents",
+            "--runtime-dir",
+            runtime_dir.to_str().unwrap(),
+            "init",
+            flag,
+            bad_value,
+        ])
+        .await
+        .expect_err("empty or relative override path must fail validation");
+        assert_eq!(
+            err.exit_code(),
+            CliExitCode::Validation,
+            "expected exit code 2 for {flag}={bad_value:?}, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains(flag)
+                && (msg.contains("a value is required")
+                    || msg.contains("empty")
+                    || msg.contains("absolute")),
+            "expected validation message for {flag}={bad_value:?}, got: {msg}"
+        );
+    }
+
+    // Direct `InitArgs` validation also rejects empty `PathBuf` values.
+    let empty_bin = ma_cli::cli::init::InitArgs {
+        service_binary: Some(PathBuf::new()),
+        ..Default::default()
+    };
+    let direct_err = ma_cli::cli::init::validate_init_args(&empty_bin)
+        .expect_err("empty PathBuf must fail validate_init_args");
+    assert!(
+        direct_err.to_string().contains("--service-binary")
+            && direct_err.to_string().contains("empty"),
+        "unexpected error: {direct_err}"
+    );
+
+    // Non-existent absolute paths are accepted even when `--service` is omitted.
+    let out = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        runtime_dir.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service-binary",
+        "/opt/nonexistent/bin/micro-agents",
+        "--jailer-chroot-base-dir",
+        "/opt/nonexistent/jailer",
+        "--master-key-file",
+        "/opt/nonexistent/master.key",
+    ])
+    .await
+    .expect("valid non-existent absolute paths must be accepted");
+    let report: InitReport = serde_json::from_str(&out).unwrap();
+    assert_eq!(report.runtime_dir, runtime_dir);
+}
+
+#[tokio::test]
+async fn init_service_binary_overrides_systemd_units_and_tracks_report_field() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Linux direct with custom `--service-binary`.
+    let rt_direct = tmp.path().join("rt-direct");
+    let svc_direct = tmp.path().join("svc-direct");
+    let out_direct = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_direct.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--service-binary",
+        "/opt/ma/bin/micro-agents",
+        "--output-service-dir",
+        svc_direct.to_str().unwrap(),
+    ])
+    .await
+    .expect("linux direct init --service-binary should succeed");
+    let report_direct: InitReport = serde_json::from_str(&out_direct).unwrap();
+    assert_eq!(
+        report_direct.isolation_mode,
+        Some(ma_cli::cli::init::ServiceIsolationMode::Direct)
+    );
+    assert_eq!(
+        report_direct.service_binary.as_deref(),
+        Some(Path::new("/opt/ma/bin/micro-agents"))
+    );
+    let unit_direct = fs::read_to_string(svc_direct.join("micro-agents.service")).unwrap();
+    assert!(
+        unit_direct.contains(&format!(
+            "ExecStart=/opt/ma/bin/micro-agents --config {} daemon",
+            rt_direct.join("runtime.toml").display()
+        )),
+        "unexpected ExecStart in direct unit:\n{unit_direct}"
+    );
+
+    // 2. Linux jailer with custom `--service-binary`.
+    let rt_jailer = tmp.path().join("rt-jailer");
+    let svc_jailer = tmp.path().join("svc-jailer");
+    let out_jailer = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_jailer.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--isolation-mode",
+        "jailer",
+        "--service-binary",
+        "/opt/jail/micro-agents",
+        "--output-service-dir",
+        svc_jailer.to_str().unwrap(),
+    ])
+    .await
+    .expect("linux jailer init --service-binary should succeed");
+    let report_jailer: InitReport = serde_json::from_str(&out_jailer).unwrap();
+    assert_eq!(
+        report_jailer.isolation_mode,
+        Some(ma_cli::cli::init::ServiceIsolationMode::Jailer)
+    );
+    assert_eq!(
+        report_jailer.service_binary.as_deref(),
+        Some(Path::new("/opt/jail/micro-agents"))
+    );
+    let unit_jailer = fs::read_to_string(svc_jailer.join("micro-agents.service")).unwrap();
+    assert!(
+        unit_jailer.contains(&format!(
+            "ExecStart=/opt/jail/micro-agents --config {} daemon",
+            rt_jailer.join("runtime.toml").display()
+        )),
+        "unexpected ExecStart in jailer unit:\n{unit_jailer}"
+    );
+}
+
+#[tokio::test]
+async fn init_service_binary_xml_escapes_macos_plist_and_omits_when_no_service() {
+    let tmp = TempDir::new().unwrap();
+
+    let rt_macos = tmp.path().join("rt-macos");
+    let svc_macos = tmp.path().join("svc-macos");
+    let out_macos = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_macos.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "macos",
+        "--service-binary",
+        "/opt/R&D/<bin>/micro-agents",
+        "--output-service-dir",
+        svc_macos.to_str().unwrap(),
+    ])
+    .await
+    .expect("macos init --service-binary should succeed");
+    let report_macos: InitReport = serde_json::from_str(&out_macos).unwrap();
+    assert_eq!(report_macos.isolation_mode, None);
+    assert_eq!(
+        report_macos.service_binary.as_deref(),
+        Some(Path::new("/opt/R&D/<bin>/micro-agents"))
+    );
+    let plist = fs::read_to_string(svc_macos.join("io.micro-agents.daemon.plist")).unwrap();
+    assert!(
+        plist.contains("<string>/opt/R&amp;D/&lt;bin&gt;/micro-agents</string>"),
+        "expected XML-escaped service binary in plist:\n{plist}"
+    );
+
+    // Without `--service`, `service_binary` is omitted from InitReport.
+    let rt_nosvc = tmp.path().join("rt-nosvc");
+    let out_nosvc = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_nosvc.to_str().unwrap(),
+        "--json",
+        "init",
+        "--platform",
+        "linux",
+        "--service-binary",
+        "/opt/ma/bin/micro-agents",
+    ])
+    .await
+    .expect("init without --service should accept --service-binary");
+    let report_nosvc: InitReport = serde_json::from_str(&out_nosvc).unwrap();
+    assert_eq!(report_nosvc.service_binary, None);
+    assert_eq!(report_nosvc.service_files, Vec::<PathBuf>::new());
+}
+
+#[tokio::test]
+async fn init_jailer_chroot_base_dir_writes_new_and_forced_config_and_unit() {
+    let tmp = TempDir::new().unwrap();
+    let rt1 = tmp.path().join("rt1");
+    let svc1 = tmp.path().join("svc1");
+    let out1 = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt1.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--isolation-mode",
+        "jailer",
+        "--jailer-chroot-base-dir",
+        "/var/lib/ma-jailer",
+        "--output-service-dir",
+        svc1.to_str().unwrap(),
+    ])
+    .await
+    .expect("jailer init with --jailer-chroot-base-dir should succeed");
+    let report1: InitReport = serde_json::from_str(&out1).unwrap();
+    assert!(report1.runtime_toml_written);
+    assert_eq!(
+        report1.jailer_chroot_base_dir.as_deref(),
+        Some(Path::new("/var/lib/ma-jailer"))
+    );
+
+    let cfg1_raw = fs::read_to_string(&report1.runtime_toml_path).unwrap();
+    let cfg1 = load_runtime_config(
+        Some(&cfg1_raw),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .expect("generated runtime.toml must parse");
+    assert_eq!(
+        cfg1.vmm.jailer.chroot_base_dir,
+        PathBuf::from("/var/lib/ma-jailer")
+    );
+    let unit1 = fs::read_to_string(svc1.join("micro-agents.service")).unwrap();
+    assert!(
+        unit1.contains("-/var/lib/ma-jailer"),
+        "expected custom chroot_base_dir in jailer unit:\n{unit1}"
+    );
+
+    // `--force` overwrites existing `runtime.toml` with the new `--jailer-chroot-base-dir`.
+    let out3 = run_cli_with_exit([
+        "micro-agents",
+        "--config",
+        report1.runtime_toml_path.to_str().unwrap(),
+        "--runtime-dir",
+        rt1.to_str().unwrap(),
+        "--json",
+        "init",
+        "--platform",
+        "linux",
+        "--isolation-mode",
+        "jailer",
+        "--jailer-chroot-base-dir",
+        "/var/lib/forced-jailer",
+        "--force",
+    ])
+    .await
+    .expect("init --force should overwrite runtime.toml");
+    let report3: InitReport = serde_json::from_str(&out3).unwrap();
+    assert!(report3.runtime_toml_written);
+    let cfg3_raw = fs::read_to_string(&report1.runtime_toml_path).unwrap();
+    let cfg3 = load_runtime_config(
+        Some(&cfg3_raw),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .expect("forced runtime.toml must parse");
+    assert_eq!(
+        cfg3.vmm.jailer.chroot_base_dir,
+        PathBuf::from("/var/lib/forced-jailer")
+    );
+}
+
+#[tokio::test]
+async fn init_jailer_chroot_base_dir_preserves_existing_config_without_force() {
+    let tmp = TempDir::new().unwrap();
+    let rt1 = tmp.path().join("rt1");
+    let cfg_path = tmp.path().join("runtime.toml");
+    let custom_toml = format!(
+        "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nisolation_mode = \"jailer\"\n[vmm.jailer]\nchroot_base_dir = \"/srv/original-jailer\"\n",
+        rt1.display().to_string()
+    );
+    fs::write(&cfg_path, &custom_toml).unwrap();
+
+    let svc2 = tmp.path().join("svc2");
+    let out2 = run_cli_with_exit([
+        "micro-agents",
+        "--config",
+        cfg_path.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--jailer-chroot-base-dir",
+        "/var/lib/override-jailer",
+        "--output-service-dir",
+        svc2.to_str().unwrap(),
+    ])
+    .await
+    .expect("init without --force should preserve existing config and update unit");
+    let report2: InitReport = serde_json::from_str(&out2).unwrap();
+    assert!(!report2.runtime_toml_written);
+    assert_eq!(
+        fs::read_to_string(&cfg_path).unwrap(),
+        custom_toml,
+        "existing runtime.toml must remain untouched without --force"
+    );
+    assert_eq!(
+        report2.jailer_chroot_base_dir.as_deref(),
+        Some(Path::new("/var/lib/override-jailer"))
+    );
+    let unit2 = fs::read_to_string(svc2.join("micro-agents.service")).unwrap();
+    assert!(
+        unit2.contains("-/var/lib/override-jailer"),
+        "expected override chroot_base_dir in unit:\n{unit2}"
+    );
+    assert!(
+        report2
+            .next_steps
+            .iter()
+            .any(|step| step.contains("preserved") && step.contains("chroot_base_dir")),
+        "expected preservation note in next_steps: {:?}",
+        report2.next_steps
+    );
+}
+
+#[tokio::test]
+async fn init_master_key_file_sets_load_credential_in_direct_service_and_config_without_service() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Linux `direct` + `--service`: `LoadCredential=`, `secrets.master_key_file` unset.
+    let rt_direct_svc = tmp.path().join("rt-direct-svc");
+    let svc_direct = tmp.path().join("svc-direct");
+    let out_direct_svc = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_direct_svc.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--master-key-file",
+        "/etc/ma/direct.key",
+        "--output-service-dir",
+        svc_direct.to_str().unwrap(),
+    ])
+    .await
+    .expect("direct --service --master-key-file should succeed");
+    let rep_direct_svc: InitReport = serde_json::from_str(&out_direct_svc).unwrap();
+    let cfg_direct_svc = load_runtime_config(
+        Some(&fs::read_to_string(&rep_direct_svc.runtime_toml_path).unwrap()),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(cfg_direct_svc.secrets.master_key_file, None);
+    let unit_direct = fs::read_to_string(svc_direct.join("micro-agents.service")).unwrap();
+    assert!(
+        unit_direct.contains("LoadCredential=master.key:/etc/ma/direct.key"),
+        "expected custom LoadCredential= in direct unit:\n{unit_direct}"
+    );
+
+    // 2. Linux `direct` without `--service`: writes `secrets.master_key_file`.
+    let rt_direct_nosvc = tmp.path().join("rt-direct-nosvc");
+    let out_direct_nosvc = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_direct_nosvc.to_str().unwrap(),
+        "--json",
+        "init",
+        "--platform",
+        "linux",
+        "--master-key-file",
+        "/etc/ma/nosvc.key",
+    ])
+    .await
+    .expect("direct without --service --master-key-file should succeed");
+    let rep_direct_nosvc: InitReport = serde_json::from_str(&out_direct_nosvc).unwrap();
+    let cfg_direct_nosvc = load_runtime_config(
+        Some(&fs::read_to_string(&rep_direct_nosvc.runtime_toml_path).unwrap()),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_direct_nosvc.secrets.master_key_file,
+        Some(PathBuf::from("/etc/ma/nosvc.key"))
+    );
+}
+
+#[tokio::test]
+async fn init_master_key_file_writes_config_for_jailer_and_macos_and_preserves_existing() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Linux `jailer` + `--service`: sets `secrets.master_key_file`, omits `LoadCredential=`.
+    let rt_jailer = tmp.path().join("rt-jailer");
+    let svc_jailer = tmp.path().join("svc-jailer");
+    let out_jailer = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_jailer.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "linux",
+        "--isolation-mode",
+        "jailer",
+        "--master-key-file",
+        "/etc/ma/jailer.key",
+        "--output-service-dir",
+        svc_jailer.to_str().unwrap(),
+    ])
+    .await
+    .expect("jailer --service --master-key-file should succeed");
+    let rep_jailer: InitReport = serde_json::from_str(&out_jailer).unwrap();
+    let cfg_jailer = load_runtime_config(
+        Some(&fs::read_to_string(&rep_jailer.runtime_toml_path).unwrap()),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_jailer.secrets.master_key_file,
+        Some(PathBuf::from("/etc/ma/jailer.key"))
+    );
+    let unit_jailer = fs::read_to_string(svc_jailer.join("micro-agents.service")).unwrap();
+    assert!(!unit_jailer.contains("LoadCredential="));
+
+    // 2. macOS + `--master-key-file`: sets `secrets.master_key_file`.
+    let rt_macos = tmp.path().join("rt-macos");
+    let out_macos = run_cli_with_exit([
+        "micro-agents",
+        "--runtime-dir",
+        rt_macos.to_str().unwrap(),
+        "--json",
+        "init",
+        "--service",
+        "--platform",
+        "macos",
+        "--master-key-file",
+        "/Users/test/.config/micro-agents/master.key",
+    ])
+    .await
+    .expect("macos --master-key-file should succeed");
+    let rep_macos: InitReport = serde_json::from_str(&out_macos).unwrap();
+    let cfg_macos = load_runtime_config(
+        Some(&fs::read_to_string(&rep_macos.runtime_toml_path).unwrap()),
+        &BTreeMap::new(),
+        &ConfigOverrides::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        cfg_macos.secrets.master_key_file,
+        Some(PathBuf::from("/Users/test/.config/micro-agents/master.key"))
+    );
+
+    // 3. Existing `runtime.toml` without `--force` preserves config and emits preservation note.
+    let before_jailer = fs::read_to_string(&rep_jailer.runtime_toml_path).unwrap();
+    let out_preserved = run_cli_with_exit([
+        "micro-agents",
+        "--config",
+        rep_jailer.runtime_toml_path.to_str().unwrap(),
+        "--json",
+        "init",
+        "--platform",
+        "linux",
+        "--master-key-file",
+        "/etc/ma/new-ignored.key",
+    ])
+    .await
+    .expect("existing config without --force must succeed");
+    let rep_preserved: InitReport = serde_json::from_str(&out_preserved).unwrap();
+    assert!(!rep_preserved.runtime_toml_written);
+    assert_eq!(
+        fs::read_to_string(&rep_jailer.runtime_toml_path).unwrap(),
+        before_jailer
+    );
+    assert!(
+        rep_preserved
+            .next_steps
+            .iter()
+            .any(|step| step.contains("preserved") && step.contains("master_key_file")),
+        "expected preservation note for master_key_file: {:?}",
+        rep_preserved.next_steps
+    );
+}
+
+#[derive(Default)]
+struct FakeInitProbe {
+    users: BTreeSet<String>,
+    dirs: BTreeSet<PathBuf>,
+    files: BTreeSet<PathBuf>,
+}
+
+impl ma_cli::cli::init::InitHostProbe for FakeInitProbe {
+    fn user_exists(&self, username: &str) -> bool {
+        self.users.contains(username)
+    }
+
+    fn dir_exists(&self, path: &Path) -> bool {
+        self.dirs.contains(path)
+    }
+
+    fn file_exists(&self, path: &Path) -> bool {
+        self.files.contains(path)
+    }
+}
+
+#[tokio::test]
+async fn init_emits_tailored_post_init_steps_for_linux_direct() {
+    use ma_cli::cli::init::{
+        InitArgs, ServiceIsolationMode, format_init_report, initialize_host_with_probe,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let rt_direct = tmp.path().join("rt-direct");
+    let svc_direct = tmp.path().join("svc-direct");
+    let empty_probe = FakeInitProbe::default();
+    let direct_args = InitArgs {
+        service: true,
+        platform: Some(TargetPlatform::Linux),
+        isolation_mode: Some(ServiceIsolationMode::Direct),
+        master_key_file: Some(PathBuf::from("/etc/micro-agents/direct.key")),
+        output_service_dir: Some(svc_direct),
+        ..Default::default()
+    };
+    let rep_direct = initialize_host_with_probe(&direct_args, None, Some(&rt_direct), &empty_probe)
+        .await
+        .unwrap();
+    let direct_joined = rep_direct.next_steps.join("\n");
+    assert!(
+        direct_joined.contains(
+            "sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm micro-agents"
+        ),
+        "missing useradd step:\n{direct_joined}"
+    );
+    assert!(
+        direct_joined.contains("openssl rand -hex 32")
+            && direct_joined.contains("/etc/micro-agents/direct.key")
+            && direct_joined.contains("0400")
+            && direct_joined.contains("root:root"),
+        "missing LoadCredential master key step:\n{direct_joined}"
+    );
+    assert!(
+        direct_joined.contains("/etc/systemd/system/micro-agents.service")
+            && direct_joined.contains("sudo systemctl daemon-reload")
+            && direct_joined.contains("sudo systemctl enable --now micro-agents.service"),
+        "missing systemd install/start step:\n{direct_joined}"
+    );
+    let human_direct = format_init_report(&rep_direct);
+    assert!(human_direct.contains("Next steps:\n  1. "));
+
+    // When user and LoadCredential key exist on host, `useradd` and key generation are skipped.
+    let mut ready_direct_probe = FakeInitProbe::default();
+    ready_direct_probe.users.insert("micro-agents".to_owned());
+    ready_direct_probe
+        .files
+        .insert(PathBuf::from("/etc/micro-agents/direct.key"));
+    let rep_direct_ready =
+        initialize_host_with_probe(&direct_args, None, Some(&rt_direct), &ready_direct_probe)
+            .await
+            .unwrap();
+    let direct_ready_joined = rep_direct_ready.next_steps.join("\n");
+    assert!(!direct_ready_joined.contains("useradd"));
+    assert!(!direct_ready_joined.contains("openssl rand"));
+    assert!(direct_ready_joined.contains("systemctl enable --now"));
+}
+
+#[tokio::test]
+async fn init_emits_tailored_post_init_steps_for_linux_jailer() {
+    use ma_cli::cli::init::{InitArgs, ServiceIsolationMode, initialize_host_with_probe};
+
+    let tmp = TempDir::new().unwrap();
+    let rt_jailer = tmp.path().join("rt-jailer");
+    let svc_jailer = tmp.path().join("svc-jailer");
+    let empty_probe = FakeInitProbe::default();
+    let jailer_args = InitArgs {
+        service: true,
+        platform: Some(TargetPlatform::Linux),
+        isolation_mode: Some(ServiceIsolationMode::Jailer),
+        jailer_chroot_base_dir: Some(PathBuf::from("/srv/custom-jailer")),
+        master_key_file: Some(PathBuf::from("/home/ops/master.key")),
+        output_service_dir: Some(svc_jailer),
+        ..Default::default()
+    };
+    let rep_jailer = initialize_host_with_probe(&jailer_args, None, Some(&rt_jailer), &empty_probe)
+        .await
+        .unwrap();
+    let jailer_joined = rep_jailer.next_steps.join("\n");
+    assert!(
+        jailer_joined.contains(
+            "sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm micro-agents"
+        ),
+        "missing jailer daemon_user useradd:\n{jailer_joined}"
+    );
+    assert!(
+        jailer_joined
+            .contains("sudo mkdir -p /srv/custom-jailer && sudo chmod 0755 /srv/custom-jailer"),
+        "missing chroot_base_dir mkdir/chmod:\n{jailer_joined}"
+    );
+    assert!(
+        jailer_joined.contains("ProtectHome=yes")
+            && jailer_joined.contains("/home/ops/master.key")
+            && jailer_joined.contains("0400")
+            && jailer_joined.contains("micro-agents"),
+        "missing jailer master key / ProtectHome warning:\n{jailer_joined}"
+    );
+    assert!(jailer_joined.contains("sudo systemctl enable --now micro-agents.service"));
+
+    // Jailer without --master-key-file suggests /etc/micro-agents/master.key + config set.
+    let rt_jailer_nokey = tmp.path().join("rt-jailer-nokey");
+    let jailer_nokey_args = InitArgs {
+        service: false,
+        platform: Some(TargetPlatform::Linux),
+        isolation_mode: Some(ServiceIsolationMode::Jailer),
+        ..Default::default()
+    };
+    let mut partial_jailer_probe = FakeInitProbe::default();
+    partial_jailer_probe.users.insert("micro-agents".to_owned());
+    partial_jailer_probe
+        .dirs
+        .insert(PathBuf::from("/srv/jailer"));
+    let rep_jailer_nokey = initialize_host_with_probe(
+        &jailer_nokey_args,
+        None,
+        Some(&rt_jailer_nokey),
+        &partial_jailer_probe,
+    )
+    .await
+    .unwrap();
+    let nokey_joined = rep_jailer_nokey.next_steps.join("\n");
+    assert!(!nokey_joined.contains("useradd"));
+    assert!(!nokey_joined.contains("mkdir -p /srv/jailer"));
+    assert!(
+        nokey_joined.contains("/etc/micro-agents/master.key")
+            && nokey_joined.contains("config set secrets.master_key_file")
+            && nokey_joined.contains("ProtectHome=yes"),
+        "expected unset master key suggestion for jailer:\n{nokey_joined}"
+    );
+}
+
+#[tokio::test]
+async fn init_emits_tailored_post_init_steps_for_macos_and_parses_legacy_report_json() {
+    use ma_cli::cli::init::{InitArgs, initialize_host_with_probe};
+
+    let tmp = TempDir::new().unwrap();
+    let rt_macos = tmp.path().join("rt-macos");
+    let svc_macos = tmp.path().join("svc-macos");
+    let empty_probe = FakeInitProbe::default();
+    let macos_args = InitArgs {
+        service: true,
+        platform: Some(TargetPlatform::Macos),
+        output_service_dir: Some(svc_macos),
+        ..Default::default()
+    };
+    let rep_macos = initialize_host_with_probe(&macos_args, None, Some(&rt_macos), &empty_probe)
+        .await
+        .unwrap();
+    let macos_joined = rep_macos.next_steps.join("\n");
+    assert!(!macos_joined.contains("useradd"));
+    assert!(!macos_joined.contains("chroot"));
+    assert!(
+        macos_joined.contains("MICRO_AGENTS_MASTER_KEY")
+            && macos_joined.contains("secrets.master_key_file"),
+        "expected macOS master key guidance:\n{macos_joined}"
+    );
+    assert!(
+        macos_joined.contains("~/Library/LaunchAgents/io.micro-agents.daemon.plist")
+            && macos_joined.contains("launchctl bootstrap gui/$(id -u)"),
+        "expected macOS launchctl bootstrap step:\n{macos_joined}"
+    );
+
+    // Legacy InitReport JSON without new fields still deserializes cleanly.
+    let legacy_json = serde_json::json!({
+        "runtime_dir": "/tmp/rt",
+        "platform": "linux",
+        "created_dirs": ["state"],
+        "runtime_toml_path": "/tmp/rt/runtime.toml",
+        "runtime_toml_written": true,
+        "installed_assets": [],
+        "service_files": []
+    });
+    let decoded: InitReport = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(decoded.isolation_mode, None);
+    assert_eq!(decoded.service_binary, None);
+    assert_eq!(decoded.jailer_chroot_base_dir, None);
+    assert_eq!(decoded.next_steps, Vec::<String>::new());
+}

@@ -49,6 +49,12 @@ const MIN_SERVICE_STOP_SECS: u64 = 45;
 /// Binary path written into generated service files; the documented install location.
 const DEFAULT_SERVICE_BINARY: &str = "/usr/local/bin/micro-agents";
 
+/// Default master key file path used for `systemd` `LoadCredential=` in `direct` mode.
+const DEFAULT_MASTER_KEY_FILE: &str = "/etc/micro-agents/master.key";
+
+/// Default OS service user configured in the `direct` `systemd` unit.
+const DEFAULT_DIRECT_SERVICE_USER: &str = "micro-agents";
+
 /// Upper bound on establishing a TCP/TLS connection to an asset server.
 const ASSET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -101,7 +107,7 @@ pub enum ServiceIsolationMode {
 }
 
 /// Arguments for `micro-agents init`.
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct InitArgs {
     /// Generate ready-to-install OS service definition (`systemd` on Linux, `launchd` on macOS).
     #[arg(long)]
@@ -112,6 +118,15 @@ pub struct InitArgs {
     /// Override Firecracker isolation mode when generating `runtime.toml` or `systemd` service units.
     #[arg(long, value_enum)]
     pub isolation_mode: Option<ServiceIsolationMode>,
+    /// Override executable path written into generated `systemd` units and `launchd` plists.
+    #[arg(long, value_name = "PATH")]
+    pub service_binary: Option<PathBuf>,
+    /// Override `vmm.jailer.chroot_base_dir` in starter `runtime.toml` and `jailer` `systemd` units.
+    #[arg(long, value_name = "PATH")]
+    pub jailer_chroot_base_dir: Option<PathBuf>,
+    /// Override master key file path (`LoadCredential=` for direct `systemd`, `secrets.master_key_file` otherwise).
+    #[arg(long, value_name = "PATH")]
+    pub master_key_file: Option<PathBuf>,
     /// Path to JSON manifest describing pinned guest/VMM assets and expected SHA-256 digests.
     #[arg(long)]
     pub assets_manifest: Option<PathBuf>,
@@ -124,6 +139,35 @@ pub struct InitArgs {
     /// Overwrite an existing `runtime.toml` if present.
     #[arg(long)]
     pub force: bool,
+}
+
+/// Validates CLI overrides on [`InitArgs`].
+///
+/// # Errors
+///
+/// Returns an error if `--service-binary`, `--jailer-chroot-base-dir`, or `--master-key-file` is
+/// empty or not an absolute path.
+pub fn validate_init_args(args: &InitArgs) -> Result<()> {
+    validate_optional_absolute_path("--service-binary", args.service_binary.as_deref())?;
+    validate_optional_absolute_path(
+        "--jailer-chroot-base-dir",
+        args.jailer_chroot_base_dir.as_deref(),
+    )?;
+    validate_optional_absolute_path("--master-key-file", args.master_key_file.as_deref())?;
+    Ok(())
+}
+
+fn validate_optional_absolute_path(flag: &str, value: Option<&Path>) -> Result<()> {
+    let Some(path) = value else {
+        return Ok(());
+    };
+    if path.as_os_str().is_empty() {
+        bail!("`{flag}` must not be empty; expected an absolute path");
+    }
+    if !path.is_absolute() {
+        bail!("`{flag}` '{}' must be an absolute path", path.display());
+    }
+    Ok(())
 }
 
 /// Pinned guest/VMM asset manifest input consumed by `micro-agents init --assets-manifest`.
@@ -196,59 +240,101 @@ pub struct InitReport {
     pub checksums_path: Option<PathBuf>,
     /// Generated OS service file paths (`micro-agents.service` / `io.micro-agents.daemon.plist`).
     pub service_files: Vec<PathBuf>,
+    /// Effective Linux isolation mode (`direct` or `jailer`); omitted on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_mode: Option<ServiceIsolationMode>,
+    /// Resolved service executable path written into generated service files when `--service` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_binary: Option<PathBuf>,
+    /// Effective `vmm.jailer.chroot_base_dir` when `jailer` mode is active or overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jailer_chroot_base_dir: Option<PathBuf>,
+    /// Mode- and platform-specific host setup steps remaining after initialization.
+    #[serde(default)]
+    pub next_steps: Vec<String>,
+}
+
+/// Injectable host-state probe enabling deterministic post-init instruction tests.
+pub trait InitHostProbe: Send + Sync {
+    /// Returns `true` when the OS user `username` exists on the target host.
+    fn user_exists(&self, username: &str) -> bool;
+    /// Returns `true` when `path` exists as a directory.
+    fn dir_exists(&self, path: &Path) -> bool;
+    /// Returns `true` when `path` exists as a file.
+    fn file_exists(&self, path: &Path) -> bool;
+}
+
+/// Real host [`InitHostProbe`] backed by OS user lookup and filesystem metadata.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemInitHostProbe;
+
+impl InitHostProbe for SystemInitHostProbe {
+    fn user_exists(&self, username: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::cli::privilege::lookup_user_uid(username).is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = username;
+            false
+        }
+    }
+
+    fn dir_exists(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn file_exists(&self, path: &Path) -> bool {
+        path.is_file()
+    }
 }
 
 /// Initializes `<runtime_dir>`, starter `runtime.toml`, optional assets, and optional OS services.
 ///
 /// # Errors
 ///
-/// Returns an error if directories cannot be created, asset checksums fail, or service templates
-/// cannot be written.
+/// Returns an error if arguments are invalid, directories cannot be created, asset checksums fail,
+/// or service templates cannot be written.
 pub async fn initialize_host(
     args: &InitArgs,
     config_path: Option<&Path>,
     runtime_dir_override: Option<&Path>,
 ) -> Result<InitReport> {
+    initialize_host_with_probe(
+        args,
+        config_path,
+        runtime_dir_override,
+        &SystemInitHostProbe,
+    )
+    .await
+}
+
+/// Like [`initialize_host`], using an injectable [`InitHostProbe`] for host prerequisite checks.
+///
+/// # Errors
+///
+/// Returns an error if arguments are invalid, directories cannot be created, asset checksums fail,
+/// or service templates cannot be written.
+pub async fn initialize_host_with_probe(
+    args: &InitArgs,
+    config_path: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
+    probe: &dyn InitHostProbe,
+) -> Result<InitReport> {
+    validate_init_args(args)?;
     let platform = args.platform.unwrap_or_else(TargetPlatform::host_default);
     let env_vars: BTreeMap<String, String> = std::env::vars().collect();
     let runtime_dir =
         resolve_runtime_dir(args.force, config_path, runtime_dir_override, &env_vars)?;
 
-    let mut created_dirs = Vec::with_capacity(CANONICAL_RUNTIME_SUBDIRS.len());
-    for sub in CANONICAL_RUNTIME_SUBDIRS {
-        let dir = runtime_dir.join(sub);
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("failed creating runtime directory '{}'", dir.display()))?;
-        created_dirs.push((*sub).to_owned());
-    }
-
+    let created_dirs = ensure_runtime_subdirs(&runtime_dir)?;
     let runtime_toml_path = match config_path {
         Some(path) => absolute_path(path)?,
         None => runtime_dir.join("runtime.toml"),
     };
-    let runtime_toml_written = if !runtime_toml_path.exists() || args.force {
-        if let Some(parent) = runtime_toml_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed creating parent directory '{}'", parent.display())
-            })?;
-        }
-        let starter = render_starter_runtime_toml_with_isolation(
-            &runtime_dir,
-            platform,
-            args.isolation_mode,
-        )?;
-        fs::write(&runtime_toml_path, starter).with_context(|| {
-            format!(
-                "failed writing starter runtime.toml at '{}'",
-                runtime_toml_path.display()
-            )
-        })?;
-        true
-    } else {
-        false
-    };
+    let runtime_toml_written =
+        write_starter_config_if_needed(args, platform, &runtime_dir, &runtime_toml_path)?;
 
     let (installed_assets, checksums_path) = if let Some(manifest_path) = &args.assets_manifest {
         let (installed, path) = install_verified_assets(
@@ -263,17 +349,58 @@ pub async fn initialize_host(
         (Vec::new(), None)
     };
 
-    let service_files = if args.service {
+    let loaded_cfg = read_runtime_config_for_service(&runtime_toml_path, &env_vars);
+    let isolation_mode = resolve_effective_isolation(platform, args.isolation_mode, &loaded_cfg);
+    let effective_chroot_base_dir = args
+        .jailer_chroot_base_dir
+        .clone()
+        .unwrap_or_else(|| loaded_cfg.vmm.jailer.chroot_base_dir.clone());
+    let jailer_chroot_base_dir = (isolation_mode == Some(ServiceIsolationMode::Jailer)
+        || args.jailer_chroot_base_dir.is_some())
+    .then(|| effective_chroot_base_dir.clone());
+    let service_binary = args.service.then(|| {
+        args.service_binary
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_BINARY))
+    });
+
+    let load_credential_key = args
+        .master_key_file
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_MASTER_KEY_FILE));
+
+    let service_files = if let Some(binary_path) = service_binary.as_deref() {
         vec![write_service_file(
             args,
-            platform,
-            &runtime_dir,
-            &runtime_toml_path,
-            &env_vars,
+            &ServiceFileSpec {
+                platform,
+                isolation_mode,
+                binary_path,
+                chroot_base_dir: &effective_chroot_base_dir,
+                master_key_file: load_credential_key,
+                runtime_dir: &runtime_dir,
+                runtime_toml_path: &runtime_toml_path,
+                loaded_cfg: &loaded_cfg,
+            },
         )?]
     } else {
         Vec::new()
     };
+
+    let next_steps = build_next_steps(
+        &NextStepsContext {
+            args,
+            platform,
+            isolation_mode,
+            runtime_toml_path: &runtime_toml_path,
+            runtime_toml_written,
+            loaded_cfg: &loaded_cfg,
+            effective_chroot_base_dir: &effective_chroot_base_dir,
+            load_credential_key,
+            service_files: &service_files,
+        },
+        probe,
+    );
 
     Ok(InitReport {
         runtime_dir,
@@ -284,7 +411,287 @@ pub async fn initialize_host(
         installed_assets,
         checksums_path,
         service_files,
+        isolation_mode,
+        service_binary,
+        jailer_chroot_base_dir,
+        next_steps,
     })
+}
+
+fn ensure_runtime_subdirs(runtime_dir: &Path) -> Result<Vec<String>> {
+    let mut created_dirs = Vec::with_capacity(CANONICAL_RUNTIME_SUBDIRS.len());
+    for sub in CANONICAL_RUNTIME_SUBDIRS {
+        let dir = runtime_dir.join(sub);
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed creating runtime directory '{}'", dir.display()))?;
+        created_dirs.push((*sub).to_owned());
+    }
+    Ok(created_dirs)
+}
+
+fn write_starter_config_if_needed(
+    args: &InitArgs,
+    platform: TargetPlatform,
+    runtime_dir: &Path,
+    runtime_toml_path: &Path,
+) -> Result<bool> {
+    if runtime_toml_path.exists() && !args.force {
+        return Ok(false);
+    }
+    if let Some(parent) = runtime_toml_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
+    }
+    let direct_service = platform == TargetPlatform::Linux
+        && args.isolation_mode != Some(ServiceIsolationMode::Jailer)
+        && args.service;
+    let starter_master_key_file = if direct_service {
+        None
+    } else {
+        args.master_key_file.as_deref()
+    };
+    let starter = render_starter_runtime_toml_with_options(
+        runtime_dir,
+        platform,
+        args.isolation_mode,
+        args.jailer_chroot_base_dir.as_deref(),
+        starter_master_key_file,
+    )?;
+    fs::write(runtime_toml_path, starter).with_context(|| {
+        format!(
+            "failed writing starter runtime.toml at '{}'",
+            runtime_toml_path.display()
+        )
+    })?;
+    Ok(true)
+}
+
+struct NextStepsContext<'a> {
+    args: &'a InitArgs,
+    platform: TargetPlatform,
+    isolation_mode: Option<ServiceIsolationMode>,
+    runtime_toml_path: &'a Path,
+    runtime_toml_written: bool,
+    loaded_cfg: &'a RuntimeConfig,
+    effective_chroot_base_dir: &'a Path,
+    load_credential_key: &'a Path,
+    service_files: &'a [PathBuf],
+}
+
+fn build_next_steps(ctx: &NextStepsContext<'_>, probe: &dyn InitHostProbe) -> Vec<String> {
+    let mut steps = Vec::new();
+    append_preservation_notes(&mut steps, ctx);
+
+    match (ctx.platform, ctx.isolation_mode) {
+        (TargetPlatform::Linux, Some(ServiceIsolationMode::Jailer)) => {
+            append_linux_jailer_steps(&mut steps, ctx, probe);
+        }
+        (TargetPlatform::Linux, Some(ServiceIsolationMode::Direct) | None) => {
+            append_linux_direct_steps(&mut steps, ctx, probe);
+        }
+        (TargetPlatform::Macos, _) => {
+            append_macos_steps(&mut steps, ctx, probe);
+        }
+    }
+
+    steps
+}
+
+fn append_preservation_notes(steps: &mut Vec<String>, ctx: &NextStepsContext<'_>) {
+    if ctx.runtime_toml_written {
+        return;
+    }
+    if ctx.args.jailer_chroot_base_dir.is_some() {
+        steps.push(format!(
+            "Existing runtime.toml at {} was preserved (pass --force to update vmm.jailer.chroot_base_dir in runtime.toml, or run `micro-agents --config {} config set vmm.jailer.chroot_base_dir {}`).",
+            ctx.runtime_toml_path.display(),
+            ctx.runtime_toml_path.display(),
+            ctx.effective_chroot_base_dir.display()
+        ));
+    }
+    let direct_service_mode = ctx.platform == TargetPlatform::Linux
+        && ctx.isolation_mode == Some(ServiceIsolationMode::Direct)
+        && ctx.args.service;
+    if !direct_service_mode && let Some(key_override) = ctx.args.master_key_file.as_deref() {
+        steps.push(format!(
+            "Existing runtime.toml at {} was preserved (pass --force to update secrets.master_key_file in runtime.toml, or run `micro-agents --config {} config set secrets.master_key_file {}`).",
+            ctx.runtime_toml_path.display(),
+            ctx.runtime_toml_path.display(),
+            key_override.display()
+        ));
+    }
+}
+
+fn append_linux_direct_steps(
+    steps: &mut Vec<String>,
+    ctx: &NextStepsContext<'_>,
+    probe: &dyn InitHostProbe,
+) {
+    if !probe.user_exists(DEFAULT_DIRECT_SERVICE_USER) {
+        steps.push(useradd_step("service user", DEFAULT_DIRECT_SERVICE_USER));
+    }
+    if ctx.args.service {
+        if !probe.file_exists(ctx.load_credential_key) {
+            let key = ctx.load_credential_key;
+            let cmd = linux_master_key_cmd(key, Some(("root", "root")));
+            steps.push(format!(
+                "Generate a 256-bit master key for systemd LoadCredential= at {} (0400, root:root): {cmd}",
+                key.display()
+            ));
+        }
+        if let Some(unit_path) = ctx.service_files.first() {
+            steps.push(systemd_install_step(unit_path));
+        }
+    } else if let Some(key_path) = ctx.loaded_cfg.secrets.master_key_file.as_deref() {
+        if !probe.file_exists(key_path) {
+            let cmd = linux_master_key_cmd(key_path, None);
+            steps.push(format!(
+                "Generate a 256-bit master key at {} (0400): {cmd}",
+                key_path.display()
+            ));
+        }
+    } else {
+        steps.push(format!(
+            "Create a 256-bit master key (e.g. `openssl rand -hex 32 > {DEFAULT_MASTER_KEY_FILE} && chmod 0400 {DEFAULT_MASTER_KEY_FILE}`) and set `secrets.master_key_file` via `micro-agents --config {} config set secrets.master_key_file {DEFAULT_MASTER_KEY_FILE}` (or set `MICRO_AGENTS_MASTER_KEY`).",
+            ctx.runtime_toml_path.display()
+        ));
+    }
+}
+
+fn append_linux_jailer_steps(
+    steps: &mut Vec<String>,
+    ctx: &NextStepsContext<'_>,
+    probe: &dyn InitHostProbe,
+) {
+    let daemon_user = &ctx.loaded_cfg.vmm.jailer.daemon_user;
+    let daemon_group = &ctx.loaded_cfg.vmm.jailer.daemon_group;
+    if !probe.user_exists(daemon_user) {
+        steps.push(useradd_step("jailer daemon_user", daemon_user));
+    }
+    if !probe.dir_exists(ctx.effective_chroot_base_dir) {
+        let chroot = ctx.effective_chroot_base_dir.display();
+        steps.push(format!(
+            "Create the jailer chroot base directory: sudo mkdir -p {chroot} && sudo chmod 0755 {chroot}"
+        ));
+    }
+    if let Some(key_path) = ctx.loaded_cfg.secrets.master_key_file.as_deref() {
+        if is_under_protected_home(key_path) {
+            steps.push(format!(
+                "Avoid placing secrets.master_key_file ({}) under /home or /root because systemd sets ProtectHome=yes; move it to a path such as {DEFAULT_MASTER_KEY_FILE}.",
+                key_path.display()
+            ));
+        }
+        if !probe.file_exists(key_path) {
+            let cmd = linux_master_key_cmd(key_path, Some((daemon_user, daemon_group)));
+            steps.push(format!(
+                "Generate a 256-bit master key at {} (0400 owned by {daemon_user}:{daemon_group}; do not place under /home or /root because systemd sets ProtectHome=yes): {cmd}",
+                key_path.display()
+            ));
+        }
+    } else {
+        let cmd = linux_master_key_cmd(
+            Path::new(DEFAULT_MASTER_KEY_FILE),
+            Some((daemon_user, daemon_group)),
+        );
+        steps.push(format!(
+            "Generate a 256-bit master key (do not place under /home or /root because systemd sets ProtectHome=yes) and configure secrets.master_key_file: {cmd} && micro-agents --config {} config set secrets.master_key_file {DEFAULT_MASTER_KEY_FILE}",
+            ctx.runtime_toml_path.display()
+        ));
+    }
+    if ctx.args.service
+        && let Some(unit_path) = ctx.service_files.first()
+    {
+        steps.push(systemd_install_step(unit_path));
+    }
+}
+
+fn append_macos_steps(
+    steps: &mut Vec<String>,
+    ctx: &NextStepsContext<'_>,
+    probe: &dyn InitHostProbe,
+) {
+    if let Some(key_path) = ctx.loaded_cfg.secrets.master_key_file.as_deref() {
+        if !probe.file_exists(key_path) {
+            let parent = parent_dir_or_root(key_path);
+            steps.push(format!(
+                "Generate a 256-bit master key at {} (mode 0400): mkdir -p {} && openssl rand -hex 32 > {} && chmod 0400 {}",
+                key_path.display(),
+                parent.display(),
+                key_path.display(),
+                key_path.display()
+            ));
+        }
+    } else {
+        steps.push(format!(
+            "Configure a 256-bit master key before starting the daemon (set `secrets.master_key_file` via `micro-agents --config {} config set secrets.master_key_file <path>`, or export `MICRO_AGENTS_MASTER_KEY`).",
+            ctx.runtime_toml_path.display()
+        ));
+    }
+    if ctx.args.service
+        && let Some(plist_path) = ctx.service_files.first()
+    {
+        steps.push(format!(
+            "Install and load the launchd agent: mkdir -p ~/Library/LaunchAgents && cp {} ~/Library/LaunchAgents/{LAUNCHD_PLIST_FILENAME} && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{LAUNCHD_PLIST_FILENAME}",
+            plist_path.display()
+        ));
+    }
+}
+
+fn useradd_step(label: &str, user: &str) -> String {
+    format!(
+        "Create the unprivileged {label} '{user}': sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm {user}"
+    )
+}
+
+fn systemd_install_step(unit_path: &Path) -> String {
+    format!(
+        "Install and start the systemd service: sudo cp {} /etc/systemd/system/{SYSTEMD_UNIT_FILENAME} && sudo systemctl daemon-reload && sudo systemctl enable --now {SYSTEMD_UNIT_FILENAME}",
+        unit_path.display()
+    )
+}
+
+fn linux_master_key_cmd(key_path: &Path, owner: Option<(&str, &str)>) -> String {
+    let parent = parent_dir_or_root(key_path);
+    let key = key_path.display();
+    match owner {
+        Some((user, group)) => format!(
+            "sudo mkdir -p {} && openssl rand -hex 32 | sudo tee {key} >/dev/null && sudo chown {user}:{group} {key} && sudo chmod 0400 {key}",
+            parent.display()
+        ),
+        None => format!(
+            "sudo mkdir -p {} && openssl rand -hex 32 | sudo tee {key} >/dev/null && sudo chmod 0400 {key}",
+            parent.display()
+        ),
+    }
+}
+
+fn parent_dir_or_root(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"))
+}
+
+fn is_under_protected_home(path: &Path) -> bool {
+    path.starts_with("/home") || path.starts_with("/root")
+}
+
+fn resolve_effective_isolation(
+    platform: TargetPlatform,
+    cli_override: Option<ServiceIsolationMode>,
+    loaded_cfg: &RuntimeConfig,
+) -> Option<ServiceIsolationMode> {
+    match platform {
+        TargetPlatform::Linux => Some(cli_override.unwrap_or_else(|| {
+            if loaded_cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+                ServiceIsolationMode::Jailer
+            } else {
+                ServiceIsolationMode::Direct
+            }
+        })),
+        TargetPlatform::Macos => None,
+    }
 }
 
 /// Resolves the absolute `<runtime_dir>` that `init` provisions.
@@ -319,44 +726,45 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("failed resolving absolute path for '{}'", path.display()))
 }
 
-fn write_service_file(
-    args: &InitArgs,
+struct ServiceFileSpec<'a> {
     platform: TargetPlatform,
-    runtime_dir: &Path,
-    runtime_toml_path: &Path,
-    env_vars: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
-    let loaded_cfg = read_runtime_config_for_service(runtime_toml_path, env_vars);
-    let drain_secs = loaded_cfg.vmm.shutdown_drain_timeout.as_secs();
-    let effective_isolation = args.isolation_mode.unwrap_or_else(|| {
-        if loaded_cfg.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
-            ServiceIsolationMode::Jailer
-        } else {
-            ServiceIsolationMode::Direct
-        }
-    });
+    isolation_mode: Option<ServiceIsolationMode>,
+    binary_path: &'a Path,
+    chroot_base_dir: &'a Path,
+    master_key_file: &'a Path,
+    runtime_dir: &'a Path,
+    runtime_toml_path: &'a Path,
+    loaded_cfg: &'a RuntimeConfig,
+}
+
+fn write_service_file(args: &InitArgs, spec: &ServiceFileSpec<'_>) -> Result<PathBuf> {
+    let drain_secs = spec.loaded_cfg.vmm.shutdown_drain_timeout.as_secs();
+    let effective_isolation = spec.isolation_mode.unwrap_or(ServiceIsolationMode::Direct);
     let out_dir = args
         .output_service_dir
         .clone()
-        .unwrap_or_else(|| runtime_dir.join("service"));
+        .unwrap_or_else(|| spec.runtime_dir.join("service"));
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("failed creating service output dir '{}'", out_dir.display()))?;
-    let binary_path = Path::new(DEFAULT_SERVICE_BINARY);
-    let (filename, content) = match platform {
+    let (filename, content) = match spec.platform {
         TargetPlatform::Linux => (
             SYSTEMD_UNIT_FILENAME,
             match effective_isolation {
-                ServiceIsolationMode::Direct => {
-                    render_systemd_unit(binary_path, runtime_toml_path, runtime_dir, drain_secs)
-                }
+                ServiceIsolationMode::Direct => render_systemd_unit_with_master_key(
+                    spec.binary_path,
+                    spec.runtime_toml_path,
+                    spec.runtime_dir,
+                    drain_secs,
+                    spec.master_key_file,
+                ),
                 ServiceIsolationMode::Jailer => {
-                    let cg_parent = resolve_jailer_cgroup_parent(&loaded_cfg);
+                    let cg_parent = resolve_jailer_cgroup_parent(spec.loaded_cfg);
                     render_systemd_unit_for_jailer(
-                        binary_path,
-                        runtime_toml_path,
-                        runtime_dir,
+                        spec.binary_path,
+                        spec.runtime_toml_path,
+                        spec.runtime_dir,
                         drain_secs,
-                        &loaded_cfg.vmm.jailer.chroot_base_dir,
+                        spec.chroot_base_dir,
                         &cg_parent,
                     )
                 }
@@ -364,7 +772,12 @@ fn write_service_file(
         ),
         TargetPlatform::Macos => (
             LAUNCHD_PLIST_FILENAME,
-            render_launchd_plist(binary_path, runtime_toml_path, runtime_dir, drain_secs),
+            render_launchd_plist(
+                spec.binary_path,
+                spec.runtime_toml_path,
+                spec.runtime_dir,
+                drain_secs,
+            ),
         ),
     };
     let service_path = out_dir.join(filename);
@@ -662,13 +1075,15 @@ pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> Result<()> {
 ///
 /// Returns an error if TOML serialization fails.
 pub fn render_starter_runtime_toml(runtime_dir: &Path, platform: TargetPlatform) -> Result<String> {
-    render_starter_runtime_toml_with_isolation(runtime_dir, platform, None)
+    render_starter_runtime_toml_with_options(runtime_dir, platform, None, None, None)
 }
 
-fn render_starter_runtime_toml_with_isolation(
+fn render_starter_runtime_toml_with_options(
     runtime_dir: &Path,
     platform: TargetPlatform,
     isolation_mode: Option<ServiceIsolationMode>,
+    jailer_chroot_base_dir: Option<&Path>,
+    master_key_file: Option<&Path>,
 ) -> Result<String> {
     let mut cfg = RuntimeConfig {
         runtime_dir: runtime_dir.to_path_buf(),
@@ -680,6 +1095,12 @@ fn render_starter_runtime_toml_with_isolation(
     };
     if platform == TargetPlatform::Linux && isolation_mode == Some(ServiceIsolationMode::Jailer) {
         "jailer".clone_into(&mut cfg.vmm.isolation_mode);
+    }
+    if let Some(chroot_dir) = jailer_chroot_base_dir {
+        cfg.vmm.jailer.chroot_base_dir = chroot_dir.to_path_buf();
+    }
+    if let Some(key_file) = master_key_file {
+        cfg.secrets.master_key_file = Some(key_file.to_path_buf());
     }
     let rendered =
         toml::to_string_pretty(&cfg).context("failed serializing starter runtime.toml")?;
@@ -698,12 +1119,31 @@ pub fn render_systemd_unit(
     runtime_dir: &Path,
     shutdown_drain_timeout_secs: u64,
 ) -> String {
+    render_systemd_unit_with_master_key(
+        binary_path,
+        config_path,
+        runtime_dir,
+        shutdown_drain_timeout_secs,
+        Path::new(DEFAULT_MASTER_KEY_FILE),
+    )
+}
+
+/// Renders a hardened Linux `systemd` service unit with a custom `LoadCredential=master.key` path.
+#[must_use]
+pub fn render_systemd_unit_with_master_key(
+    binary_path: &Path,
+    config_path: &Path,
+    runtime_dir: &Path,
+    shutdown_drain_timeout_secs: u64,
+    master_key_file: &Path,
+) -> String {
     let timeout_stop_secs = shutdown_drain_timeout_secs
         .saturating_add(SERVICE_STOP_HEADROOM_SECS)
         .max(MIN_SERVICE_STOP_SECS);
     let bin = binary_path.display();
     let cfg = config_path.display();
     let rt = runtime_dir.display();
+    let key = master_key_file.display();
 
     format!(
         "# Install to /etc/systemd/system/{SYSTEMD_UNIT_FILENAME}\n\
@@ -720,7 +1160,7 @@ pub fn render_systemd_unit(
          SupplementaryGroups=kvm\n\
          Delegate=yes\n\
          DelegateSubgroup=daemon\n\
-         LoadCredential=master.key:/etc/micro-agents/master.key\n\
+         LoadCredential=master.key:{key}\n\
          ProtectSystem=strict\n\
          ProtectHome=yes\n\
          PrivateTmp=yes\n\
@@ -869,21 +1309,9 @@ fn xml_escape(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Executes the `micro-agents init` CLI subcommand and formats human or JSON output.
-///
-/// # Errors
-///
-/// Propagates initialization, asset verification, or formatting errors.
-pub async fn execute(
-    args: &InitArgs,
-    config_path: Option<&Path>,
-    runtime_dir_override: Option<&Path>,
-    json_output: bool,
-) -> Result<String> {
-    let report = initialize_host(args, config_path, runtime_dir_override).await?;
-    if json_output {
-        return Ok(serde_json::to_string_pretty(&report)?);
-    }
+/// Formats an [`InitReport`] as human-readable text including remaining host setup steps.
+#[must_use]
+pub fn format_init_report(report: &InitReport) -> String {
     let mut lines = vec![format!(
         "Initialized micro-agents runtime at {} ({} directories)",
         report.runtime_dir.display(),
@@ -910,5 +1338,30 @@ pub async fn execute(
     for svc in &report.service_files {
         lines.push(format!("Generated service template: {}", svc.display()));
     }
-    Ok(lines.join("\n"))
+    if !report.next_steps.is_empty() {
+        lines.push(String::new());
+        lines.push("Next steps:".to_owned());
+        for (idx, step) in report.next_steps.iter().enumerate() {
+            lines.push(format!("  {}. {step}", idx + 1));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Executes the `micro-agents init` CLI subcommand and formats human or JSON output.
+///
+/// # Errors
+///
+/// Propagates initialization, asset verification, or formatting errors.
+pub async fn execute(
+    args: &InitArgs,
+    config_path: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
+    json_output: bool,
+) -> Result<String> {
+    let report = initialize_host(args, config_path, runtime_dir_override).await?;
+    if json_output {
+        return Ok(serde_json::to_string_pretty(&report)?);
+    }
+    Ok(format_init_report(&report))
 }
