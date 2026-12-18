@@ -1806,6 +1806,12 @@ async fn init_service_binary_xml_escapes_macos_plist_and_omits_when_no_service()
     assert_eq!(report_nosvc.service_files, Vec::<PathBuf>::new());
 }
 
+fn parse_runtime_config(path: &Path) -> RuntimeConfig {
+    let raw = fs::read_to_string(path).unwrap();
+    load_runtime_config(Some(&raw), &BTreeMap::new(), &ConfigOverrides::default())
+        .expect("generated runtime.toml must parse")
+}
+
 #[tokio::test]
 async fn init_jailer_chroot_base_dir_writes_new_and_forced_config_and_unit() {
     let tmp = TempDir::new().unwrap();
@@ -1836,13 +1842,7 @@ async fn init_jailer_chroot_base_dir_writes_new_and_forced_config_and_unit() {
         Some(Path::new("/var/lib/ma-jailer"))
     );
 
-    let cfg1_raw = fs::read_to_string(&report1.runtime_toml_path).unwrap();
-    let cfg1 = load_runtime_config(
-        Some(&cfg1_raw),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .expect("generated runtime.toml must parse");
+    let cfg1 = parse_runtime_config(&report1.runtime_toml_path);
     assert_eq!(
         cfg1.vmm.jailer.chroot_base_dir,
         PathBuf::from("/var/lib/ma-jailer")
@@ -1874,13 +1874,7 @@ async fn init_jailer_chroot_base_dir_writes_new_and_forced_config_and_unit() {
     .expect("init --force should overwrite runtime.toml");
     let report3: InitReport = serde_json::from_str(&out3).unwrap();
     assert!(report3.runtime_toml_written);
-    let cfg3_raw = fs::read_to_string(&report1.runtime_toml_path).unwrap();
-    let cfg3 = load_runtime_config(
-        Some(&cfg3_raw),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .expect("forced runtime.toml must parse");
+    let cfg3 = parse_runtime_config(&report1.runtime_toml_path);
     assert_eq!(
         cfg3.vmm.jailer.chroot_base_dir,
         PathBuf::from("/var/lib/forced-jailer")
@@ -1965,12 +1959,7 @@ async fn init_master_key_file_sets_load_credential_in_direct_service_and_config_
     .await
     .expect("direct --service --master-key-file should succeed");
     let rep_direct_svc: InitReport = serde_json::from_str(&out_direct_svc).unwrap();
-    let cfg_direct_svc = load_runtime_config(
-        Some(&fs::read_to_string(&rep_direct_svc.runtime_toml_path).unwrap()),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .unwrap();
+    let cfg_direct_svc = parse_runtime_config(&rep_direct_svc.runtime_toml_path);
     assert_eq!(cfg_direct_svc.secrets.master_key_file, None);
     let unit_direct = fs::read_to_string(svc_direct.join("micro-agents.service")).unwrap();
     assert!(
@@ -1994,12 +1983,7 @@ async fn init_master_key_file_sets_load_credential_in_direct_service_and_config_
     .await
     .expect("direct without --service --master-key-file should succeed");
     let rep_direct_nosvc: InitReport = serde_json::from_str(&out_direct_nosvc).unwrap();
-    let cfg_direct_nosvc = load_runtime_config(
-        Some(&fs::read_to_string(&rep_direct_nosvc.runtime_toml_path).unwrap()),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .unwrap();
+    let cfg_direct_nosvc = parse_runtime_config(&rep_direct_nosvc.runtime_toml_path);
     assert_eq!(
         cfg_direct_nosvc.secrets.master_key_file,
         Some(PathBuf::from("/etc/ma/nosvc.key"))
@@ -2032,12 +2016,7 @@ async fn init_master_key_file_writes_config_for_jailer_and_macos_and_preserves_e
     .await
     .expect("jailer --service --master-key-file should succeed");
     let rep_jailer: InitReport = serde_json::from_str(&out_jailer).unwrap();
-    let cfg_jailer = load_runtime_config(
-        Some(&fs::read_to_string(&rep_jailer.runtime_toml_path).unwrap()),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .unwrap();
+    let cfg_jailer = parse_runtime_config(&rep_jailer.runtime_toml_path);
     assert_eq!(
         cfg_jailer.secrets.master_key_file,
         Some(PathBuf::from("/etc/ma/jailer.key"))
@@ -2062,12 +2041,7 @@ async fn init_master_key_file_writes_config_for_jailer_and_macos_and_preserves_e
     .await
     .expect("macos --master-key-file should succeed");
     let rep_macos: InitReport = serde_json::from_str(&out_macos).unwrap();
-    let cfg_macos = load_runtime_config(
-        Some(&fs::read_to_string(&rep_macos.runtime_toml_path).unwrap()),
-        &BTreeMap::new(),
-        &ConfigOverrides::default(),
-    )
-    .unwrap();
+    let cfg_macos = parse_runtime_config(&rep_macos.runtime_toml_path);
     assert_eq!(
         cfg_macos.secrets.master_key_file,
         Some(PathBuf::from("/Users/test/.config/micro-agents/master.key"))

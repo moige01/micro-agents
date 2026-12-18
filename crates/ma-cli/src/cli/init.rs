@@ -364,10 +364,12 @@ pub async fn initialize_host_with_probe(
             .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_BINARY))
     });
 
-    let load_credential_key = args
-        .master_key_file
-        .as_deref()
-        .unwrap_or_else(|| Path::new(DEFAULT_MASTER_KEY_FILE));
+    let direct_credential_key =
+        uses_load_credential(platform, isolation_mode, args.service).then(|| {
+            args.master_key_file
+                .as_deref()
+                .unwrap_or_else(|| Path::new(DEFAULT_MASTER_KEY_FILE))
+        });
 
     let service_files = if let Some(binary_path) = service_binary.as_deref() {
         vec![write_service_file(
@@ -377,7 +379,8 @@ pub async fn initialize_host_with_probe(
                 isolation_mode,
                 binary_path,
                 chroot_base_dir: &effective_chroot_base_dir,
-                master_key_file: load_credential_key,
+                master_key_file: direct_credential_key
+                    .unwrap_or_else(|| Path::new(DEFAULT_MASTER_KEY_FILE)),
                 runtime_dir: &runtime_dir,
                 runtime_toml_path: &runtime_toml_path,
                 loaded_cfg: &loaded_cfg,
@@ -396,7 +399,7 @@ pub async fn initialize_host_with_probe(
             runtime_toml_written,
             loaded_cfg: &loaded_cfg,
             effective_chroot_base_dir: &effective_chroot_base_dir,
-            load_credential_key,
+            direct_credential_key,
             service_files: &service_files,
         },
         probe,
@@ -444,10 +447,12 @@ fn write_starter_config_if_needed(
         fs::create_dir_all(parent)
             .with_context(|| format!("failed creating parent directory '{}'", parent.display()))?;
     }
-    let direct_service = platform == TargetPlatform::Linux
-        && args.isolation_mode != Some(ServiceIsolationMode::Jailer)
-        && args.service;
-    let starter_master_key_file = if direct_service {
+    let starter_isolation = match platform {
+        TargetPlatform::Linux => Some(args.isolation_mode.unwrap_or(ServiceIsolationMode::Direct)),
+        TargetPlatform::Macos => None,
+    };
+    let starter_master_key_file = if uses_load_credential(platform, starter_isolation, args.service)
+    {
         None
     } else {
         args.master_key_file.as_deref()
@@ -476,8 +481,18 @@ struct NextStepsContext<'a> {
     runtime_toml_written: bool,
     loaded_cfg: &'a RuntimeConfig,
     effective_chroot_base_dir: &'a Path,
-    load_credential_key: &'a Path,
+    direct_credential_key: Option<&'a Path>,
     service_files: &'a [PathBuf],
+}
+
+const fn uses_load_credential(
+    platform: TargetPlatform,
+    isolation_mode: Option<ServiceIsolationMode>,
+    service: bool,
+) -> bool {
+    matches!(platform, TargetPlatform::Linux)
+        && matches!(isolation_mode, Some(ServiceIsolationMode::Direct))
+        && service
 }
 
 fn build_next_steps(ctx: &NextStepsContext<'_>, probe: &dyn InitHostProbe) -> Vec<String> {
@@ -511,10 +526,9 @@ fn append_preservation_notes(steps: &mut Vec<String>, ctx: &NextStepsContext<'_>
             ctx.effective_chroot_base_dir.display()
         ));
     }
-    let direct_service_mode = ctx.platform == TargetPlatform::Linux
-        && ctx.isolation_mode == Some(ServiceIsolationMode::Direct)
-        && ctx.args.service;
-    if !direct_service_mode && let Some(key_override) = ctx.args.master_key_file.as_deref() {
+    if !uses_load_credential(ctx.platform, ctx.isolation_mode, ctx.args.service)
+        && let Some(key_override) = ctx.args.master_key_file.as_deref()
+    {
         steps.push(format!(
             "Existing runtime.toml at {} was preserved (pass --force to update secrets.master_key_file in runtime.toml, or run `micro-agents --config {} config set secrets.master_key_file {}`).",
             ctx.runtime_toml_path.display(),
@@ -532,9 +546,8 @@ fn append_linux_direct_steps(
     if !probe.user_exists(DEFAULT_DIRECT_SERVICE_USER) {
         steps.push(useradd_step("service user", DEFAULT_DIRECT_SERVICE_USER));
     }
-    if ctx.args.service {
-        if !probe.file_exists(ctx.load_credential_key) {
-            let key = ctx.load_credential_key;
+    if let Some(key) = ctx.direct_credential_key {
+        if !probe.file_exists(key) {
             let cmd = linux_master_key_cmd(key, Some(("root", "root")));
             steps.push(format!(
                 "Generate a 256-bit master key for systemd LoadCredential= at {} (0400, root:root): {cmd}",
@@ -577,16 +590,15 @@ fn append_linux_jailer_steps(
         ));
     }
     if let Some(key_path) = ctx.loaded_cfg.secrets.master_key_file.as_deref() {
-        if is_under_protected_home(key_path) {
-            steps.push(format!(
-                "Avoid placing secrets.master_key_file ({}) under /home or /root because systemd sets ProtectHome=yes; move it to a path such as {DEFAULT_MASTER_KEY_FILE}.",
-                key_path.display()
-            ));
-        }
         if !probe.file_exists(key_path) {
             let cmd = linux_master_key_cmd(key_path, Some((daemon_user, daemon_group)));
             steps.push(format!(
                 "Generate a 256-bit master key at {} (0400 owned by {daemon_user}:{daemon_group}; do not place under /home or /root because systemd sets ProtectHome=yes): {cmd}",
+                key_path.display()
+            ));
+        } else if is_under_protected_home(key_path) {
+            steps.push(format!(
+                "Avoid placing secrets.master_key_file ({}) under /home or /root because systemd sets ProtectHome=yes; move it to a path such as {DEFAULT_MASTER_KEY_FILE}.",
                 key_path.display()
             ));
         }
