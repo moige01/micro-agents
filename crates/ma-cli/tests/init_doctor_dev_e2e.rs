@@ -18,7 +18,8 @@ use ma_cli::cli::dev::{
     validate_dev_manifests_dir,
 };
 use ma_cli::cli::doctor::{
-    CheckStatus, DoctorEnvironment, DoctorReport, KvmProbeResult, format_doctor_report, run_doctor,
+    CheckStatus, DoctorEnvironment, DoctorReport, FileReadResult, KvmProbeResult,
+    MetadataProbeResult, PathMetadata, format_doctor_report, run_doctor,
 };
 use ma_cli::cli::init::{
     ASSET_CHECKSUMS_FILENAME, AssetChecksumsFile, AssetManifest, AssetSpec,
@@ -393,29 +394,105 @@ struct FakeDoctorEnv {
     platform: TargetPlatform,
     is_wsl: bool,
     kvm: KvmProbeResult,
-    binaries: BTreeSet<String>,
+    binaries: BTreeMap<String, PathBuf>,
+    mke2fs_override: Option<PathBuf>,
+    e2fsck_override: Option<PathBuf>,
+    env_vars: BTreeMap<String, String>,
     cgroup_root: Option<PathBuf>,
     users: BTreeMap<String, u32>,
     groups: BTreeMap<String, u32>,
     executables: BTreeSet<PathBuf>,
     dirs: BTreeSet<PathBuf>,
+    service_unit_path_override: Option<PathBuf>,
+    service_unit: Option<FileReadResult>,
+    metadata: BTreeMap<PathBuf, MetadataProbeResult>,
 }
 
 impl FakeDoctorEnv {
+    fn dir_meta(uid: u32, gid: u32, mode: u32) -> MetadataProbeResult {
+        MetadataProbeResult::Found(PathMetadata {
+            is_dir: true,
+            is_file: false,
+            uid,
+            gid,
+            mode,
+        })
+    }
+
+    fn file_meta(uid: u32, gid: u32, mode: u32) -> MetadataProbeResult {
+        MetadataProbeResult::Found(PathMetadata {
+            is_dir: false,
+            is_file: true,
+            uid,
+            gid,
+            mode,
+        })
+    }
+
     fn healthy_linux() -> Self {
+        let binaries = ["git", "git-lfs", "mke2fs"]
+            .into_iter()
+            .map(|name| (name.to_owned(), PathBuf::from(format!("/usr/bin/{name}"))))
+            .collect();
+        let chroot = PathBuf::from("/srv/jailer");
         Self {
             platform: TargetPlatform::Linux,
             is_wsl: false,
             kvm: KvmProbeResult::Available,
-            binaries: ["git", "git-lfs", "mke2fs"]
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect(),
+            binaries,
+            mke2fs_override: None,
+            e2fsck_override: None,
+            env_vars: BTreeMap::new(),
             cgroup_root: Some(PathBuf::from("/sys/fs/cgroup/micro-agents.service")),
             users: BTreeMap::from([("micro-agents".to_owned(), 999)]),
             groups: BTreeMap::from([("micro-agents".to_owned(), 999)]),
             executables: BTreeSet::new(),
-            dirs: BTreeSet::from([PathBuf::from("/srv/jailer")]),
+            dirs: BTreeSet::from([chroot.clone()]),
+            service_unit_path_override: None,
+            service_unit: None,
+            metadata: BTreeMap::from([(chroot, Self::dir_meta(0, 0, 0o755))]),
+        }
+    }
+
+    fn empty_wsl() -> Self {
+        Self {
+            platform: TargetPlatform::Linux,
+            is_wsl: true,
+            kvm: KvmProbeResult::NotFound("No such file or directory".to_owned()),
+            binaries: BTreeMap::new(),
+            mke2fs_override: None,
+            e2fsck_override: None,
+            env_vars: BTreeMap::new(),
+            cgroup_root: None,
+            users: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            executables: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+            service_unit_path_override: None,
+            service_unit: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn healthy_macos() -> Self {
+        Self {
+            platform: TargetPlatform::Macos,
+            is_wsl: false,
+            kvm: KvmProbeResult::NotApplicable("macOS uses vz".to_owned()),
+            binaries: BTreeMap::from([("git".to_owned(), PathBuf::from("/usr/bin/git"))]),
+            mke2fs_override: None,
+            e2fsck_override: None,
+            env_vars: BTreeMap::new(),
+            cgroup_root: None,
+            users: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            executables: BTreeSet::new(),
+            dirs: BTreeSet::new(),
+            service_unit_path_override: Some(PathBuf::from(
+                "/Users/dev/Library/LaunchAgents/io.micro-agents.daemon.plist",
+            )),
+            service_unit: None,
+            metadata: BTreeMap::new(),
         }
     }
 }
@@ -434,9 +511,23 @@ impl DoctorEnvironment for FakeDoctorEnv {
     }
 
     fn find_binary(&self, name: &str) -> Option<PathBuf> {
-        self.binaries
-            .contains(name)
-            .then(|| PathBuf::from(format!("/usr/bin/{name}")))
+        self.binaries.get(name).cloned()
+    }
+
+    fn find_mke2fs(&self) -> Option<PathBuf> {
+        self.mke2fs_override
+            .clone()
+            .or_else(|| self.find_binary("mke2fs"))
+    }
+
+    fn find_e2fsck(&self) -> Option<PathBuf> {
+        self.e2fsck_override
+            .clone()
+            .or_else(|| self.find_binary("e2fsck"))
+    }
+
+    fn config_env_vars(&self) -> BTreeMap<String, String> {
+        self.env_vars.clone()
     }
 
     fn delegated_cgroup_root(&self) -> Option<PathBuf> {
@@ -457,6 +548,32 @@ impl DoctorEnvironment for FakeDoctorEnv {
 
     fn dir_exists(&self, path: &Path) -> bool {
         self.dirs.contains(path)
+    }
+
+    fn service_unit_path(&self) -> Option<PathBuf> {
+        self.service_unit_path_override
+            .clone()
+            .or_else(|| match self.platform {
+                TargetPlatform::Linux => {
+                    Some(PathBuf::from("/etc/systemd/system/micro-agents.service"))
+                }
+                TargetPlatform::Macos => Some(PathBuf::from(
+                    "/Users/dev/Library/LaunchAgents/io.micro-agents.daemon.plist",
+                )),
+            })
+    }
+
+    fn read_service_unit(&self, path: &Path) -> FileReadResult {
+        self.service_unit
+            .clone()
+            .unwrap_or_else(|| FileReadResult::NotFound(path.to_path_buf()))
+    }
+
+    fn stat_path(&self, path: &Path) -> MetadataProbeResult {
+        self.metadata
+            .get(path)
+            .cloned()
+            .unwrap_or(MetadataProbeResult::NotFound)
     }
 }
 
@@ -523,17 +640,7 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
     assert_eq!(decoded, report);
 
     // 2. WSL 2 missing /dev/kvm + DrvFs runtime_dir + missing git/mke2fs/git-lfs.
-    let wsl_broken_env = FakeDoctorEnv {
-        platform: TargetPlatform::Linux,
-        is_wsl: true,
-        kvm: KvmProbeResult::NotFound("No such file or directory".to_owned()),
-        binaries: BTreeSet::new(),
-        cgroup_root: None,
-        users: BTreeMap::new(),
-        groups: BTreeMap::new(),
-        executables: BTreeSet::new(),
-        dirs: BTreeSet::new(),
-    };
+    let wsl_broken_env = FakeDoctorEnv::empty_wsl();
     let drvfs_path = PathBuf::from("/mnt/c/micro-agents");
     let broken_report = run_doctor(&wsl_broken_env, Some(&cfg_path), Some(&drvfs_path), None);
     assert!(!broken_report.healthy);
@@ -647,17 +754,7 @@ fn doctor_reports_healthy_host_and_catches_kvm_drvfs_tools_tampered_assets_and_i
     );
 
     // 7. macOS host without mke2fs still passes doctor (mke2fs is optional on macOS).
-    let macos_env = FakeDoctorEnv {
-        platform: TargetPlatform::Macos,
-        is_wsl: false,
-        kvm: KvmProbeResult::NotApplicable("macOS uses vz".to_owned()),
-        binaries: ["git"].into_iter().map(ToOwned::to_owned).collect(),
-        cgroup_root: None,
-        users: BTreeMap::new(),
-        groups: BTreeMap::new(),
-        executables: BTreeSet::new(),
-        dirs: BTreeSet::new(),
-    };
+    let macos_env = FakeDoctorEnv::healthy_macos();
     let macos_report = run_doctor(&macos_env, Some(&cfg_path), None, None);
     assert!(
         macos_report.healthy,
@@ -768,6 +865,8 @@ fn doctor_validates_jailer_binary_daemon_user_uid_range_and_chroot_dir() {
 
     let mut env = FakeDoctorEnv::healthy_linux();
     env.executables.insert(jailer_bin.clone());
+    env.metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
     let ok_report = run_doctor(&env, Some(&cfg_path), None, None);
     assert!(ok_report.healthy, "{ok_report:?}");
     assert_eq!(
@@ -2322,4 +2421,927 @@ async fn init_direct_without_service_emits_cgroup_guidance_when_undelegated() {
         !joined_delegated.contains("systemd-run --user --scope"),
         "cgroup guidance should be omitted when delegated root exists:\n{joined_delegated}"
     );
+}
+
+fn write_doctor_config(dir: &Path, body: &str) -> PathBuf {
+    let cfg_path = dir.join("runtime.toml");
+    fs::write(&cfg_path, body).unwrap();
+    cfg_path
+}
+
+fn linux_systemd_path() -> PathBuf {
+    PathBuf::from("/etc/systemd/system/micro-agents.service")
+}
+
+fn macos_launchd_path() -> PathBuf {
+    PathBuf::from("/Users/dev/Library/LaunchAgents/io.micro-agents.daemon.plist")
+}
+
+#[test]
+fn doctor_service_unit_passes_when_no_service_file_installed_on_linux_and_macos() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+
+    let linux_env = FakeDoctorEnv::healthy_linux();
+    let linux_rep = run_doctor(&linux_env, Some(&cfg), None, None);
+    assert_eq!(
+        linux_rep.check("service.unit").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(linux_rep.healthy, "{linux_rep:?}");
+
+    let macos_env = FakeDoctorEnv::healthy_macos();
+    let macos_rep = run_doctor(&macos_env, Some(&cfg), None, None);
+    assert_eq!(
+        macos_rep.check("service.unit").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(macos_rep.healthy, "{macos_rep:?}");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end matrix verifying systemd direct/jailer alignment, drift, ReadWritePaths, and PermissionDenied"
+)]
+fn doctor_service_unit_detects_systemd_direct_and_jailer_alignment_and_drift() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let direct_cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+
+    // Aligned direct systemd unit -> Pass
+    let mut direct_env = FakeDoctorEnv::healthy_linux();
+    direct_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nGroup=micro-agents\nLoadCredential=master.key:/etc/micro-agents/master.key\nProtectHome=yes\nReadWritePaths={}\nExecStart=/usr/local/bin/micro-agents --config {} daemon\n",
+            rt.display(),
+            direct_cfg.display()
+        ),
+    });
+    direct_env
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    direct_env.metadata.insert(
+        PathBuf::from("/etc/micro-agents/master.key"),
+        FakeDoctorEnv::file_meta(0, 0, 0o400),
+    );
+    let ok_direct = run_doctor(&direct_env, Some(&direct_cfg), None, None);
+    assert_eq!(
+        ok_direct.check("service.unit").unwrap().status,
+        CheckStatus::Pass,
+        "{ok_direct:?}"
+    );
+    assert!(ok_direct.healthy, "{ok_direct:?}");
+    assert_eq!(ok_direct.exit_code, 0);
+
+    // Aligned jailer systemd unit with `-<chroot>` -> Pass
+    let jailer_dir = tmp.path().join("jailer-cfg");
+    fs::create_dir_all(&jailer_dir).unwrap();
+    let jailer_cfg = write_doctor_config(
+        &jailer_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nbackend = \"firecracker\"\nisolation_mode = \"jailer\"\n\n[secrets]\nmaster_key_file = \"/etc/micro-agents/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let mut jailer_env = FakeDoctorEnv::healthy_linux();
+    jailer_env
+        .executables
+        .insert(rt.join("assets").join("jailer"));
+    jailer_env
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    jailer_env.metadata.insert(
+        PathBuf::from("/etc/micro-agents/master.key"),
+        FakeDoctorEnv::file_meta(999, 999, 0o400),
+    );
+    jailer_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nProtectHome=yes\nReadWritePaths={} -/srv/jailer -/sys/fs/cgroup/firecracker\nCapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT\nExecStart=/usr/local/bin/micro-agents --config {} daemon\n",
+            rt.display(),
+            jailer_cfg.display()
+        ),
+    });
+    let ok_jailer = run_doctor(&jailer_env, Some(&jailer_cfg), None, None);
+    assert_eq!(
+        ok_jailer.check("service.unit").unwrap().status,
+        CheckStatus::Pass,
+        "{ok_jailer:?}"
+    );
+    assert!(ok_jailer.healthy, "{ok_jailer:?}");
+
+    // Mode mismatch (jailer runtime.toml vs direct unit) -> Fail exit 1 with remediation
+    let mut mismatch_env = jailer_env.clone_for_test();
+    mismatch_env.service_unit = direct_env.service_unit.clone();
+    let mismatch_rep = run_doctor(&mismatch_env, Some(&jailer_cfg), None, None);
+    let svc_check = mismatch_rep.check("service.unit").unwrap();
+    assert_eq!(svc_check.status, CheckStatus::Fail);
+    assert_eq!(mismatch_rep.exit_code, 1);
+    let rem = svc_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("micro-agents init --service") && rem.contains("--isolation-mode jailer"),
+        "expected mode-drift remediation: {rem}"
+    );
+
+    // Missing chroot_base_dir in ReadWritePaths= -> Fail exit 1
+    let mut missing_rw_env = jailer_env.clone_for_test();
+    missing_rw_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nProtectHome=yes\nReadWritePaths={}\nCapabilityBoundingSet=CAP_SYS_ADMIN\n",
+            rt.display()
+        ),
+    });
+    let rw_rep = run_doctor(&missing_rw_env, Some(&jailer_cfg), None, None);
+    assert_eq!(
+        rw_rep.check("service.unit").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rw_rep.exit_code, 1);
+    assert!(
+        rw_rep
+            .check("service.unit")
+            .unwrap()
+            .summary
+            .contains("/srv/jailer"),
+        "{rw_rep:?}"
+    );
+
+    // Missing runtime_dir in ReadWritePaths= -> Fail exit 1
+    let mut direct_missing_rw_env = direct_env.clone_for_test();
+    direct_missing_rw_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: "[Service]\nUser=micro-agents\nReadWritePaths=/other/path\n".to_owned(),
+    });
+    let rt_rw_rep = run_doctor(&direct_missing_rw_env, Some(&direct_cfg), None, None);
+    assert_eq!(
+        rt_rw_rep.check("service.unit").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rt_rw_rep.exit_code, 1);
+
+    // PermissionDenied reading unit -> Warn with sudo remediation (never Fail)
+    let mut perm_env = FakeDoctorEnv::healthy_linux();
+    perm_env.service_unit = Some(FileReadResult::PermissionDenied(
+        linux_systemd_path(),
+        "Permission denied".to_owned(),
+    ));
+    let perm_rep = run_doctor(&perm_env, Some(&direct_cfg), None, None);
+    let perm_check = perm_rep.check("service.unit").unwrap();
+    assert_eq!(perm_check.status, CheckStatus::Warn);
+    assert!(
+        perm_check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo micro-agents"),
+        "{perm_check:?}"
+    );
+}
+
+#[test]
+fn doctor_service_unit_detects_macos_launchd_alignment_and_drift() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+    let mut env = FakeDoctorEnv::healthy_macos();
+    env.service_unit = Some(FileReadResult::Found {
+        path: macos_launchd_path(),
+        contents: format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.micro-agents.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/micro-agents</string>
+        <string>--config</string>
+        <string>{}</string>
+        <string>daemon</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>{}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MICRO_AGENTS_MASTER_KEY</key>
+        <string>0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef</string>
+    </dict>
+</dict>
+</plist>"#,
+            cfg.display(),
+            rt.display()
+        ),
+    });
+    let ok_rep = run_doctor(&env, Some(&cfg), None, None);
+    assert_eq!(
+        ok_rep.check("service.unit").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(ok_rep.healthy, "{ok_rep:?}");
+
+    // Drifted WorkingDirectory and --config -> Fail exit 1 with launchctl remediation
+    env.service_unit = Some(FileReadResult::Found {
+        path: macos_launchd_path(),
+        contents: r#"<plist version="1.0"><dict>
+            <key>ProgramArguments</key><array>
+                <string>/usr/local/bin/micro-agents</string>
+                <string>--config</string>
+                <string>/old/runtime.toml</string>
+                <string>daemon</string>
+            </array>
+            <key>WorkingDirectory</key><string>/old</string>
+        </dict></plist>"#
+            .to_owned(),
+    });
+    let drift_rep = run_doctor(&env, Some(&cfg), None, None);
+    let svc_check = drift_rep.check("service.unit").unwrap();
+    assert_eq!(svc_check.status, CheckStatus::Fail);
+    assert_eq!(drift_rep.exit_code, 1);
+    let rem = svc_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("micro-agents init --service") && rem.contains("launchctl"),
+        "expected launchd remediation: {rem}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies chroot_base_dir missing escalation, ownership, writable modes, strict 0700, and PermissionDenied"
+)]
+fn doctor_jailer_chroot_base_dir_checks_ownership_permissions_and_service_escalation() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nbackend = \"firecracker\"\nisolation_mode = \"jailer\"\n\n[secrets]\nmaster_key_file = \"/etc/micro-agents/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let chroot = PathBuf::from("/srv/jailer");
+    let mut base_env = FakeDoctorEnv::healthy_linux();
+    base_env
+        .executables
+        .insert(rt.join("assets").join("jailer"));
+    base_env
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    base_env.metadata.insert(
+        PathBuf::from("/etc/micro-agents/master.key"),
+        FakeDoctorEnv::file_meta(999, 999, 0o400),
+    );
+
+    // 1. Missing without service -> Warn
+    let mut missing_no_svc = base_env.clone_for_test();
+    missing_no_svc.metadata.remove(&chroot);
+    let rep = run_doctor(&missing_no_svc, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("jailer.chroot_base_dir").unwrap().status,
+        CheckStatus::Warn
+    );
+    assert!(
+        rep.check("jailer.chroot_base_dir")
+            .unwrap()
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown root:root"),
+        "{rep:?}"
+    );
+
+    // 2. Missing with installed jailer service -> Fail (exit 1)
+    let mut missing_with_svc = missing_no_svc.clone_for_test();
+    missing_with_svc.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nProtectHome=yes\nReadWritePaths={} -/srv/jailer\nCapabilityBoundingSet=CAP_SYS_ADMIN\n",
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&missing_with_svc, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("jailer.chroot_base_dir").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rep.exit_code, 1);
+
+    // 3. Owned by daemon_user (uid 999) -> Fail (exit 1)
+    let mut wrong_owner = base_env.clone_for_test();
+    wrong_owner
+        .metadata
+        .insert(chroot.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o755));
+    let rep = run_doctor(&wrong_owner, Some(&cfg), None, None);
+    let chk = rep.check("jailer.chroot_base_dir").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert_eq!(rep.exit_code, 1);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown root:root")
+            && chk
+                .remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("sudo chmod 0755"),
+        "{chk:?}"
+    );
+
+    // 4. Group/world writable (0775) -> Fail (exit 1)
+    let mut too_open = base_env.clone_for_test();
+    too_open
+        .metadata
+        .insert(chroot.clone(), FakeDoctorEnv::dir_meta(0, 0, 0o775));
+    let rep = run_doctor(&too_open, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("jailer.chroot_base_dir").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rep.exit_code, 1);
+
+    // 5. Root-owned 0700 -> Pass
+    let mut strict_root = base_env.clone_for_test();
+    strict_root
+        .metadata
+        .insert(chroot.clone(), FakeDoctorEnv::dir_meta(0, 0, 0o700));
+    let rep = run_doctor(&strict_root, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("jailer.chroot_base_dir").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(rep.healthy, "{rep:?}");
+
+    // 6. PermissionDenied stat -> Warn with sudo remediation
+    let mut perm_denied = base_env.clone_for_test();
+    perm_denied.metadata.insert(
+        chroot,
+        MetadataProbeResult::PermissionDenied("Permission denied".to_owned()),
+    );
+    let rep = run_doctor(&perm_denied, Some(&cfg), None, None);
+    let chk = rep.check("jailer.chroot_base_dir").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo micro-agents"),
+        "{chk:?}"
+    );
+}
+
+#[test]
+fn doctor_runtime_dir_permissions_validates_root_and_canonical_subdirs() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let direct_cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+
+    // Non-service direct mode omits runtime_dir.permissions.
+    let no_svc_env = FakeDoctorEnv::healthy_linux();
+    let no_svc_rep = run_doctor(&no_svc_env, Some(&direct_cfg), None, None);
+    assert!(no_svc_rep.check("runtime_dir.permissions").is_none());
+
+    // Direct systemd unit checks against unit User= (alice, uid 1001).
+    let mut direct_svc_env = FakeDoctorEnv::healthy_linux();
+    direct_svc_env.users.insert("alice".to_owned(), 1001);
+    direct_svc_env.groups.insert("alice-grp".to_owned(), 1002);
+    direct_svc_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=alice\nGroup=alice-grp\nLoadCredential=master.key:/etc/micro-agents/master.key\nReadWritePaths={}\n",
+            rt.display()
+        ),
+    });
+    direct_svc_env.metadata.insert(
+        PathBuf::from("/etc/micro-agents/master.key"),
+        FakeDoctorEnv::file_meta(0, 0, 0o400),
+    );
+
+    // Missing runtime_dir -> Warn with mkdir + chown -R
+    let missing_rep = run_doctor(&direct_svc_env, Some(&direct_cfg), None, None);
+    let chk = missing_rep.check("runtime_dir.permissions").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown -R alice:alice-grp"),
+        "{chk:?}"
+    );
+
+    // Owned by alice with bad `state` subdir owned by root -> Fail (exit 1)
+    direct_svc_env
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(1001, 1002, 0o750));
+    direct_svc_env
+        .metadata
+        .insert(rt.join("state"), FakeDoctorEnv::dir_meta(0, 0, 0o750));
+    let bad_sub_rep = run_doctor(&direct_svc_env, Some(&direct_cfg), None, None);
+    let chk = bad_sub_rep.check("runtime_dir.permissions").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert_eq!(bad_sub_rep.exit_code, 1);
+    assert!(chk.summary.contains("state"), "{chk:?}");
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown -R alice:alice-grp"),
+        "{chk:?}"
+    );
+
+    // Fix `state` ownership (other subdirs missing and skipped) -> Pass
+    direct_svc_env
+        .metadata
+        .insert(rt.join("state"), FakeDoctorEnv::dir_meta(1001, 1002, 0o750));
+    let ok_rep = run_doctor(&direct_svc_env, Some(&direct_cfg), None, None);
+    assert_eq!(
+        ok_rep.check("runtime_dir.permissions").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(ok_rep.healthy, "{ok_rep:?}");
+
+    // PermissionDenied stat on runtime_dir -> Warn with sudo remediation
+    direct_svc_env.metadata.insert(
+        rt,
+        MetadataProbeResult::PermissionDenied("Permission denied".to_owned()),
+    );
+    let perm_rep = run_doctor(&direct_svc_env, Some(&direct_cfg), None, None);
+    let chk = perm_rep.check("runtime_dir.permissions").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo micro-agents"),
+        "{chk:?}"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies master key source precedence, service env isolation, placement rules, ownership matrix, and divergence warning"
+)]
+fn doctor_secrets_master_key_checks_placement_ownership_mode_and_service_env_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let key_path = PathBuf::from("/etc/micro-agents/master.key");
+    let secret_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let base_cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+
+    // 1. No source without service -> Warn
+    let no_svc_env = FakeDoctorEnv::healthy_linux();
+    let rep = run_doctor(&no_svc_env, Some(&base_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn);
+    assert!(chk.remediation.is_some());
+
+    // 2. Shell env MICRO_AGENTS_MASTER_KEY passes without service, never leaks secret value
+    let mut shell_env = FakeDoctorEnv::healthy_linux();
+    shell_env
+        .env_vars
+        .insert("MICRO_AGENTS_MASTER_KEY".to_owned(), secret_hex.to_owned());
+    let rep = run_doctor(&shell_env, Some(&base_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Pass);
+    assert!(!format!("{rep:?}").contains(secret_hex));
+
+    // 3. Service installed ignores shell env -> Fail (exit 1)
+    let mut svc_no_key = shell_env.clone_for_test();
+    svc_no_key
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    svc_no_key.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nProtectHome=yes\nReadWritePaths={}\n",
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&svc_no_key, Some(&base_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rep.exit_code, 1);
+
+    // 4. Unit Environment=MICRO_AGENTS_MASTER_KEY=... -> Pass without leaking value
+    let mut svc_inline_key = svc_no_key.clone_for_test();
+    svc_inline_key.env_vars.clear();
+    svc_inline_key.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nProtectHome=yes\nReadWritePaths={}\nEnvironment=MICRO_AGENTS_MASTER_KEY={secret_hex}\n",
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&svc_inline_key, Some(&base_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Pass
+    );
+    assert!(!format!("{rep:?}").contains(secret_hex));
+
+    // 5. Key inside chroot_base_dir -> unconditional Fail (exit 1)
+    let inside_chroot_dir = tmp.path().join("inside-chroot");
+    fs::create_dir_all(&inside_chroot_dir).unwrap();
+    let inside_chroot_cfg = write_doctor_config(
+        &inside_chroot_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[secrets]\nmaster_key_file = \"/srv/jailer/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let mut inside_env = FakeDoctorEnv::healthy_linux();
+    inside_env.metadata.insert(
+        PathBuf::from("/srv/jailer/master.key"),
+        FakeDoctorEnv::file_meta(0, 0, 0o400),
+    );
+    let rep = run_doctor(&inside_env, Some(&inside_chroot_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert_eq!(rep.exit_code, 1);
+    assert!(chk.summary.contains("/srv/jailer"), "{chk:?}");
+
+    // 6. Key under /home with ProtectHome=yes -> Fail; ProtectHome=read-only -> allowed
+    let home_dir = tmp.path().join("home-key");
+    fs::create_dir_all(&home_dir).unwrap();
+    let home_cfg = write_doctor_config(
+        &home_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[secrets]\nmaster_key_file = \"/home/alice/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let mut home_svc = FakeDoctorEnv::healthy_linux();
+    home_svc
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    home_svc.metadata.insert(
+        PathBuf::from("/home/alice/master.key"),
+        FakeDoctorEnv::file_meta(999, 999, 0o400),
+    );
+    home_svc.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nProtectHome=true\nReadWritePaths={}\n",
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&home_svc, Some(&home_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert_eq!(rep.exit_code, 1);
+
+    home_svc.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nProtectHome=read-only\nReadWritePaths={}\n",
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&home_svc, Some(&home_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Pass,
+        "{rep:?}"
+    );
+
+    // 7. Pre-service jailer key under /root -> Warn (if file itself exists with 0400 daemon_user)
+    let root_home_dir = tmp.path().join("root-key");
+    fs::create_dir_all(&root_home_dir).unwrap();
+    let root_home_cfg = write_doctor_config(
+        &root_home_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[vmm]\nbackend = \"firecracker\"\nisolation_mode = \"jailer\"\n\n[secrets]\nmaster_key_file = \"/root/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let mut pre_jailer = FakeDoctorEnv::healthy_linux();
+    pre_jailer
+        .executables
+        .insert(rt.join("assets").join("jailer"));
+    pre_jailer
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    pre_jailer.metadata.insert(
+        PathBuf::from("/root/master.key"),
+        FakeDoctorEnv::file_meta(999, 999, 0o400),
+    );
+    let rep = run_doctor(&pre_jailer, Some(&root_home_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Warn
+    );
+
+    // 8. Missing key file -> Fail with openssl rand -hex 32 remediation
+    let missing_dir = tmp.path().join("missing-key");
+    fs::create_dir_all(&missing_dir).unwrap();
+    let missing_cfg = write_doctor_config(
+        &missing_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[secrets]\nmaster_key_file = \"/etc/micro-agents/master.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    let rep = run_doctor(
+        &FakeDoctorEnv::healthy_linux(),
+        Some(&missing_cfg),
+        None,
+        None,
+    );
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert_eq!(rep.exit_code, 1);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("openssl rand -hex 32"),
+        "{chk:?}"
+    );
+
+    // 9. Too-permissive mode (0640) -> Fail with chmod 0400
+    let mut bad_mode = FakeDoctorEnv::healthy_linux();
+    bad_mode
+        .metadata
+        .insert(key_path.clone(), FakeDoctorEnv::file_meta(0, 0, 0o640));
+    let rep = run_doctor(&bad_mode, Some(&missing_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("chmod 0400"),
+        "{chk:?}"
+    );
+
+    // 10. Direct LoadCredential= requires root ownership; wrong owner fails with chown root:root
+    let mut cred_env = FakeDoctorEnv::healthy_linux();
+    cred_env
+        .metadata
+        .insert(rt.clone(), FakeDoctorEnv::dir_meta(999, 999, 0o750));
+    cred_env
+        .metadata
+        .insert(key_path.clone(), FakeDoctorEnv::file_meta(999, 999, 0o400));
+    cred_env.service_unit = Some(FileReadResult::Found {
+        path: linux_systemd_path(),
+        contents: format!(
+            "[Service]\nUser=micro-agents\nLoadCredential=master.key:{}\nReadWritePaths={}\n",
+            key_path.display(),
+            rt.display()
+        ),
+    });
+    let rep = run_doctor(&cred_env, Some(&base_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown root:root"),
+        "{chk:?}"
+    );
+
+    // 11. Divergence between secrets.master_key_file and LoadCredential= -> Warn, validates winning path against User=
+    let alt_key = PathBuf::from("/etc/micro-agents/toml.key");
+    let div_dir = tmp.path().join("div-key");
+    fs::create_dir_all(&div_dir).unwrap();
+    let div_cfg = write_doctor_config(
+        &div_dir,
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n\n[secrets]\nmaster_key_file = \"/etc/micro-agents/toml.key\"\n",
+            rt.display().to_string()
+        ),
+    );
+    cred_env
+        .metadata
+        .insert(alt_key.clone(), FakeDoctorEnv::file_meta(999, 999, 0o600));
+    let rep = run_doctor(&cred_env, Some(&div_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn, "{chk:?}");
+    assert!(
+        chk.summary.contains("LoadCredential") || chk.summary.contains("diverg"),
+        "{chk:?}"
+    );
+
+    // Winning secrets.master_key_file owned by root instead of User= -> Fail with chown micro-agents:micro-agents
+    cred_env
+        .metadata
+        .insert(alt_key, FakeDoctorEnv::file_meta(0, 0, 0o400));
+    let rep = run_doctor(&cred_env, Some(&div_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Fail);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo chown micro-agents:micro-agents"),
+        "{chk:?}"
+    );
+
+    // 12. CREDENTIALS_DIRECTORY honored without service, ignored with service
+    let mut cred_dir_env = FakeDoctorEnv::healthy_linux();
+    cred_dir_env.env_vars.insert(
+        "CREDENTIALS_DIRECTORY".to_owned(),
+        "/run/credentials/test".to_owned(),
+    );
+    cred_dir_env.metadata.insert(
+        PathBuf::from("/run/credentials/test/master.key"),
+        FakeDoctorEnv::file_meta(0, 0, 0o400),
+    );
+    let rep = run_doctor(&cred_dir_env, Some(&base_cfg), None, None);
+    assert_eq!(
+        rep.check("secrets.master_key").unwrap().status,
+        CheckStatus::Pass,
+        "{rep:?}"
+    );
+
+    // 13. PermissionDenied stat on key file -> Warn with sudo remediation
+    let mut perm_key_env = FakeDoctorEnv::healthy_linux();
+    perm_key_env.metadata.insert(
+        key_path,
+        MetadataProbeResult::PermissionDenied("Permission denied".to_owned()),
+    );
+    let rep = run_doctor(&perm_key_env, Some(&missing_cfg), None, None);
+    let chk = rep.check("secrets.master_key").unwrap();
+    assert_eq!(chk.status, CheckStatus::Warn);
+    assert!(
+        chk.remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("sudo micro-agents"),
+        "{chk:?}"
+    );
+}
+
+#[test]
+fn doctor_image_convert_tools_check_mke2fs_e2fsck_and_container_cli() {
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt");
+    let cfg = write_doctor_config(
+        tmp.path(),
+        &format!(
+            "schema_version = \"v1\"\nruntime_dir = {:?}\n",
+            rt.display().to_string()
+        ),
+    );
+
+    // Fallback e2fsprogs discovery paths for mke2fs & e2fsck + native docker preference
+    let mut env = FakeDoctorEnv::healthy_linux();
+    env.binaries.remove("mke2fs");
+    env.mke2fs_override = Some(PathBuf::from("/sbin/mke2fs"));
+    env.e2fsck_override = Some(PathBuf::from("/sbin/e2fsck"));
+    env.binaries
+        .insert("docker".to_owned(), PathBuf::from("/usr/bin/docker"));
+    env.binaries
+        .insert("podman".to_owned(), PathBuf::from("/usr/bin/podman"));
+    let rep = run_doctor(&env, Some(&cfg), None, None);
+    assert_eq!(rep.check("tools.mke2fs").unwrap().status, CheckStatus::Pass);
+    assert!(
+        rep.check("tools.mke2fs")
+            .unwrap()
+            .summary
+            .contains("/sbin/mke2fs")
+    );
+    assert_eq!(rep.check("tools.e2fsck").unwrap().status, CheckStatus::Pass);
+    let cli_chk = rep.check("tools.container_cli").unwrap();
+    assert_eq!(cli_chk.status, CheckStatus::Pass);
+    assert!(cli_chk.summary.contains("/usr/bin/docker"), "{cli_chk:?}");
+
+    // WSL /mnt/* docker -> podman preferred when both exist
+    let mut wsl_podman = FakeDoctorEnv::healthy_linux();
+    wsl_podman.binaries.insert(
+        "docker".to_owned(),
+        PathBuf::from("/mnt/c/Program Files/Docker/docker.exe"),
+    );
+    wsl_podman
+        .binaries
+        .insert("podman".to_owned(), PathBuf::from("/usr/bin/podman"));
+    let rep = run_doctor(&wsl_podman, Some(&cfg), None, None);
+    let cli_chk = rep.check("tools.container_cli").unwrap();
+    assert_eq!(cli_chk.status, CheckStatus::Pass);
+    assert!(cli_chk.summary.contains("/usr/bin/podman"), "{cli_chk:?}");
+
+    // WSL /mnt/* docker alone -> Pass noting interop
+    let mut wsl_docker_only = FakeDoctorEnv::healthy_linux();
+    wsl_docker_only.binaries.insert(
+        "docker".to_owned(),
+        PathBuf::from("/mnt/c/Program Files/Docker/docker.exe"),
+    );
+    let rep = run_doctor(&wsl_docker_only, Some(&cfg), None, None);
+    let cli_chk = rep.check("tools.container_cli").unwrap();
+    assert_eq!(cli_chk.status, CheckStatus::Pass);
+    assert!(
+        cli_chk.summary.to_ascii_lowercase().contains("wsl") || cli_chk.summary.contains("/mnt/"),
+        "{cli_chk:?}"
+    );
+
+    // Missing e2fsck and missing docker/podman -> Warn with install remediation
+    let empty_rep = run_doctor(&FakeDoctorEnv::healthy_linux(), Some(&cfg), None, None);
+    let e2fsck_chk = empty_rep.check("tools.e2fsck").unwrap();
+    assert_eq!(e2fsck_chk.status, CheckStatus::Warn);
+    assert!(
+        e2fsck_chk
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("e2fsprogs"),
+        "{e2fsck_chk:?}"
+    );
+    let cli_chk = empty_rep.check("tools.container_cli").unwrap();
+    assert_eq!(cli_chk.status, CheckStatus::Warn);
+    assert!(
+        cli_chk
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("podman"),
+        "{cli_chk:?}"
+    );
+
+    // CONTAINER_CLI pointing to an explicit valid file -> Pass; missing file -> Warn
+    let mut custom_cli = FakeDoctorEnv::healthy_linux();
+    custom_cli
+        .env_vars
+        .insert("CONTAINER_CLI".to_owned(), "/opt/bin/podman".to_owned());
+    custom_cli.metadata.insert(
+        PathBuf::from("/opt/bin/podman"),
+        FakeDoctorEnv::file_meta(0, 0, 0o755),
+    );
+    let rep = run_doctor(&custom_cli, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("tools.container_cli").unwrap().status,
+        CheckStatus::Pass
+    );
+
+    custom_cli.metadata.insert(
+        PathBuf::from("/opt/bin/podman"),
+        MetadataProbeResult::NotFound,
+    );
+    let rep = run_doctor(&custom_cli, Some(&cfg), None, None);
+    assert_eq!(
+        rep.check("tools.container_cli").unwrap().status,
+        CheckStatus::Warn
+    );
+}
+
+impl FakeDoctorEnv {
+    fn clone_for_test(&self) -> Self {
+        Self {
+            platform: self.platform,
+            is_wsl: self.is_wsl,
+            kvm: self.kvm.clone(),
+            binaries: self.binaries.clone(),
+            mke2fs_override: self.mke2fs_override.clone(),
+            e2fsck_override: self.e2fsck_override.clone(),
+            env_vars: self.env_vars.clone(),
+            cgroup_root: self.cgroup_root.clone(),
+            users: self.users.clone(),
+            groups: self.groups.clone(),
+            executables: self.executables.clone(),
+            dirs: self.dirs.clone(),
+            service_unit_path_override: self.service_unit_path_override.clone(),
+            service_unit: self.service_unit.clone(),
+            metadata: self.metadata.clone(),
+        }
+    }
 }

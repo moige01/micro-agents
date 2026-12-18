@@ -12,13 +12,83 @@ use ma_core::config::{
     ConfigOverrides, RuntimeConfig, load_runtime_config, resolve_runtime_dir,
     validate_jailer_daemon_uid, validate_runtime_dir_not_drvfs,
 };
+use ma_secrets::master_key::{
+    ENV_CREDENTIALS_DIRECTORY, ENV_MASTER_KEY, ENV_MASTER_KEY_FILE, SYSTEMD_MASTER_KEY_CREDENTIAL,
+};
 use ma_vmm::firecracker::isolation::{DEFAULT_KVM_DEVICE_PATH, format_kvm_error_message};
+use ma_workspace::block_builder::{find_e2fsck_binary, find_mke2fs_binary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::cli::context::{CliError, OutputStyle};
-use crate::cli::init::{ASSET_CHECKSUMS_FILENAME, AssetChecksumsFile, TargetPlatform};
+use crate::cli::init::{
+    ASSET_CHECKSUMS_FILENAME, AssetChecksumsFile, LAUNCHD_PLIST_FILENAME, SYSTEMD_UNIT_FILENAME,
+    TargetPlatform,
+};
 use crate::server::listeners::validate_operator_http_bind;
+
+/// Canonical Linux `systemd` unit installation path.
+const LINUX_SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system";
+
+/// Writable canonical subdirectories under `<runtime_dir>` checked for service-user ownership.
+const WRITABLE_RUNTIME_SUBDIRS: &[&str] = &[
+    "state",
+    "telemetry",
+    "objects",
+    "images",
+    "workspaces",
+    "sandboxes",
+    "run",
+];
+
+/// Recommended host-side master key location outside `/home`, `/root`, and `chroot_base_dir`.
+const DEFAULT_MASTER_KEY_PATH: &str = "/etc/micro-agents/master.key";
+
+/// Outcome of reading a host file such as an OS service unit or `launchd` plist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileReadResult {
+    /// File was read successfully.
+    Found {
+        /// Canonical path inspected.
+        path: PathBuf,
+        /// UTF-8 file contents.
+        contents: String,
+    },
+    /// File does not exist.
+    NotFound(PathBuf),
+    /// Current user lacked permission to read the file or a parent directory.
+    PermissionDenied(PathBuf, String),
+    /// Another I/O error occurred while reading the file.
+    Error(PathBuf, String),
+}
+
+/// Unix filesystem metadata inspected without reading file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathMetadata {
+    /// `true` when the path is a directory.
+    pub is_dir: bool,
+    /// `true` when the path is a regular file.
+    pub is_file: bool,
+    /// Numeric owner UID.
+    pub uid: u32,
+    /// Numeric owner GID.
+    pub gid: u32,
+    /// Raw Unix mode bits (permission checks mask `0o7777` / `0o077` / `0o022`).
+    pub mode: u32,
+}
+
+/// Outcome of probing path metadata without opening or reading file bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataProbeResult {
+    /// Path exists and metadata was retrieved.
+    Found(PathMetadata),
+    /// Path does not exist.
+    NotFound,
+    /// Current user lacked permission to stat the path or a parent directory.
+    PermissionDenied(String),
+    /// Another I/O error occurred while probing metadata.
+    Error(String),
+}
 
 /// Arguments for `micro-agents doctor`.
 #[derive(Debug, Clone, Args)]
@@ -78,6 +148,35 @@ pub trait DoctorEnvironment: Send + Sync {
     /// Returns `true` when `path` exists as a directory.
     fn dir_exists(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+    /// Resolves the canonical OS service unit path (`systemd` on Linux, `launchd` on macOS).
+    fn service_unit_path(&self) -> Option<PathBuf> {
+        match self.platform() {
+            TargetPlatform::Linux => {
+                Some(PathBuf::from(LINUX_SYSTEMD_UNIT_PATH).join(SYSTEMD_UNIT_FILENAME))
+            }
+            TargetPlatform::Macos => dirs::home_dir().map(|home| {
+                home.join("Library")
+                    .join("LaunchAgents")
+                    .join(LAUNCHD_PLIST_FILENAME)
+            }),
+        }
+    }
+    /// Reads the OS service unit file at `path` without shelling out to `systemctl` or `launchctl`.
+    fn read_service_unit(&self, path: &Path) -> FileReadResult {
+        FileReadResult::NotFound(path.to_path_buf())
+    }
+    /// Inspects filesystem metadata (`uid`, `gid`, `mode`) for `path` without reading file bytes.
+    fn stat_path(&self, _path: &Path) -> MetadataProbeResult {
+        MetadataProbeResult::NotFound
+    }
+    /// Locates `mke2fs` using `PATH` and platform `e2fsprogs` fallback directories.
+    fn find_mke2fs(&self) -> Option<PathBuf> {
+        self.find_binary("mke2fs")
+    }
+    /// Locates `e2fsck` using `PATH` and platform `e2fsprogs` fallback directories.
+    fn find_e2fsck(&self) -> Option<PathBuf> {
+        self.find_binary("e2fsck")
     }
 }
 
@@ -170,6 +269,48 @@ impl DoctorEnvironment for SystemDoctorEnvironment {
         use std::os::unix::fs::PermissionsExt;
         path.is_file() && fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     }
+
+    fn read_service_unit(&self, path: &Path) -> FileReadResult {
+        match fs::read_to_string(path) {
+            Ok(contents) => FileReadResult::Found {
+                path: path.to_path_buf(),
+                contents,
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                FileReadResult::NotFound(path.to_path_buf())
+            }
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                FileReadResult::PermissionDenied(path.to_path_buf(), err.to_string())
+            }
+            Err(err) => FileReadResult::Error(path.to_path_buf(), err.to_string()),
+        }
+    }
+
+    fn stat_path(&self, path: &Path) -> MetadataProbeResult {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(path) {
+            Ok(meta) => MetadataProbeResult::Found(PathMetadata {
+                is_dir: meta.is_dir(),
+                is_file: meta.is_file(),
+                uid: meta.uid(),
+                gid: meta.gid(),
+                mode: meta.mode(),
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => MetadataProbeResult::NotFound,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                MetadataProbeResult::PermissionDenied(err.to_string())
+            }
+            Err(err) => MetadataProbeResult::Error(err.to_string()),
+        }
+    }
+
+    fn find_mke2fs(&self) -> Option<PathBuf> {
+        find_mke2fs_binary()
+    }
+
+    fn find_e2fsck(&self) -> Option<PathBuf> {
+        find_e2fsck_binary()
+    }
 }
 
 /// Severity outcome of an individual pre-flight diagnostic check.
@@ -231,10 +372,10 @@ pub fn run_doctor(
 ) -> DoctorReport {
     let platform = env.platform();
     let is_wsl = env.is_wsl();
-    let mut checks = Vec::with_capacity(8);
+    let env_vars = env.config_env_vars();
+    let mut checks = Vec::with_capacity(14);
 
-    let (config, config_check) =
-        check_runtime_config(config_path, runtime_dir_override, &env.config_env_vars());
+    let (config, config_check) = check_runtime_config(config_path, runtime_dir_override, &env_vars);
     checks.push(config_check);
 
     checks.push(check_drvfs(&config.runtime_dir, is_wsl));
@@ -251,17 +392,64 @@ pub fn run_doctor(
     checks.push(check_git_tool(env));
     checks.push(check_git_lfs_tool(env));
     checks.push(check_mke2fs_tool(env, platform));
+    checks.push(check_e2fsck_tool(env, platform));
+    checks.push(check_container_cli_tool(
+        env,
+        &env_vars,
+        config_path,
+        runtime_dir_override,
+        platform,
+    ));
     checks.push(check_asset_checksums(&config.runtime_dir));
     checks.push(check_operator_http_bind(&config));
-    if platform == TargetPlatform::Linux
+
+    let probe_ctx = DoctorProbeContext {
+        config_path,
+        runtime_dir_override,
+        platform,
+    };
+    let (service_state, service_check) = check_service_unit(env, &config, &probe_ctx);
+    checks.push(service_check);
+
+    let is_jailer_mode = platform == TargetPlatform::Linux
         && config.vmm.backend == "firecracker"
-        && config.vmm.isolation_mode.eq_ignore_ascii_case("jailer")
-    {
+        && config.vmm.isolation_mode.eq_ignore_ascii_case("jailer");
+    let has_jailer_service = matches!(
+        &service_state,
+        ServiceState::Systemd(unit) if unit.mode() == Some(ServiceIsolationKind::Jailer)
+    );
+    let has_systemd_service = matches!(service_state, ServiceState::Systemd(_));
+
+    if is_jailer_mode {
         checks.push(check_jailer_binary(env, &config.runtime_dir));
         checks.push(check_jailer_daemon_user(env, &config));
         checks.push(check_jailer_uid_range(&config));
-        checks.push(check_jailer_chroot_base_dir(env, &config));
+        checks.push(check_jailer_chroot_base_dir(
+            env,
+            &config,
+            has_jailer_service,
+            &probe_ctx,
+        ));
     }
+
+    if platform == TargetPlatform::Linux && (has_systemd_service || is_jailer_mode) {
+        checks.push(check_runtime_dir_permissions(
+            env,
+            &config,
+            &service_state,
+            is_jailer_mode,
+            &probe_ctx,
+        ));
+    }
+
+    checks.push(check_secrets_master_key(
+        env,
+        &config,
+        &env_vars,
+        &service_state,
+        is_jailer_mode,
+        &probe_ctx,
+    ));
 
     let has_operational_fail = checks.iter().any(|c| {
         c.status == CheckStatus::Fail
@@ -559,8 +747,22 @@ fn check_git_lfs_tool(env: &dyn DoctorEnvironment) -> DoctorCheck {
     }
 }
 
+fn e2fsprogs_install_cmd(platform: TargetPlatform) -> &'static str {
+    match platform {
+        TargetPlatform::Linux => "sudo apt install e2fsprogs",
+        TargetPlatform::Macos => "brew install e2fsprogs",
+    }
+}
+
+fn container_cli_install_cmd(platform: TargetPlatform) -> &'static str {
+    match platform {
+        TargetPlatform::Linux => "sudo apt install podman",
+        TargetPlatform::Macos => "brew install podman",
+    }
+}
+
 fn check_mke2fs_tool(env: &dyn DoctorEnvironment, platform: TargetPlatform) -> DoctorCheck {
-    match env.find_binary("mke2fs") {
+    match env.find_mke2fs() {
         Some(path) => DoctorCheck {
             id: "tools.mke2fs".to_owned(),
             status: CheckStatus::Pass,
@@ -570,21 +772,203 @@ fn check_mke2fs_tool(env: &dyn DoctorEnvironment, platform: TargetPlatform) -> D
         None if platform == TargetPlatform::Linux => DoctorCheck {
             id: "tools.mke2fs".to_owned(),
             status: CheckStatus::Fail,
-            summary: "required `mke2fs` binary not found in PATH".to_owned(),
-            remediation: Some(
-                "Install `e2fsprogs` (for example `sudo apt install e2fsprogs`) so host-staged ext4 Workspace and OCI rootfs images can be built."
-                    .to_owned(),
-            ),
+            summary: "required `mke2fs` binary not found in PATH or standard e2fsprogs directories"
+                .to_owned(),
+            remediation: Some(format!(
+                "Install `e2fsprogs` (`{}`) so host-staged ext4 Workspace and OCI rootfs images can be built.",
+                e2fsprogs_install_cmd(platform)
+            )),
         },
         None => DoctorCheck {
             id: "tools.mke2fs".to_owned(),
             status: CheckStatus::Warn,
-            summary: "optional `mke2fs` binary not found in PATH; bundled archive builder will be used where applicable".to_owned(),
-            remediation: Some(
-                "Install `e2fsprogs` via Homebrew if ext4 block image creation is needed."
-                    .to_owned(),
-            ),
+            summary: "optional `mke2fs` binary not found in PATH or Homebrew e2fsprogs paths; bundled archive builder will be used where applicable".to_owned(),
+            remediation: Some(format!(
+                "Install `e2fsprogs` (`{}`) if ext4 block image creation is needed.",
+                e2fsprogs_install_cmd(platform)
+            )),
         },
+    }
+}
+
+fn check_e2fsck_tool(env: &dyn DoctorEnvironment, platform: TargetPlatform) -> DoctorCheck {
+    match env.find_e2fsck() {
+        Some(path) => DoctorCheck {
+            id: "tools.e2fsck".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!("e2fsck found at '{}'", path.display()),
+            remediation: None,
+        },
+        None => DoctorCheck {
+            id: "tools.e2fsck".to_owned(),
+            status: CheckStatus::Warn,
+            summary: "optional `e2fsck` binary not found in PATH or standard e2fsprogs directories; `micro-agents image convert` skips ext4 verification (`E2fsckStatus::Skipped`)"
+                .to_owned(),
+            remediation: Some(format!(
+                "Install `e2fsprogs` (`{}`) to enable `e2fsck -fn` verification after `image convert`.",
+                e2fsprogs_install_cmd(platform)
+            )),
+        },
+    }
+}
+
+fn check_container_cli_tool(
+    env: &dyn DoctorEnvironment,
+    env_vars: &BTreeMap<String, String>,
+    config_path: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
+    platform: TargetPlatform,
+) -> DoctorCheck {
+    let install_cmd = container_cli_install_cmd(platform);
+    let archive_note = "OCI/Docker archive conversion works without a container CLI.";
+
+    if let Some(raw_cli) = env_vars.get("CONTAINER_CLI") {
+        let trimmed = raw_cli.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed);
+            if candidate.components().count() > 1 {
+                return match env.stat_path(candidate) {
+                    MetadataProbeResult::Found(meta) if meta.is_file => {
+                        let summary = if candidate.starts_with("/mnt/") {
+                            format!(
+                                "CONTAINER_CLI='{trimmed}' found (WSL /mnt/* Windows interop binary)"
+                            )
+                        } else {
+                            format!("CONTAINER_CLI='{trimmed}' found")
+                        };
+                        DoctorCheck {
+                            id: "tools.container_cli".to_owned(),
+                            status: CheckStatus::Pass,
+                            summary,
+                            remediation: None,
+                        }
+                    }
+                    MetadataProbeResult::PermissionDenied(detail) => DoctorCheck {
+                        id: "tools.container_cli".to_owned(),
+                        status: CheckStatus::Warn,
+                        summary: format!(
+                            "permission denied inspecting CONTAINER_CLI='{trimmed}': {detail}"
+                        ),
+                        remediation: Some(format!(
+                            "Re-run `{}` or verify permissions on '{trimmed}'.",
+                            format_sudo_doctor_cmd(config_path, runtime_dir_override)
+                        )),
+                    },
+                    MetadataProbeResult::Found(_) => DoctorCheck {
+                        id: "tools.container_cli".to_owned(),
+                        status: CheckStatus::Warn,
+                        summary: format!(
+                            "CONTAINER_CLI='{trimmed}' is not a regular file; {archive_note}"
+                        ),
+                        remediation: Some(format!(
+                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
+                        )),
+                    },
+                    MetadataProbeResult::NotFound => DoctorCheck {
+                        id: "tools.container_cli".to_owned(),
+                        status: CheckStatus::Warn,
+                        summary: format!(
+                            "CONTAINER_CLI='{trimmed}' does not exist; {archive_note}"
+                        ),
+                        remediation: Some(format!(
+                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
+                        )),
+                    },
+                    MetadataProbeResult::Error(detail) => DoctorCheck {
+                        id: "tools.container_cli".to_owned(),
+                        status: CheckStatus::Warn,
+                        summary: format!("failed inspecting CONTAINER_CLI='{trimmed}': {detail}"),
+                        remediation: Some(format!(
+                            "Unset `CONTAINER_CLI`, point it to a valid `docker`/`podman` executable, or run `{install_cmd}`."
+                        )),
+                    },
+                };
+            }
+
+            let resolved_name = if trimmed.contains("podman") {
+                Some("podman")
+            } else if trimmed.contains("docker") {
+                Some("docker")
+            } else {
+                None
+            };
+            if let Some(engine) = resolved_name
+                && let Some(path) = env.find_binary(engine)
+            {
+                let summary = if path.starts_with("/mnt/") {
+                    format!(
+                        "{engine} (from CONTAINER_CLI='{trimmed}') found at '{}' (WSL /mnt/* Windows interop binary)",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "{engine} (from CONTAINER_CLI='{trimmed}') found at '{}'",
+                        path.display()
+                    )
+                };
+                return DoctorCheck {
+                    id: "tools.container_cli".to_owned(),
+                    status: CheckStatus::Pass,
+                    summary,
+                    remediation: None,
+                };
+            }
+
+            return DoctorCheck {
+                id: "tools.container_cli".to_owned(),
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "CONTAINER_CLI='{trimmed}' did not resolve to an available `docker` or `podman` binary; {archive_note}"
+                ),
+                remediation: Some(format!(
+                    "Unset `CONTAINER_CLI` or install a container CLI (`{install_cmd}` or Docker)."
+                )),
+            };
+        }
+    }
+
+    let docker = env.find_binary("docker");
+    let podman = env.find_binary("podman");
+
+    if let Some(docker_path) = &docker
+        && !docker_path.starts_with("/mnt/")
+    {
+        return DoctorCheck {
+            id: "tools.container_cli".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!("docker found at '{}'", docker_path.display()),
+            remediation: None,
+        };
+    }
+    if let Some(podman_path) = podman {
+        return DoctorCheck {
+            id: "tools.container_cli".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!("podman found at '{}'", podman_path.display()),
+            remediation: None,
+        };
+    }
+    if let Some(docker_path) = docker {
+        return DoctorCheck {
+            id: "tools.container_cli".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "docker found at '{}' via WSL /mnt/* Windows interop (native Linux docker or podman recommended)",
+                docker_path.display()
+            ),
+            remediation: None,
+        };
+    }
+
+    DoctorCheck {
+        id: "tools.container_cli".to_owned(),
+        status: CheckStatus::Warn,
+        summary: format!(
+            "neither `docker` nor `podman` found in PATH (needed for Dockerfile/image-ref conversion; {archive_note})"
+        ),
+        remediation: Some(format!(
+            "Install a container CLI (`{install_cmd}` or Docker) if converting Dockerfiles or container image refs."
+        )),
     }
 }
 
@@ -816,31 +1200,1521 @@ fn check_jailer_uid_range(config: &RuntimeConfig) -> DoctorCheck {
 fn check_jailer_chroot_base_dir(
     env: &dyn DoctorEnvironment,
     config: &RuntimeConfig,
+    has_jailer_service: bool,
+    probe_ctx: &DoctorProbeContext<'_>,
 ) -> DoctorCheck {
     let chroot = &config.vmm.jailer.chroot_base_dir;
-    if env.dir_exists(chroot) {
-        DoctorCheck {
+    let chroot_display = chroot.display();
+    let fix_perms_cmd =
+        format!("sudo chown root:root '{chroot_display}' && sudo chmod 0755 '{chroot_display}'");
+    let create_cmd = format!("sudo mkdir -p '{chroot_display}' && {fix_perms_cmd}");
+
+    match env.stat_path(chroot) {
+        MetadataProbeResult::NotFound => {
+            let status = if has_jailer_service {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            };
+            DoctorCheck {
+                id: "jailer.chroot_base_dir".to_owned(),
+                status,
+                summary: if has_jailer_service {
+                    format!(
+                        "jailer chroot_base_dir '{chroot_display}' does not exist (required by installed jailer systemd service)"
+                    )
+                } else {
+                    format!("jailer chroot_base_dir '{chroot_display}' does not exist yet")
+                },
+                remediation: Some(format!(
+                    "Create '{chroot_display}' with root ownership: `{create_cmd}`."
+                )),
+            }
+        }
+        MetadataProbeResult::PermissionDenied(detail) => DoctorCheck {
             id: "jailer.chroot_base_dir".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "permission denied inspecting chroot_base_dir '{chroot_display}': {detail}"
+            ),
+            remediation: Some(format!(
+                "Re-run `{}` to inspect ownership and mode on '{chroot_display}'.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        },
+        MetadataProbeResult::Error(detail) => DoctorCheck {
+            id: "jailer.chroot_base_dir".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!("failed inspecting chroot_base_dir '{chroot_display}': {detail}"),
+            remediation: Some(format!(
+                "Verify '{chroot_display}' and run `{fix_perms_cmd}`."
+            )),
+        },
+        MetadataProbeResult::Found(meta) => {
+            if !meta.is_dir {
+                return DoctorCheck {
+                    id: "jailer.chroot_base_dir".to_owned(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "jailer chroot_base_dir '{chroot_display}' exists but is not a directory"
+                    ),
+                    remediation: Some(format!(
+                        "Replace '{chroot_display}' with a root-owned directory: `{create_cmd}`."
+                    )),
+                };
+            }
+            let perm_bits = meta.mode & 0o7777;
+            let mut problems = Vec::new();
+            if meta.uid != 0 {
+                problems.push(format!(
+                    "owned by uid={} (must be root uid=0 per ADR-0011)",
+                    meta.uid
+                ));
+            }
+            if meta.mode & 0o022 != 0 {
+                problems.push(format!(
+                    "mode {perm_bits:04o} is group/world-writable (must satisfy mode & 0o022 == 0)"
+                ));
+            }
+            if problems.is_empty() {
+                DoctorCheck {
+                    id: "jailer.chroot_base_dir".to_owned(),
+                    status: CheckStatus::Pass,
+                    summary: format!(
+                        "jailer chroot_base_dir '{chroot_display}' is owned by root (uid=0) with mode {perm_bits:04o}"
+                    ),
+                    remediation: None,
+                }
+            } else {
+                DoctorCheck {
+                    id: "jailer.chroot_base_dir".to_owned(),
+                    status: CheckStatus::Fail,
+                    summary: format!(
+                        "jailer chroot_base_dir '{chroot_display}' has unsafe ownership/permissions: {}",
+                        problems.join("; ")
+                    ),
+                    remediation: Some(format!("Fix ownership and permissions: `{fix_perms_cmd}`.")),
+                }
+            }
+        }
+    }
+}
+
+struct DoctorProbeContext<'a> {
+    config_path: Option<&'a Path>,
+    runtime_dir_override: Option<&'a Path>,
+    platform: TargetPlatform,
+}
+
+impl DoctorProbeContext<'_> {
+    fn sudo_doctor_cmd(&self) -> String {
+        format_sudo_doctor_cmd(self.config_path, self.runtime_dir_override)
+    }
+
+    fn expected_config_path(&self, runtime_dir: &Path) -> PathBuf {
+        self.config_path
+            .map_or_else(|| runtime_dir.join("runtime.toml"), Path::to_path_buf)
+    }
+}
+
+fn format_sudo_doctor_cmd(
+    config_path: Option<&Path>,
+    runtime_dir_override: Option<&Path>,
+) -> String {
+    let mut cmd = "sudo micro-agents".to_owned();
+    if let Some(cfg) = config_path {
+        let _ = write!(cmd, " --config '{}'", cfg.display());
+    }
+    if let Some(rt) = runtime_dir_override {
+        let _ = write!(cmd, " --runtime-dir '{}'", rt.display());
+    }
+    cmd.push_str(" doctor");
+    cmd
+}
+
+#[derive(Debug, Clone)]
+enum ServiceState {
+    NotInstalled,
+    Unreadable,
+    Systemd(SystemdUnit),
+    Launchd(LaunchdPlist),
+}
+
+impl ServiceState {
+    const fn is_installed(&self) -> bool {
+        matches!(self, Self::Systemd(_) | Self::Launchd(_))
+    }
+}
+
+fn check_service_unit(
+    env: &dyn DoctorEnvironment,
+    config: &RuntimeConfig,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> (ServiceState, DoctorCheck) {
+    let Some(unit_path) = env.service_unit_path() else {
+        return (
+            ServiceState::NotInstalled,
+            DoctorCheck {
+                id: "service.unit".to_owned(),
+                status: CheckStatus::Pass,
+                summary: "no canonical OS service unit path resolved for this environment"
+                    .to_owned(),
+                remediation: None,
+            },
+        );
+    };
+
+    match env.read_service_unit(&unit_path) {
+        FileReadResult::NotFound(path) => (
+            ServiceState::NotInstalled,
+            DoctorCheck {
+                id: "service.unit".to_owned(),
+                status: CheckStatus::Pass,
+                summary: format!("no OS service unit installed at '{}'", path.display()),
+                remediation: None,
+            },
+        ),
+        FileReadResult::PermissionDenied(path, detail) => (
+            ServiceState::Unreadable,
+            DoctorCheck {
+                id: "service.unit".to_owned(),
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "permission denied reading OS service unit '{}': {detail}",
+                    path.display()
+                ),
+                remediation: Some(format!(
+                    "Re-run `{}` to inspect '{}'.",
+                    probe_ctx.sudo_doctor_cmd(),
+                    path.display()
+                )),
+            },
+        ),
+        FileReadResult::Error(path, detail) => (
+            ServiceState::Unreadable,
+            DoctorCheck {
+                id: "service.unit".to_owned(),
+                status: CheckStatus::Warn,
+                summary: format!(
+                    "failed reading OS service unit '{}': {detail}",
+                    path.display()
+                ),
+                remediation: Some(format!(
+                    "Re-run `{}` or verify permissions/encoding on '{}'.",
+                    probe_ctx.sudo_doctor_cmd(),
+                    path.display()
+                )),
+            },
+        ),
+        FileReadResult::Found { path, contents } => match probe_ctx.platform {
+            TargetPlatform::Linux => {
+                let unit = parse_systemd_unit(&contents);
+                let check = validate_systemd_unit(&path, &unit, config);
+                (ServiceState::Systemd(unit), check)
+            }
+            TargetPlatform::Macos => {
+                let plist = parse_launchd_plist(&contents);
+                let check = validate_launchd_plist(&path, &plist, config, probe_ctx);
+                (ServiceState::Launchd(plist), check)
+            }
+        },
+    }
+}
+
+fn validate_systemd_unit(path: &Path, unit: &SystemdUnit, config: &RuntimeConfig) -> DoctorCheck {
+    let expected_mode = if config.vmm.isolation_mode.eq_ignore_ascii_case("jailer") {
+        ServiceIsolationKind::Jailer
+    } else {
+        ServiceIsolationKind::Direct
+    };
+    let regen_cmd = format!(
+        "micro-agents init --service --platform linux --isolation-mode {} && sudo cp '<runtime_dir>/service/{SYSTEMD_UNIT_FILENAME}' '{}' && sudo systemctl daemon-reload",
+        expected_mode.as_str(),
+        path.display()
+    );
+
+    let mut problems = Vec::new();
+    match unit.mode() {
+        Some(actual) if actual != expected_mode => {
+            problems.push(format!(
+                "unit mode is '{}' but runtime.toml sets vmm.isolation_mode = '{}'",
+                actual.as_str(),
+                expected_mode.as_str()
+            ));
+        }
+        None => {
+            problems.push(
+                "unit defines neither `User=` (direct) nor `CapabilityBoundingSet=` (jailer)"
+                    .to_owned(),
+            );
+        }
+        Some(_) => {}
+    }
+
+    let mut missing_rw = Vec::new();
+    if !path_covered_by(&config.runtime_dir, &unit.read_write_paths) {
+        missing_rw.push(config.runtime_dir.display().to_string());
+    }
+    if expected_mode == ServiceIsolationKind::Jailer
+        && !path_covered_by(&config.vmm.jailer.chroot_base_dir, &unit.read_write_paths)
+    {
+        missing_rw.push(config.vmm.jailer.chroot_base_dir.display().to_string());
+    }
+    if !missing_rw.is_empty() {
+        problems.push(format!(
+            "ReadWritePaths= does not cover {}",
+            missing_rw.join(", ")
+        ));
+    }
+
+    if problems.is_empty() {
+        DoctorCheck {
+            id: "service.unit".to_owned(),
             status: CheckStatus::Pass,
-            summary: format!("jailer chroot_base_dir '{}' exists", chroot.display()),
+            summary: format!(
+                "systemd unit '{}' matches runtime.toml (mode={}, ReadWritePaths OK)",
+                path.display(),
+                expected_mode.as_str()
+            ),
             remediation: None,
         }
     } else {
         DoctorCheck {
-            id: "jailer.chroot_base_dir".to_owned(),
-            status: CheckStatus::Warn,
+            id: "service.unit".to_owned(),
+            status: CheckStatus::Fail,
             summary: format!(
-                "jailer chroot_base_dir '{}' does not exist yet",
-                chroot.display()
+                "systemd unit '{}' drifted from runtime.toml: {}",
+                path.display(),
+                problems.join("; ")
+            ),
+            remediation: Some(format!("Regenerate and reinstall the unit: `{regen_cmd}`.")),
+        }
+    }
+}
+
+fn validate_launchd_plist(
+    path: &Path,
+    plist: &LaunchdPlist,
+    config: &RuntimeConfig,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> DoctorCheck {
+    let expected_cfg = probe_ctx.expected_config_path(&config.runtime_dir);
+    let regen_cmd = format!(
+        "micro-agents init --service --platform macos && cp '<runtime_dir>/service/{LAUNCHD_PLIST_FILENAME}' '{}' && launchctl bootout gui/$(id -u)/io.micro-agents.daemon 2>/dev/null || true; launchctl bootstrap gui/$(id -u) '{}'",
+        path.display(),
+        path.display()
+    );
+
+    let mut problems = Vec::new();
+    match plist.working_directory.as_deref() {
+        Some(wd) if Path::new(wd) == config.runtime_dir => {}
+        Some(wd) => problems.push(format!(
+            "WorkingDirectory '{wd}' does not match runtime_dir '{}'",
+            config.runtime_dir.display()
+        )),
+        None => problems.push(format!(
+            "WorkingDirectory is missing (expected '{}')",
+            config.runtime_dir.display()
+        )),
+    }
+
+    if !plist.program_arguments.iter().any(|arg| arg == "daemon") {
+        problems.push("ProgramArguments does not include `daemon`".to_owned());
+    }
+    if let Some(pos) = plist
+        .program_arguments
+        .iter()
+        .position(|arg| arg == "--config")
+    {
+        match plist.program_arguments.get(pos + 1) {
+            Some(cfg_arg) if Path::new(cfg_arg) == expected_cfg => {}
+            Some(cfg_arg) => problems.push(format!(
+                "ProgramArguments --config '{cfg_arg}' does not match '{}'",
+                expected_cfg.display()
+            )),
+            None => {
+                problems
+                    .push("ProgramArguments `--config` is missing its path argument".to_owned());
+            }
+        }
+    } else {
+        problems.push(format!(
+            "ProgramArguments does not pass `--config '{}'`",
+            expected_cfg.display()
+        ));
+    }
+
+    if problems.is_empty() {
+        DoctorCheck {
+            id: "service.unit".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "launchd plist '{}' matches runtime.toml and runtime_dir '{}'",
+                path.display(),
+                config.runtime_dir.display()
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorCheck {
+            id: "service.unit".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "launchd plist '{}' drifted from runtime configuration: {}",
+                path.display(),
+                problems.join("; ")
+            ),
+            remediation: Some(format!("Regenerate and reload the plist: `{regen_cmd}`.")),
+        }
+    }
+}
+
+fn path_covered_by(target: &Path, allowed_paths: &[PathBuf]) -> bool {
+    allowed_paths
+        .iter()
+        .any(|allowed| target.starts_with(allowed))
+}
+
+fn resolve_runtime_dir_service_account<'a>(
+    config: &'a RuntimeConfig,
+    service_state: &'a ServiceState,
+    is_jailer_mode: bool,
+) -> Result<(&'a str, &'a str), DoctorCheck> {
+    if is_jailer_mode {
+        return Ok((
+            config.vmm.jailer.daemon_user.as_str(),
+            config.vmm.jailer.daemon_group.as_str(),
+        ));
+    }
+    if let ServiceState::Systemd(unit) = service_state {
+        if let Some(user) = unit.user.as_deref() {
+            return Ok((user, unit.effective_group().unwrap_or(user)));
+        }
+        return Err(DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: "cannot determine Runtime service account because systemd unit omits `User=`"
+                .to_owned(),
+            remediation: Some(
+                "Regenerate the unit via `micro-agents init --service --platform linux --isolation-mode direct`."
+                    .to_owned(),
+            ),
+        });
+    }
+    Err(DoctorCheck {
+        id: "runtime_dir.permissions".to_owned(),
+        status: CheckStatus::Pass,
+        summary: "runtime_dir service ownership check not applicable".to_owned(),
+        remediation: None,
+    })
+}
+
+fn check_runtime_dir_permissions(
+    env: &dyn DoctorEnvironment,
+    config: &RuntimeConfig,
+    service_state: &ServiceState,
+    is_jailer_mode: bool,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> DoctorCheck {
+    let (target_user, target_group) =
+        match resolve_runtime_dir_service_account(config, service_state, is_jailer_mode) {
+            Ok(pair) => pair,
+            Err(check) => return check,
+        };
+
+    let rt = &config.runtime_dir;
+    let rt_display = rt.display();
+    let chown_cmd = format!("sudo chown -R {target_user}:{target_group} '{rt_display}'");
+
+    let Some(expected_uid) = env.lookup_user_uid(target_user) else {
+        return DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "cannot verify runtime_dir ownership because service user '{target_user}' does not exist"
             ),
             remediation: Some(format!(
-                "Create '{}' before enabling the systemd unit (`sudo mkdir -p '{}' && sudo chmod 0755 '{}'`).",
-                chroot.display(),
-                chroot.display(),
-                chroot.display()
+                "Create the service user: `sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm {target_user}`."
+            )),
+        };
+    };
+
+    match env.stat_path(rt) {
+        MetadataProbeResult::NotFound => DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!("runtime_dir '{rt_display}' does not exist yet"),
+            remediation: Some(format!(
+                "Create and assign ownership: `sudo mkdir -p '{rt_display}' && {chown_cmd}`."
+            )),
+        },
+        MetadataProbeResult::PermissionDenied(detail) => DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!("permission denied inspecting runtime_dir '{rt_display}': {detail}"),
+            remediation: Some(format!(
+                "Re-run `{}` to verify ownership on '{rt_display}'.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        },
+        MetadataProbeResult::Error(detail) => DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!("failed inspecting runtime_dir '{rt_display}': {detail}"),
+            remediation: Some(format!(
+                "Re-run `{}` or verify permissions on '{rt_display}'.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        },
+        MetadataProbeResult::Found(meta) => evaluate_runtime_dir_tree(
+            env,
+            rt,
+            meta,
+            target_user,
+            expected_uid,
+            &chown_cmd,
+            probe_ctx,
+        ),
+    }
+}
+
+fn evaluate_runtime_dir_tree(
+    env: &dyn DoctorEnvironment,
+    rt: &Path,
+    root_meta: PathMetadata,
+    target_user: &str,
+    expected_uid: u32,
+    chown_cmd: &str,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> DoctorCheck {
+    let rt_display = rt.display();
+    if !root_meta.is_dir {
+        return DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!("runtime_dir '{rt_display}' exists but is not a directory"),
+            remediation: Some(format!(
+                "Create a directory at '{rt_display}': `sudo mkdir -p '{rt_display}' && {chown_cmd}`."
+            )),
+        };
+    }
+
+    let mut mismatches = Vec::new();
+    let mut unreadable = Vec::new();
+    if root_meta.uid != expected_uid {
+        mismatches.push(format!(
+            "'{rt_display}' owned by uid={} (expected {target_user} uid={expected_uid})",
+            root_meta.uid
+        ));
+    }
+    for sub in WRITABLE_RUNTIME_SUBDIRS {
+        match env.stat_path(&rt.join(sub)) {
+            MetadataProbeResult::NotFound => {}
+            MetadataProbeResult::PermissionDenied(detail) | MetadataProbeResult::Error(detail) => {
+                unreadable.push(format!("{sub} ({detail})"));
+            }
+            MetadataProbeResult::Found(sub_meta) => {
+                if sub_meta.uid != expected_uid {
+                    mismatches.push(format!(
+                        "'{sub}' owned by uid={} (expected {target_user} uid={expected_uid})",
+                        sub_meta.uid
+                    ));
+                }
+            }
+        }
+    }
+
+    if !mismatches.is_empty() {
+        DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "runtime_dir ownership mismatch for service user '{target_user}': {}",
+                mismatches.join("; ")
+            ),
+            remediation: Some(format!("Fix ownership: `{chown_cmd}`.")),
+        }
+    } else if !unreadable.is_empty() {
+        DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "permission denied inspecting runtime_dir subdirectories: {}",
+                unreadable.join("; ")
+            ),
+            remediation: Some(format!(
+                "Re-run `{}` to inspect all runtime_dir subdirectories.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        }
+    } else {
+        DoctorCheck {
+            id: "runtime_dir.permissions".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "runtime_dir '{rt_display}' and existing writable subdirectories are owned by '{target_user}' (uid={expected_uid})"
+            ),
+            remediation: None,
+        }
+    }
+}
+
+enum MasterKeySource {
+    ConfigFile(PathBuf),
+    SystemdLoadCredential(PathBuf),
+    ServiceEnvFile(PathBuf),
+    ServiceEnvInline,
+    CredentialsDirFile(PathBuf),
+    ShellEnvFile(PathBuf),
+    ShellEnvInline,
+}
+
+impl MasterKeySource {
+    fn file_path_and_label(&self) -> Result<(&Path, &'static str), &'static str> {
+        match self {
+            Self::ServiceEnvInline => Err(
+                "master key configured via service environment variable MICRO_AGENTS_MASTER_KEY",
+            ),
+            Self::ShellEnvInline => Err("master key configured via MICRO_AGENTS_MASTER_KEY"),
+            Self::ConfigFile(p) => Ok((p.as_path(), "secrets.master_key_file")),
+            Self::SystemdLoadCredential(p) => {
+                Ok((p.as_path(), "systemd LoadCredential=master.key"))
+            }
+            Self::ServiceEnvFile(p) => Ok((p.as_path(), "service MICRO_AGENTS_MASTER_KEY_FILE")),
+            Self::CredentialsDirFile(p) => Ok((p.as_path(), "CREDENTIALS_DIRECTORY/master.key")),
+            Self::ShellEnvFile(p) => Ok((p.as_path(), "MICRO_AGENTS_MASTER_KEY_FILE")),
+        }
+    }
+}
+
+fn resolve_master_key_source(
+    env: &dyn DoctorEnvironment,
+    config: &RuntimeConfig,
+    env_vars: &BTreeMap<String, String>,
+    service_state: &ServiceState,
+) -> (Option<MasterKeySource>, Option<String>) {
+    let mut divergence_warn = None;
+    let toml_file = config.secrets.master_key_file.as_deref();
+
+    if let ServiceState::Systemd(unit) = service_state {
+        let cred_key = if unit.mode() == Some(ServiceIsolationKind::Direct) {
+            unit.load_credential_master_key.as_deref()
+        } else {
+            None
+        };
+        if let (Some(t), Some(c)) = (toml_file, cred_key)
+            && t != c
+        {
+            divergence_warn = Some(format!(
+                "secrets.master_key_file ('{}') diverges from systemd LoadCredential=master.key ('{}'); validating winning secrets.master_key_file",
+                t.display(),
+                c.display()
+            ));
+        }
+    }
+
+    if service_state.is_installed() {
+        if let Some(path) = toml_file {
+            return (
+                Some(MasterKeySource::ConfigFile(path.to_path_buf())),
+                divergence_warn,
+            );
+        }
+        match service_state {
+            ServiceState::Systemd(unit) => {
+                if unit.mode() == Some(ServiceIsolationKind::Direct)
+                    && let Some(cred_path) = &unit.load_credential_master_key
+                {
+                    return (
+                        Some(MasterKeySource::SystemdLoadCredential(cred_path.clone())),
+                        divergence_warn,
+                    );
+                }
+                if let Some(file_env) = unit.environment.get(ENV_MASTER_KEY_FILE)
+                    && !file_env.trim().is_empty()
+                {
+                    return (
+                        Some(MasterKeySource::ServiceEnvFile(PathBuf::from(
+                            file_env.trim(),
+                        ))),
+                        divergence_warn,
+                    );
+                }
+                if let Some(key_env) = unit.environment.get(ENV_MASTER_KEY)
+                    && !key_env.trim().is_empty()
+                {
+                    return (Some(MasterKeySource::ServiceEnvInline), divergence_warn);
+                }
+            }
+            ServiceState::Launchd(plist) => {
+                if let Some(file_env) = plist.environment_variables.get(ENV_MASTER_KEY_FILE)
+                    && !file_env.trim().is_empty()
+                {
+                    return (
+                        Some(MasterKeySource::ServiceEnvFile(PathBuf::from(
+                            file_env.trim(),
+                        ))),
+                        divergence_warn,
+                    );
+                }
+                if let Some(key_env) = plist.environment_variables.get(ENV_MASTER_KEY)
+                    && !key_env.trim().is_empty()
+                {
+                    return (Some(MasterKeySource::ServiceEnvInline), divergence_warn);
+                }
+            }
+            ServiceState::NotInstalled | ServiceState::Unreadable => {}
+        }
+        return (None, divergence_warn);
+    }
+
+    // No OS service installed: honor all MasterKey::load_from_sources sources.
+    if let Some(path) = toml_file {
+        return (Some(MasterKeySource::ConfigFile(path.to_path_buf())), None);
+    }
+    if let Some(cred_dir) = env_vars.get(ENV_CREDENTIALS_DIRECTORY)
+        && !cred_dir.trim().is_empty()
+    {
+        let candidate = PathBuf::from(cred_dir.trim()).join(SYSTEMD_MASTER_KEY_CREDENTIAL);
+        if !matches!(env.stat_path(&candidate), MetadataProbeResult::NotFound) {
+            return (Some(MasterKeySource::CredentialsDirFile(candidate)), None);
+        }
+    }
+    if let Some(file_env) = env_vars.get(ENV_MASTER_KEY_FILE)
+        && !file_env.trim().is_empty()
+    {
+        return (
+            Some(MasterKeySource::ShellEnvFile(PathBuf::from(
+                file_env.trim(),
+            ))),
+            None,
+        );
+    }
+    if let Some(key_env) = env_vars.get(ENV_MASTER_KEY)
+        && !key_env.trim().is_empty()
+    {
+        return (Some(MasterKeySource::ShellEnvInline), None);
+    }
+    (None, None)
+}
+
+fn master_key_gen_cmd(
+    path: &Path,
+    owner: Option<(&str, &str)>,
+    platform: TargetPlatform,
+) -> String {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    match (platform, owner) {
+        (TargetPlatform::Linux, Some((user, group))) => format!(
+            "sudo mkdir -p '{}' && openssl rand -hex 32 | sudo tee '{}' >/dev/null && sudo chown {user}:{group} '{}' && sudo chmod 0400 '{}'",
+            parent.display(),
+            path.display(),
+            path.display(),
+            path.display()
+        ),
+        (TargetPlatform::Linux, None) => format!(
+            "sudo mkdir -p '{}' && openssl rand -hex 32 | sudo tee '{}' >/dev/null && sudo chmod 0400 '{}'",
+            parent.display(),
+            path.display(),
+            path.display()
+        ),
+        (TargetPlatform::Macos, _) => format!(
+            "mkdir -p '{}' && openssl rand -hex 32 > '{}' && chmod 0400 '{}'",
+            parent.display(),
+            path.display(),
+            path.display()
+        ),
+    }
+}
+
+fn is_under_protected_home(path: &Path) -> bool {
+    path.starts_with("/home") || path.starts_with("/root")
+}
+
+fn expected_master_key_owner(
+    source: &MasterKeySource,
+    config: &RuntimeConfig,
+    service_state: &ServiceState,
+    is_jailer_mode: bool,
+    platform: TargetPlatform,
+) -> Option<(String, String, Option<u32>)> {
+    if platform != TargetPlatform::Linux {
+        return None;
+    }
+    match source {
+        MasterKeySource::SystemdLoadCredential(_) => {
+            Some(("root".to_owned(), "root".to_owned(), Some(0)))
+        }
+        MasterKeySource::ConfigFile(_)
+        | MasterKeySource::ServiceEnvFile(_)
+        | MasterKeySource::ShellEnvFile(_)
+        | MasterKeySource::CredentialsDirFile(_) => {
+            if is_jailer_mode && !matches!(source, MasterKeySource::CredentialsDirFile(_)) {
+                let u = config.vmm.jailer.daemon_user.clone();
+                let g = config.vmm.jailer.daemon_group.clone();
+                Some((u, g, None))
+            } else if let ServiceState::Systemd(unit) = service_state
+                && unit.mode() == Some(ServiceIsolationKind::Direct)
+                && !matches!(source, MasterKeySource::CredentialsDirFile(_))
+                && let Some(user) = unit.user.as_deref()
+            {
+                let group = unit.effective_group().unwrap_or(user);
+                Some((user.to_owned(), group.to_owned(), None))
+            } else {
+                None
+            }
+        }
+        MasterKeySource::ServiceEnvInline | MasterKeySource::ShellEnvInline => None,
+    }
+}
+
+fn missing_master_key_check(
+    config: &RuntimeConfig,
+    service_state: &ServiceState,
+    is_jailer_mode: bool,
+    platform: TargetPlatform,
+) -> DoctorCheck {
+    let default_key = Path::new(DEFAULT_MASTER_KEY_PATH);
+    let owner = if platform == TargetPlatform::Linux {
+        if is_jailer_mode {
+            Some((
+                config.vmm.jailer.daemon_user.as_str(),
+                config.vmm.jailer.daemon_group.as_str(),
+            ))
+        } else if matches!(service_state, ServiceState::Systemd(_)) {
+            Some(("root", "root"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let gen_cmd = master_key_gen_cmd(default_key, owner, platform);
+    if service_state.is_installed() {
+        DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Fail,
+            summary: "no master key source visible to the installed OS service (caller shell MICRO_AGENTS_MASTER_KEY* env vars are ignored)"
+                .to_owned(),
+            remediation: Some(format!(
+                "Generate a key (`{gen_cmd}`) and configure `secrets.master_key_file = \"{DEFAULT_MASTER_KEY_PATH}\"` (or `LoadCredential=master.key:{DEFAULT_MASTER_KEY_PATH}` for direct systemd)."
+            )),
+        }
+    } else {
+        DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Warn,
+            summary: "no master key configured (ephemeral key is used in dev mode only)".to_owned(),
+            remediation: Some(format!(
+                "Generate a key (`{gen_cmd}`) and run `micro-agents config set secrets.master_key_file {DEFAULT_MASTER_KEY_PATH}`, or export `MICRO_AGENTS_MASTER_KEY`."
             )),
         }
     }
+}
+
+fn evaluate_master_key_metadata(
+    env: &dyn DoctorEnvironment,
+    key_path: &Path,
+    source_label: &str,
+    meta: PathMetadata,
+    expected_owner: Option<(String, String, Option<u32>)>,
+    warns: &[(String, String)],
+    platform: TargetPlatform,
+) -> DoctorCheck {
+    let key_display = key_path.display();
+    if !meta.is_file {
+        return DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "master key path '{key_display}' ({source_label}) is not a regular file"
+            ),
+            remediation: Some(format!(
+                "Point {source_label} to a regular 0400 file containing the 256-bit key."
+            )),
+        };
+    }
+
+    let mut fail_summaries = Vec::new();
+    let mut fail_rems = Vec::new();
+    let perm_bits = meta.mode & 0o7777;
+    if meta.mode & 0o077 != 0 {
+        fail_summaries.push(format!(
+            "mode {perm_bits:04o} grants group/world access (must be owner-only, e.g. 0400 or 0600)"
+        ));
+        fail_rems.push(match platform {
+            TargetPlatform::Linux => format!("sudo chmod 0400 '{key_display}'"),
+            TargetPlatform::Macos => format!("chmod 0400 '{key_display}'"),
+        });
+    }
+
+    if let Some((user, group, fixed_uid)) = expected_owner {
+        match fixed_uid.or_else(|| env.lookup_user_uid(&user)) {
+            Some(expected_uid) if meta.uid != expected_uid => {
+                fail_summaries.push(format!(
+                    "owned by uid={} (expected '{user}' uid={expected_uid})",
+                    meta.uid
+                ));
+                fail_rems.push(format!("sudo chown {user}:{group} '{key_display}'"));
+            }
+            None => {
+                fail_summaries.push(format!(
+                    "expected owner user '{user}' does not exist on this host"
+                ));
+                fail_rems.push(format!(
+                    "sudo useradd --system --no-create-home --shell /usr/sbin/nologin -G kvm {user}"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if !fail_summaries.is_empty() {
+        DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "master key file '{key_display}' ({source_label}) failed checks: {}",
+                fail_summaries.join("; ")
+            ),
+            remediation: Some(fail_rems.join(" && ")),
+        }
+    } else if !warns.is_empty() {
+        let summaries: Vec<&str> = warns.iter().map(|(s, _)| s.as_str()).collect();
+        let rems: Vec<&str> = warns.iter().map(|(_, r)| r.as_str()).collect();
+        DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Warn,
+            summary: summaries.join("; "),
+            remediation: Some(rems.join(" ")),
+        }
+    } else {
+        DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "master key file '{key_display}' ({source_label}) exists with owner-only mode {perm_bits:04o}"
+            ),
+            remediation: None,
+        }
+    }
+}
+
+fn validate_master_key_placement(
+    key_path: &Path,
+    source_label: &str,
+    config: &RuntimeConfig,
+    service_state: &ServiceState,
+    is_jailer_mode: bool,
+    platform: TargetPlatform,
+) -> Result<Option<(String, String)>, DoctorCheck> {
+    if platform != TargetPlatform::Linux {
+        return Ok(None);
+    }
+    let key_display = key_path.display();
+    let chroot = &config.vmm.jailer.chroot_base_dir;
+    if key_path.starts_with(chroot) {
+        return Err(DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "master key '{key_display}' ({source_label}) must never be placed inside jailer chroot_base_dir '{}' (ADR-0006/ADR-0011)",
+                chroot.display()
+            ),
+            remediation: Some(format!(
+                "Move '{key_display}' outside '{}' (for example `{DEFAULT_MASTER_KEY_PATH}`) and update `secrets.master_key_file` or `LoadCredential=master.key:`.",
+                chroot.display()
+            )),
+        });
+    }
+    if is_under_protected_home(key_path) {
+        if let ServiceState::Systemd(unit) = service_state
+            && unit.protect_home.blocks_home_read()
+        {
+            return Err(DoctorCheck {
+                id: "secrets.master_key".to_owned(),
+                status: CheckStatus::Fail,
+                summary: format!(
+                    "master key '{key_display}' ({source_label}) is under /home or /root while systemd ProtectHome blocks access"
+                ),
+                remediation: Some(format!(
+                    "Move '{key_display}' to `{DEFAULT_MASTER_KEY_PATH}` (`sudo mv '{key_display}' '{DEFAULT_MASTER_KEY_PATH}' && sudo chmod 0400 '{DEFAULT_MASTER_KEY_PATH}'`) and update `secrets.master_key_file` or `LoadCredential=`."
+                )),
+            });
+        }
+        if is_jailer_mode && !service_state.is_installed() {
+            return Ok(Some((
+                format!(
+                    "master key '{key_display}' ({source_label}) is under /home or /root; generated systemd units set ProtectHome=yes"
+                ),
+                format!(
+                    "Move '{key_display}' to `{DEFAULT_MASTER_KEY_PATH}` before installing the systemd service and update `secrets.master_key_file`."
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn check_secrets_master_key(
+    env: &dyn DoctorEnvironment,
+    config: &RuntimeConfig,
+    env_vars: &BTreeMap<String, String>,
+    service_state: &ServiceState,
+    is_jailer_mode: bool,
+    probe_ctx: &DoctorProbeContext<'_>,
+) -> DoctorCheck {
+    let (source, divergence_warn) = resolve_master_key_source(env, config, env_vars, service_state);
+    let Some(source) = source else {
+        return missing_master_key_check(config, service_state, is_jailer_mode, probe_ctx.platform);
+    };
+
+    let (key_path, source_label) = match source.file_path_and_label() {
+        Ok(pair) => pair,
+        Err(summary) => {
+            return DoctorCheck {
+                id: "secrets.master_key".to_owned(),
+                status: CheckStatus::Pass,
+                summary: summary.to_owned(),
+                remediation: None,
+            };
+        }
+    };
+
+    let mut warns = Vec::new();
+    if let Some(div) = divergence_warn {
+        warns.push((
+            div,
+            "Remove the redundant `secrets.master_key_file` setting or align `LoadCredential=master.key:` in the systemd unit."
+                .to_owned(),
+        ));
+    }
+    match validate_master_key_placement(
+        key_path,
+        source_label,
+        config,
+        service_state,
+        is_jailer_mode,
+        probe_ctx.platform,
+    ) {
+        Ok(Some(warn)) => warns.push(warn),
+        Ok(None) => {}
+        Err(fail_check) => return fail_check,
+    }
+
+    let key_display = key_path.display();
+    let expected_owner = expected_master_key_owner(
+        &source,
+        config,
+        service_state,
+        is_jailer_mode,
+        probe_ctx.platform,
+    );
+    match env.stat_path(key_path) {
+        MetadataProbeResult::NotFound => {
+            let owner_pair = expected_owner
+                .as_ref()
+                .map(|(u, g, _)| (u.as_str(), g.as_str()));
+            let gen_cmd = master_key_gen_cmd(key_path, owner_pair, probe_ctx.platform);
+            DoctorCheck {
+                id: "secrets.master_key".to_owned(),
+                status: CheckStatus::Fail,
+                summary: format!("master key file '{key_display}' ({source_label}) does not exist"),
+                remediation: Some(format!("Create the master key file: `{gen_cmd}`.")),
+            }
+        }
+        MetadataProbeResult::PermissionDenied(detail) => DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "permission denied inspecting master key file '{key_display}' ({source_label}): {detail}"
+            ),
+            remediation: Some(format!(
+                "Re-run `{}` to verify ownership and permissions on '{key_display}'.",
+                probe_ctx.sudo_doctor_cmd()
+            )),
+        },
+        MetadataProbeResult::Error(detail) => DoctorCheck {
+            id: "secrets.master_key".to_owned(),
+            status: CheckStatus::Fail,
+            summary: format!(
+                "failed inspecting master key file '{key_display}' ({source_label}): {detail}"
+            ),
+            remediation: Some(format!("Verify path and permissions on '{key_display}'.")),
+        },
+        MetadataProbeResult::Found(meta) => evaluate_master_key_metadata(
+            env,
+            key_path,
+            source_label,
+            meta,
+            expected_owner,
+            &warns,
+            probe_ctx.platform,
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceIsolationKind {
+    Direct,
+    Jailer,
+}
+
+impl ServiceIsolationKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Jailer => "jailer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ProtectHome {
+    #[default]
+    No,
+    Yes,
+    ReadOnly,
+    Tmpfs,
+}
+
+impl ProtectHome {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "yes" | "true" | "1" => Self::Yes,
+            "read-only" => Self::ReadOnly,
+            "tmpfs" => Self::Tmpfs,
+            _ => Self::No,
+        }
+    }
+
+    const fn blocks_home_read(self) -> bool {
+        matches!(self, Self::Yes | Self::Tmpfs)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SystemdUnit {
+    user: Option<String>,
+    group: Option<String>,
+    capability_bounding_set_present: bool,
+    load_credential_master_key: Option<PathBuf>,
+    protect_home: ProtectHome,
+    read_write_paths: Vec<PathBuf>,
+    environment: BTreeMap<String, String>,
+    environment_files: Vec<PathBuf>,
+}
+
+impl SystemdUnit {
+    const fn mode(&self) -> Option<ServiceIsolationKind> {
+        if self.user.is_some() {
+            Some(ServiceIsolationKind::Direct)
+        } else if self.capability_bounding_set_present {
+            Some(ServiceIsolationKind::Jailer)
+        } else {
+            None
+        }
+    }
+
+    fn effective_group(&self) -> Option<&str> {
+        self.group.as_deref().or(self.user.as_deref())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LaunchdPlist {
+    program_arguments: Vec<String>,
+    working_directory: Option<String>,
+    environment_variables: BTreeMap<String, String>,
+}
+
+fn parse_systemd_unit(contents: &str) -> SystemdUnit {
+    let mut unit = SystemdUnit::default();
+    let mut in_service_section = false;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_service_section = line == "[Service]";
+            continue;
+        }
+        if !in_service_section {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "User" => {
+                unit.user = (!value.is_empty()).then(|| value.to_owned());
+            }
+            "Group" => {
+                unit.group = (!value.is_empty()).then(|| value.to_owned());
+            }
+            "CapabilityBoundingSet" => {
+                unit.capability_bounding_set_present = !value.is_empty();
+            }
+            "ProtectHome" => {
+                unit.protect_home = ProtectHome::parse(value);
+            }
+            "LoadCredential" => {
+                if value.is_empty() {
+                    unit.load_credential_master_key = None;
+                } else if let Some(cred_path) = value.strip_prefix("master.key:") {
+                    let trimmed = cred_path.trim();
+                    if !trimmed.is_empty() {
+                        unit.load_credential_master_key = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "ReadWritePaths" => {
+                if value.is_empty() {
+                    unit.read_write_paths.clear();
+                } else {
+                    for token in split_systemd_tokens(value) {
+                        let stripped = token.strip_prefix('-').unwrap_or(&token);
+                        if !stripped.is_empty() {
+                            unit.read_write_paths.push(PathBuf::from(stripped));
+                        }
+                    }
+                }
+            }
+            "Environment" => {
+                if value.is_empty() {
+                    unit.environment.clear();
+                } else {
+                    for token in split_systemd_tokens(value) {
+                        if let Some((env_k, env_v)) = token.split_once('=') {
+                            unit.environment.insert(env_k.to_owned(), env_v.to_owned());
+                        }
+                    }
+                }
+            }
+            "EnvironmentFile" => {
+                if value.is_empty() {
+                    unit.environment_files.clear();
+                } else {
+                    let stripped = value.strip_prefix('-').unwrap_or(value).trim();
+                    let unquoted = stripped
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(stripped);
+                    if !unquoted.is_empty() {
+                        unit.environment_files.push(PathBuf::from(unquoted));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unit
+}
+
+fn split_systemd_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+            }
+            '\\' if in_quotes => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn xml_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';') {
+            let entity = &after_amp[..semi_idx];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after_amp[semi_idx + 1..];
+        } else {
+            out.push('&');
+            rest = after_amp;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XmlToken {
+    Open(String),
+    Close(String),
+    SelfClose(String),
+    Text(String),
+}
+
+fn tokenize_plist_xml(input: &str) -> Vec<XmlToken> {
+    let mut tokens = Vec::new();
+    let mut rest = input;
+
+    while !rest.is_empty() {
+        let Some(lt) = rest.find('<') else {
+            let text = rest.trim();
+            if !text.is_empty() {
+                tokens.push(XmlToken::Text(xml_unescape(text)));
+            }
+            break;
+        };
+        if lt > 0 {
+            let text = rest[..lt].trim();
+            if !text.is_empty() {
+                tokens.push(XmlToken::Text(xml_unescape(text)));
+            }
+        }
+        let after_lt = &rest[lt + 1..];
+        if let Some(comment_rest) = after_lt.strip_prefix("!--") {
+            let Some(end) = comment_rest.find("-->") else {
+                break;
+            };
+            rest = &comment_rest[end + 3..];
+            continue;
+        }
+        if after_lt.starts_with('?') {
+            let Some(end) = after_lt.find("?>") else {
+                break;
+            };
+            rest = &after_lt[end + 2..];
+            continue;
+        }
+        if after_lt.starts_with('!') {
+            let Some(end) = after_lt.find('>') else {
+                break;
+            };
+            rest = &after_lt[end + 1..];
+            continue;
+        }
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let inner = after_lt[..gt].trim();
+        rest = &after_lt[gt + 1..];
+        if let Some(name) = inner.strip_prefix('/') {
+            tokens.push(XmlToken::Close(name.trim().to_owned()));
+        } else if let Some(name) = inner.strip_suffix('/') {
+            let tag = name.split_whitespace().next().unwrap_or("");
+            if !tag.is_empty() {
+                tokens.push(XmlToken::SelfClose(tag.to_owned()));
+            }
+        } else {
+            let tag = inner.split_whitespace().next().unwrap_or("");
+            if !tag.is_empty() {
+                tokens.push(XmlToken::Open(tag.to_owned()));
+            }
+        }
+    }
+
+    tokens
+}
+
+fn read_xml_string_element(tokens: &[XmlToken], idx: &mut usize) -> Option<String> {
+    let mut text = String::new();
+    while *idx < tokens.len() {
+        match &tokens[*idx] {
+            XmlToken::Text(s) => {
+                text.push_str(s);
+                *idx += 1;
+            }
+            XmlToken::Close(name) if name == "string" || name == "key" => {
+                *idx += 1;
+                return Some(text);
+            }
+            _ => {
+                *idx += 1;
+            }
+        }
+    }
+    None
+}
+
+fn skip_xml_element(tokens: &[XmlToken], idx: &mut usize, tag: &str) {
+    let mut depth = 1_usize;
+    while *idx < tokens.len() && depth > 0 {
+        match &tokens[*idx] {
+            XmlToken::Open(name) if name == tag => depth += 1,
+            XmlToken::Close(name) if name == tag => depth -= 1,
+            _ => {}
+        }
+        *idx += 1;
+    }
+}
+
+fn parse_plist_string_array(tokens: &[XmlToken], idx: &mut usize) -> Vec<String> {
+    let mut items = Vec::new();
+    while *idx < tokens.len() {
+        match &tokens[*idx] {
+            XmlToken::Open(name) if name == "string" => {
+                *idx += 1;
+                if let Some(s) = read_xml_string_element(tokens, idx) {
+                    items.push(s);
+                }
+            }
+            XmlToken::Open(name) => {
+                let tag = name.clone();
+                *idx += 1;
+                skip_xml_element(tokens, idx, &tag);
+            }
+            XmlToken::Close(name) if name == "array" => {
+                *idx += 1;
+                break;
+            }
+            _ => {
+                *idx += 1;
+            }
+        }
+    }
+    items
+}
+
+fn parse_plist_string_dict(tokens: &[XmlToken], idx: &mut usize) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut current_key: Option<String> = None;
+    while *idx < tokens.len() {
+        match &tokens[*idx] {
+            XmlToken::Open(name) if name == "key" => {
+                *idx += 1;
+                current_key = read_xml_string_element(tokens, idx);
+            }
+            XmlToken::Open(name) if name == "string" => {
+                *idx += 1;
+                if let Some(val) = read_xml_string_element(tokens, idx)
+                    && let Some(key) = current_key.take()
+                {
+                    map.insert(key, val);
+                }
+            }
+            XmlToken::Open(name) => {
+                let tag = name.clone();
+                *idx += 1;
+                current_key = None;
+                skip_xml_element(tokens, idx, &tag);
+            }
+            XmlToken::SelfClose(_) => {
+                current_key = None;
+                *idx += 1;
+            }
+            XmlToken::Close(name) if name == "dict" => {
+                *idx += 1;
+                break;
+            }
+            _ => {
+                *idx += 1;
+            }
+        }
+    }
+    map
+}
+
+fn parse_launchd_plist(contents: &str) -> LaunchdPlist {
+    let tokens = tokenize_plist_xml(contents);
+    let mut plist = LaunchdPlist::default();
+    let mut idx = 0_usize;
+
+    while idx < tokens.len() {
+        if matches!(&tokens[idx], XmlToken::Open(name) if name == "dict") {
+            idx += 1;
+            break;
+        }
+        idx += 1;
+    }
+
+    let mut current_key: Option<String> = None;
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            XmlToken::Open(name) if name == "key" => {
+                idx += 1;
+                current_key = read_xml_string_element(&tokens, &mut idx);
+            }
+            XmlToken::Open(name) if name == "array" => {
+                idx += 1;
+                if current_key.as_deref() == Some("ProgramArguments") {
+                    plist.program_arguments = parse_plist_string_array(&tokens, &mut idx);
+                } else {
+                    skip_xml_element(&tokens, &mut idx, "array");
+                }
+                current_key = None;
+            }
+            XmlToken::Open(name) if name == "string" => {
+                idx += 1;
+                if let Some(val) = read_xml_string_element(&tokens, &mut idx)
+                    && current_key.as_deref() == Some("WorkingDirectory")
+                {
+                    plist.working_directory = Some(val);
+                }
+                current_key = None;
+            }
+            XmlToken::Open(name) if name == "dict" => {
+                idx += 1;
+                if current_key.as_deref() == Some("EnvironmentVariables") {
+                    plist.environment_variables = parse_plist_string_dict(&tokens, &mut idx);
+                } else {
+                    skip_xml_element(&tokens, &mut idx, "dict");
+                }
+                current_key = None;
+            }
+            XmlToken::Open(name) => {
+                let tag = name.clone();
+                idx += 1;
+                skip_xml_element(&tokens, &mut idx, &tag);
+                current_key = None;
+            }
+            XmlToken::SelfClose(_) => {
+                current_key = None;
+                idx += 1;
+            }
+            XmlToken::Close(name) if name == "dict" => {
+                break;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    plist
 }
 
 /// Formats [`DoctorReport`] as human-readable text or pretty JSON.
@@ -926,7 +2800,10 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{CheckStatus, check_runtime_config};
+    use super::{
+        CheckStatus, ProtectHome, ServiceIsolationKind, check_runtime_config, parse_launchd_plist,
+        parse_systemd_unit,
+    };
 
     #[test]
     fn config_check_applies_environment_overrides_like_the_daemon() {
@@ -965,5 +2842,144 @@ mod tests {
 
         let (_, check) = check_runtime_config(Some(&cfg_path), None, &env);
         assert_eq!(check.status, CheckStatus::Fail, "{}", check.summary);
+    }
+
+    #[test]
+    fn parses_direct_systemd_unit_fields() {
+        let unit = "\
+# comment
+[Unit]
+Description=Micro Agents
+
+[Service]
+User=micro-agents
+LoadCredential=master.key:/etc/micro-agents/master.key
+ProtectHome=yes
+ReadWritePaths=/var/lib/micro-agents
+ReadWritePaths=\"/var/cache/micro agents\" -/opt/extra
+Environment=\"FOO=bar baz\" MICRO_AGENTS_MASTER_KEY_FILE=/etc/micro-agents/env.key
+EnvironmentFile=-/etc/micro-agents/daemon.env
+ExecStart=/usr/local/bin/micro-agents --config /var/lib/micro-agents/runtime.toml daemon
+";
+        let parsed = parse_systemd_unit(unit);
+        assert_eq!(parsed.mode(), Some(ServiceIsolationKind::Direct));
+        assert_eq!(parsed.user.as_deref(), Some("micro-agents"));
+        assert_eq!(parsed.effective_group(), Some("micro-agents"));
+        assert_eq!(
+            parsed.load_credential_master_key,
+            Some(PathBuf::from("/etc/micro-agents/master.key"))
+        );
+        assert_eq!(parsed.protect_home, ProtectHome::Yes);
+        assert_eq!(
+            parsed.read_write_paths,
+            vec![
+                PathBuf::from("/var/lib/micro-agents"),
+                PathBuf::from("/var/cache/micro agents"),
+                PathBuf::from("/opt/extra"),
+            ]
+        );
+        assert_eq!(
+            parsed
+                .environment
+                .get("MICRO_AGENTS_MASTER_KEY_FILE")
+                .map(String::as_str),
+            Some("/etc/micro-agents/env.key")
+        );
+        assert_eq!(
+            parsed.environment.get("FOO").map(String::as_str),
+            Some("bar baz")
+        );
+        assert_eq!(
+            parsed.environment_files,
+            vec![PathBuf::from("/etc/micro-agents/daemon.env")]
+        );
+    }
+
+    #[test]
+    fn parses_jailer_systemd_unit_fields() {
+        let unit = "\
+[Service]
+SupplementaryGroups=kvm
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/micro-agents -/srv/jailer -/sys/fs/cgroup/firecracker
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT
+";
+        let parsed = parse_systemd_unit(unit);
+        assert_eq!(parsed.mode(), Some(ServiceIsolationKind::Jailer));
+        assert_eq!(parsed.user, None);
+        assert_eq!(parsed.effective_group(), None);
+        assert_eq!(parsed.protect_home, ProtectHome::ReadOnly);
+        assert_eq!(
+            parsed.read_write_paths,
+            vec![
+                PathBuf::from("/var/lib/micro-agents"),
+                PathBuf::from("/srv/jailer"),
+                PathBuf::from("/sys/fs/cgroup/firecracker"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_macos_launchd_plist_fields() {
+        let plist = "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!-- comment -->
+<plist version=\"1.0\">
+<dict>
+    <key>Label</key>
+    <string>io.micro-agents.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/micro-agents</string>
+        <string>--config</string>
+        <string>/Users/dev/a&amp;b/runtime.toml</string>
+        <string>daemon</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/dev/a&amp;b</string>
+    <key>KeepAlive</key>
+    <dict>
+        <key>WorkingDirectory</key>
+        <string>/should/be/ignored</string>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>MICRO_AGENTS__RUNTIME_DIR</key>
+        <string>/Users/dev/a&amp;b</string>
+        <key>MICRO_AGENTS_MASTER_KEY_FILE</key>
+        <string>/Users/dev/secret&apos;s.key</string>
+    </dict>
+</dict>
+</plist>
+";
+        let parsed = parse_launchd_plist(plist);
+        assert_eq!(
+            parsed.program_arguments,
+            vec![
+                "/usr/local/bin/micro-agents",
+                "--config",
+                "/Users/dev/a&b/runtime.toml",
+                "daemon",
+            ]
+        );
+        assert_eq!(parsed.working_directory.as_deref(), Some("/Users/dev/a&b"));
+        assert_eq!(
+            parsed
+                .environment_variables
+                .get("MICRO_AGENTS__RUNTIME_DIR")
+                .map(String::as_str),
+            Some("/Users/dev/a&b")
+        );
+        assert_eq!(
+            parsed
+                .environment_variables
+                .get("MICRO_AGENTS_MASTER_KEY_FILE")
+                .map(String::as_str),
+            Some("/Users/dev/secret's.key")
+        );
     }
 }
