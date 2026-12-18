@@ -2083,6 +2083,7 @@ struct FakeInitProbe {
     users: BTreeSet<String>,
     dirs: BTreeSet<PathBuf>,
     files: BTreeSet<PathBuf>,
+    has_delegated_cgroup: bool,
 }
 
 impl ma_cli::cli::init::InitHostProbe for FakeInitProbe {
@@ -2096,6 +2097,10 @@ impl ma_cli::cli::init::InitHostProbe for FakeInitProbe {
 
     fn file_exists(&self, path: &Path) -> bool {
         self.files.contains(path)
+    }
+
+    fn has_delegated_cgroup_root(&self) -> bool {
+        self.has_delegated_cgroup
     }
 }
 
@@ -2278,4 +2283,43 @@ async fn init_emits_tailored_post_init_steps_for_macos_and_parses_legacy_report_
     assert_eq!(decoded.service_binary, None);
     assert_eq!(decoded.jailer_chroot_base_dir, None);
     assert_eq!(decoded.next_steps, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn init_direct_without_service_emits_cgroup_guidance_when_undelegated() {
+    use ma_cli::cli::init::{InitArgs, ServiceIsolationMode, initialize_host_with_probe};
+
+    let tmp = TempDir::new().unwrap();
+    let rt = tmp.path().join("rt-direct-cgroup");
+    let args = InitArgs {
+        service: false,
+        platform: Some(TargetPlatform::Linux),
+        isolation_mode: Some(ServiceIsolationMode::Direct),
+        ..Default::default()
+    };
+
+    let undelegated = FakeInitProbe::default();
+    let rep_undelegated = initialize_host_with_probe(&args, None, Some(&rt), &undelegated)
+        .await
+        .unwrap();
+    let joined_undelegated = rep_undelegated.next_steps.join("\n");
+    assert!(
+        joined_undelegated.contains("systemd-run --user --scope")
+            && joined_undelegated.contains("user@.service")
+            && joined_undelegated.contains("Delegate=yes"),
+        "expected delegated cgroup v2 guidance:\n{joined_undelegated}"
+    );
+
+    let delegated = FakeInitProbe {
+        has_delegated_cgroup: true,
+        ..Default::default()
+    };
+    let rep_delegated = initialize_host_with_probe(&args, None, Some(&rt), &delegated)
+        .await
+        .unwrap();
+    let joined_delegated = rep_delegated.next_steps.join("\n");
+    assert!(
+        !joined_delegated.contains("systemd-run --user --scope"),
+        "cgroup guidance should be omitted when delegated root exists:\n{joined_delegated}"
+    );
 }

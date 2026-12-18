@@ -262,6 +262,10 @@ pub trait InitHostProbe: Send + Sync {
     fn dir_exists(&self, path: &Path) -> bool;
     /// Returns `true` when `path` exists as a file.
     fn file_exists(&self, path: &Path) -> bool;
+    /// Returns `true` when a writable delegated `cgroup v2` root is available on Linux.
+    fn has_delegated_cgroup_root(&self) -> bool {
+        false
+    }
 }
 
 /// Real host [`InitHostProbe`] backed by OS user lookup and filesystem metadata.
@@ -287,6 +291,10 @@ impl InitHostProbe for SystemInitHostProbe {
 
     fn file_exists(&self, path: &Path) -> bool {
         path.is_file()
+    }
+
+    fn has_delegated_cgroup_root(&self) -> bool {
+        ma_vmm::firecracker::cgroup::detect_delegated_cgroup_root().is_some()
     }
 }
 
@@ -570,6 +578,11 @@ fn append_linux_direct_steps(
             "Create a 256-bit master key (e.g. `openssl rand -hex 32 > {DEFAULT_MASTER_KEY_FILE} && chmod 0400 {DEFAULT_MASTER_KEY_FILE}`) and set `secrets.master_key_file` via `micro-agents --config {} config set secrets.master_key_file {DEFAULT_MASTER_KEY_FILE}` (or set `MICRO_AGENTS_MASTER_KEY`).",
             ctx.runtime_toml_path.display()
         ));
+    }
+    if !ctx.args.service && !probe.has_delegated_cgroup_root() {
+        steps.push(
+            "No writable delegated cgroup v2 root detected; run under a delegated systemd unit (`micro-agents init --service`), or launch sessions inside `systemd-run --user --scope -- micro-agents ...` (requires `Delegate=yes` on `user@.service`).".to_owned(),
+        );
     }
 }
 
